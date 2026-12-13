@@ -3,10 +3,13 @@ use crate::logger::TaxLogger;
 use crate::tax::evaluate_profitability;
 use alloy::network::EthereumWallet;
 use alloy::primitives::{Address, U256};
-use alloy::providers::{Provider, ProviderBuilder};
+use alloy::providers::{Provider, ProviderBuilder, WsConnect};
+use alloy::rpc::types::Filter;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
+use alloy::sol_types::SolEvent;
 use anyhow::{Context, Result};
+use chrono::Utc;
 use std::str::FromStr;
 use tracing::{error, info, warn};
 
@@ -27,9 +30,44 @@ sol! {
             uint256 _minProfit
         ) external;
     }
+
+    event Sync(uint112 reserve0, uint112 reserve1);
 }
 
-pub async fn run_cycle(cfg: &BotConfig, logger: &TaxLogger) -> Result<()> {
+pub async fn run_ws_loop(cfg: &BotConfig, logger: &TaxLogger) -> Result<()> {
+    let ws_url = cfg
+        .ws_url
+        .as_deref()
+        .context("WS_URL must be set for WebSocket mode")?;
+
+    let signer: PrivateKeySigner = cfg.private_key.parse().context("Invalid PRIVATE_KEY")?;
+    let wallet = EthereumWallet::from(signer);
+    let provider = ProviderBuilder::new()
+        .with_recommended_fillers()
+        .wallet(wallet)
+        .on_ws(WsConnect::new(ws_url))
+        .await
+        .context("Failed to connect WebSocket provider")?;
+
+    // Subscribe to Uniswap V2 Sync events for sub-second reserve updates
+    let filter = Filter::new().event_signature(Sync::SIGNATURE_HASH);
+    let mut sub = provider
+        .subscribe_logs(&filter)
+        .await
+        .context("Failed to subscribe to Sync logs")?;
+
+    info!(ws = %ws_url, "Subscribed to live DEX Sync events");
+
+    while let Ok(_log) = sub.recv().await {
+        if let Err(e) = scan_all_pairs(&provider, cfg, logger).await {
+            error!("WebSocket scan error: {e:#}");
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn run_http_cycle(cfg: &BotConfig, logger: &TaxLogger) -> Result<()> {
     let signer: PrivateKeySigner = cfg.private_key.parse().context("Invalid PRIVATE_KEY")?;
     let wallet = EthereumWallet::from(signer);
     let url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
@@ -39,70 +77,109 @@ pub async fn run_cycle(cfg: &BotConfig, logger: &TaxLogger) -> Result<()> {
         .wallet(wallet)
         .on_http(url);
 
-    let router_a_addr = Address::from_str(&cfg.router_a).context("Invalid ROUTER_A")?;
-    let router_b_addr = Address::from_str(&cfg.router_b).context("Invalid ROUTER_B")?;
-    let weth_addr = Address::from_str(&cfg.weth_address).context("Invalid WETH_ADDRESS")?;
-    let token_addr = Address::from_str(&cfg.target_token).context("Invalid TARGET_TOKEN")?;
+    scan_all_pairs(&provider, cfg, logger).await
+}
+
+async fn scan_all_pairs<P: Provider>(
+    provider: &P,
+    cfg: &BotConfig,
+    logger: &TaxLogger,
+) -> Result<()> {
+    let router_a = Address::from_str(&cfg.router_a).context("Invalid ROUTER_A")?;
+    let router_b = Address::from_str(&cfg.router_b).context("Invalid ROUTER_B")?;
+    let weth = Address::from_str(&cfg.weth_address).context("Invalid WETH_ADDRESS")?;
     let arb_addr = Address::from_str(&cfg.contract_address).context("Invalid CONTRACT_ADDRESS")?;
 
-    let router_a = IUniswapV2Router::new(router_a_addr, &provider);
-    let router_b = IUniswapV2Router::new(router_b_addr, &provider);
-    let arb_contract = IFlashLoanArbitrage::new(arb_addr, &provider);
+    for token_str in &cfg.target_tokens {
+        let token = Address::from_str(token_str)
+            .with_context(|| format!("Invalid target token address: {token_str}"))?;
 
+        // Scan both directions: A -> B and B -> A
+        for (first_router, second_router, dir_label) in [
+            (router_a, router_b, "A->B"),
+            (router_b, router_a, "B->A"),
+        ] {
+            if let Err(e) = evaluate_direction(
+                provider,
+                cfg,
+                logger,
+                arb_addr,
+                first_router,
+                second_router,
+                weth,
+                token,
+                token_str,
+                dir_label,
+            )
+            .await
+            {
+                warn!(token = %token_str, dir = dir_label, "Quote/sim skipped: {e}");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_direction<P: Provider>(
+    provider: &P,
+    cfg: &BotConfig,
+    logger: &TaxLogger,
+    arb_addr: Address,
+    first_router: Address,
+    second_router: Address,
+    weth: Address,
+    token: Address,
+    token_str: &str,
+    dir_label: &str,
+) -> Result<()> {
+    let r1 = IUniswapV2Router::new(first_router, provider);
+    let r2 = IUniswapV2Router::new(second_router, provider);
+    let arb_contract = IFlashLoanArbitrage::new(arb_addr, provider);
     let loan_u256 = U256::from(cfg.loan_amount_wei);
 
-    // 1. Quote Router A: WETH -> TARGET_TOKEN
-    let path1 = vec![weth_addr, token_addr];
-    let amounts1 = router_a
-        .getAmountsOut(loan_u256, path1)
+    let amounts1 = r1
+        .getAmountsOut(loan_u256, vec![weth, token])
         .call()
-        .await
-        .context("Router A getAmountsOut failed")?
+        .await?
         .amounts;
-    let token_out = *amounts1.get(1).context("Missing Router A output amount")?;
+    let token_out = *amounts1.get(1).context("Missing leg-1 output")?;
 
-    // 2. Quote Router B: TARGET_TOKEN -> WETH
-    let path2 = vec![token_addr, weth_addr];
-    let amounts2 = router_b
-        .getAmountsOut(token_out, path2)
+    let amounts2 = r2
+        .getAmountsOut(token_out, vec![token, weth])
         .call()
-        .await
-        .context("Router B getAmountsOut failed")?
+        .await?
         .amounts;
-    let final_weth = *amounts2.get(1).context("Missing Router B output amount")?;
-
+    let final_weth = *amounts2.get(1).context("Missing leg-2 output")?;
     let final_weth_u128: u128 = final_weth.try_into().unwrap_or(u128::MAX);
 
-    // Quick pre-check before gas estimation
     if final_weth_u128 <= cfg.loan_amount_wei {
         return Ok(());
     }
 
-    // 3. Estimate gas via RPC eth_estimateGas
-    let gas_price = provider.get_gas_price().await.context("Failed to fetch gas price")?;
+    let gas_price = provider.get_gas_price().await?;
     let aave_fee = (cfg.loan_amount_wei * cfg.aave_fee_bps) / 10_000;
     let min_contract_profit = U256::from(aave_fee + cfg.min_post_tax_profit_wei);
 
     let call_builder = arb_contract.executeArbitrage(
-        weth_addr,
+        weth,
         loan_u256,
-        router_a_addr,
-        router_b_addr,
-        token_addr,
+        first_router,
+        second_router,
+        token,
         min_contract_profit,
     );
 
     let estimated_gas = match call_builder.estimate_gas().await {
         Ok(g) => g,
         Err(e) => {
-            warn!("Simulation/estimateGas reverted (skipping): {e}");
+            warn!(token = %token_str, dir = dir_label, "estimateGas reverted: {e}");
             return Ok(());
         }
     };
 
     let gas_cost_wei = estimated_gas as u128 * gas_price;
-
-    // 4. Evaluate post-tax profitability (31.2% Indian VDA tax on gross gain)
     let breakdown = evaluate_profitability(
         cfg.loan_amount_wei,
         final_weth_u128,
@@ -116,47 +193,47 @@ pub async fn run_cycle(cfg: &BotConfig, logger: &TaxLogger) -> Result<()> {
     }
 
     info!(
+        token = %token_str,
+        dir = dir_label,
         gross_gain_wei = breakdown.gross_swap_gain,
-        aave_fee_wei = breakdown.aave_fee,
-        gas_cost_wei = breakdown.gas_cost,
         india_tax_wei = breakdown.india_tax,
         post_tax_net_wei = breakdown.post_tax_net,
-        "Profitable post-tax arbitrage opportunity detected"
+        "Profitable post-tax arbitrage opportunity"
     );
 
     if cfg.dry_run {
-        info!("DRY_RUN=true: skipping transaction broadcast");
+        let paper_id = format!("PAPER_{}_{}", dir_label, Utc::now().timestamp_millis());
+        let block_num = provider.get_block_number().await.unwrap_or_default();
+        info!(paper_id = %paper_id, block = block_num, "DRY_RUN paper trade recorded");
+        if let Err(e) = logger.record_trade(
+            &paper_id,
+            block_num,
+            &cfg.weth_address,
+            token_str,
+            &breakdown,
+            cfg.eth_inr_rate,
+        ) {
+            error!("Failed to log paper trade: {e}");
+        }
         return Ok(());
     }
 
-    // 5. Submit transaction with 20% gas limit buffer
     let gas_limit = (estimated_gas * 120) / 100;
-    let pending = call_builder
-        .gas(gas_limit)
-        .send()
-        .await
-        .context("Failed to submit executeArbitrage tx")?;
-
+    let pending = call_builder.gas(gas_limit).send().await?;
     let tx_hash = format!("{:#x}", pending.tx_hash());
-    info!(tx_hash = %tx_hash, "Transaction submitted, waiting for confirmation");
-
-    let receipt = pending
-        .get_receipt()
-        .await
-        .context("Failed waiting for receipt")?;
-
+    let receipt = pending.get_receipt().await?;
     let block_num = receipt.block_number.unwrap_or_default();
-    info!(tx_hash = %tx_hash, block = block_num, "Arbitrage confirmed");
 
+    info!(tx_hash = %tx_hash, block = block_num, "Live arbitrage confirmed");
     if let Err(e) = logger.record_trade(
         &tx_hash,
         block_num,
         &cfg.weth_address,
-        &cfg.target_token,
+        token_str,
         &breakdown,
         cfg.eth_inr_rate,
     ) {
-        error!("Failed to record VDA tax log: {e}");
+        error!("Failed to record live VDA tax log: {e}");
     }
 
     Ok(())

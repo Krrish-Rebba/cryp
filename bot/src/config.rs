@@ -4,12 +4,13 @@ use std::env;
 #[derive(Debug, Clone)]
 pub struct BotConfig {
     pub rpc_url: String,
+    pub ws_url: Option<String>,
     pub private_key: String,
     pub contract_address: String,
     pub router_a: String,
     pub router_b: String,
     pub weth_address: String,
-    pub target_token: String,
+    pub target_tokens: Vec<String>,
     pub loan_amount_wei: u128,
     pub min_post_tax_profit_wei: u128,
     pub aave_fee_bps: u128,
@@ -24,14 +25,29 @@ impl BotConfig {
     pub fn from_env() -> Result<Self> {
         dotenvy::dotenv().ok();
 
+        let target_tokens = match env::var("TARGET_TOKENS") {
+            Ok(list) if !list.trim().is_empty() => list
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            _ => vec![required_env("TARGET_TOKEN")?],
+        };
+
+        let ws_url = env::var("WS_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         Ok(Self {
             rpc_url: required_env("RPC_URL")?,
+            ws_url,
             private_key: required_env("PRIVATE_KEY")?,
             contract_address: required_env("CONTRACT_ADDRESS")?,
             router_a: required_env("ROUTER_A")?,
             router_b: required_env("ROUTER_B")?,
             weth_address: required_env("WETH_ADDRESS")?,
-            target_token: required_env("TARGET_TOKEN")?,
+            target_tokens,
             loan_amount_wei: env_or("LOAN_AMOUNT_WEI", "1000000000000000000")
                 .parse()
                 .context("Invalid LOAN_AMOUNT_WEI")?,

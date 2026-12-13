@@ -54,3 +54,10 @@
 - `bot/src/main.rs` — Tokio polling loop with `is_executing` reentrancy guard.
 - `README.md` — Project overview and setup instructions.
 
+### Step 5: Free Bot Upgrades & Paper-Testing Check
+- Upgraded `bot/src/config.rs`, `bot/src/scanner.rs`, `bot/src/main.rs`, and `.env.example`:
+  - Added optional `WS_URL` WebSocket mode subscribing to Uniswap V2 `Sync` events (`eth_subscribe`) with HTTP polling fallback.
+  - Added bidirectional (`A->B` and `B->A`) and multi-pair (`TARGET_TOKENS` comma-separated) scanning.
+  - Added paper-trade (`DRY_RUN=true`) SQLite/CSV logging (`PAPER_<dir>_<ts>`).
+- Checked `cast block-number --rpc-url https://mainnet.base.org`: failed with `invalid peer certificate: UnknownIssuer` due to local proxy `127.0.0.1:62346` (`HTTP_PROXY` / `HTTPS_PROXY`), blocking both `cargo` crate downloads and `anvil` live L2 forking until the proxy's root CA is trusted in Windows.
+
