@@ -4,15 +4,15 @@ use crate::tax::evaluate_profitability;
 use alloy::network::EthereumWallet;
 use alloy::primitives::{Address, U256};
 use alloy::providers::{Provider, ProviderBuilder, WsConnect};
-use alloy::rpc::types::Filter;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
-use alloy::sol_types::SolEvent;
 use alloy::transports::Transport;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use std::str::FromStr;
 use tracing::{error, info, warn};
+
+const PAPER_FALLBACK_GAS_UNITS: u64 = 350_000;
 
 sol! {
     #[sol(rpc)]
@@ -31,8 +31,6 @@ sol! {
             uint256 _minProfit
         ) external;
     }
-
-    event Sync(uint112 reserve0, uint112 reserve1);
 }
 
 pub async fn run_ws_loop(cfg: &BotConfig, logger: &TaxLogger) -> Result<()> {
@@ -50,16 +48,16 @@ pub async fn run_ws_loop(cfg: &BotConfig, logger: &TaxLogger) -> Result<()> {
         .await
         .context("Failed to connect WebSocket provider")?;
 
-    // Subscribe to Uniswap V2 Sync events for sub-second reserve updates
-    let filter = Filter::new().event_signature(Sync::SIGNATURE_HASH);
+    // Subscribe to new block headers (1 event per L2 block, avoids public RPC rate limits)
     let mut sub = provider
-        .subscribe_logs(&filter)
+        .subscribe_blocks()
         .await
-        .context("Failed to subscribe to Sync logs")?;
+        .context("Failed to subscribe to newHeads")?;
 
-    info!(ws = %ws_url, "Subscribed to live DEX Sync events");
+    info!(ws = %ws_url, "Subscribed to live L2 block headers");
 
-    while let Ok(_log) = sub.recv().await {
+    while let Ok(header) = sub.recv().await {
+        info!(block = header.number, "Scanning new block");
         if let Err(e) = scan_all_pairs(&provider, cfg, logger).await {
             error!("WebSocket scan error: {e:#}");
         }
@@ -183,8 +181,17 @@ where
     let estimated_gas = match call_builder.estimate_gas().await {
         Ok(g) => g,
         Err(e) => {
-            warn!(token = %token_str, dir = dir_label, "estimateGas reverted: {e}");
-            return Ok(());
+            if cfg.dry_run {
+                warn!(
+                    token = %token_str,
+                    dir = dir_label,
+                    "estimateGas unavailable in DRY_RUN ({e}); using conservative fallback ({PAPER_FALLBACK_GAS_UNITS} gas)"
+                );
+                PAPER_FALLBACK_GAS_UNITS
+            } else {
+                warn!(token = %token_str, dir = dir_label, "estimateGas reverted: {e}");
+                return Ok(());
+            }
         }
     };
 

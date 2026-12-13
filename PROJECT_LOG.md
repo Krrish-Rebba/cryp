@@ -81,3 +81,10 @@
 ### Step 8: Paper-Test Runner Script
 - Added `scripts/run_paper_test.ps1` to automate compiling `FlashLoanArbitrage.sol`, deploying to `http://127.0.0.1:8545`, updating `CONTRACT_ADDRESS` in `.env`, and launching `bot/target/release/cryp-arb-bot.exe`.
 
+### Step 9: Live Base Mainnet WebSocket Paper-Trading Upgrade
+- Updated `bot/src/scanner.rs`:
+  - Switched WebSocket mode to `provider.subscribe_blocks()` (`newHeads`) to scan every new Base block without triggering public RPC log-filter rate limits.
+  - Added `PAPER_FALLBACK_GAS_UNITS = 350_000` in `DRY_RUN=true` mode when `estimate_gas` is unavailable on live RPCs (never used when `DRY_RUN=false`).
+- Verified `cargo test --offline` (3 passed, 0 failed) and `cargo build --release --offline` (17.79s).
+- Updated gitignored `.env` to `RPC_URL=https://mainnet.base.org`, `WS_URL=wss://base-rpc.publicnode.com`, `DRY_RUN=true`.
+
