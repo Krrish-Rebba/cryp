@@ -66,3 +66,15 @@
 - Fixed `Provider<T>` transport generic bound (`T: Transport + Clone, P: Provider<T>`) in `bot/src/scanner.rs` for `alloy 0.8.3`.
 - Ran `cargo test --offline` in `bot/`: compiled cleanly in 13.56s (`3 passed; 0 failed`).
 
+### Step 7: Local Base Mainnet Anvil Fork Deployment & Paper-Test Configuration
+- Verified Anvil Base Mainnet fork (`chainId = 0x2105` / `8453`) running on `http://127.0.0.1:8545`.
+- Verified Base Mainnet addresses on fork via `cast`:
+  - `Aave V3 PoolAddressesProvider`: `0xe20fCBdBfFC4Dd138cE8b2E6FBb6CB49777ad64D` -> `Pool`: `0xA238Dd80C259a72e81d7e4664a9801593F98d1c5`
+  - `Uniswap V2 Router02`: `0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24`
+  - `BaseSwap Router02`: `0x327Df1E6de05895d2ab08513aaDD9313Fe505d86`
+  - `WETH`: `0x4200000000000000000000000000000000000006`
+  - `USDC`: `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`
+- Enabled `optimizer = true` and `via_ir = true` in `contracts/foundry.toml` (resolving `Stack too deep` in `executeOperation`).
+- Deployed `FlashLoanArbitrage` (`BYTECODE_LEN: 8360`) to local Anvil fork at `0xdd052acfcdd62f9b2b8ccff19badda8219c6d084` (`tx: 0x95c888da0091af67ce47d7101fb4aee128ffbc55494fb924e05fea8911683735`).
+- Configured gitignored `.env` for `DRY_RUN=true` paper trading.
+
