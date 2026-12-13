@@ -36,7 +36,8 @@
 - **Solidity Compiler (`solc 0.8.20`):** `forge` failed to auto-download `solc` due to `invalid peer certificate: UnknownIssuer` (`rustls`/proxy TLS). Downloaded `solc-windows-amd64-v0.8.20+commit.a1b79de6.exe` directly via PowerShell to `C:\Users\Krrish Rebba\.svm\0.8.20\solc-0.8.20.exe`.
 - **Foundry Path Issue on Windows:** `forge build`/`forge test` passes `--base-path` containing the non-ASCII folder `ドキュメント`, which `solc-0.8.20.exe` mangles to `??????` (`Base path does not exist: "/Users/Krrish Rebba/OneDrive/??????/cryp/contracts"`, exit code `1`, `os error 232`).
   - Verified `FlashLoanArbitrage.sol` compiles cleanly (`EXIT:0`) when invoked directly with `solc-0.8.20.exe` using the Windows 8.3 short path (`c:\Users\KRRISH~1\OneDrive\9831~1\cryp\CONTRA~1`).
-- **Rust (`1.100.1`):** `rustup` failed with `UnknownIssuer` / `SEC_E_UNTRUSTED_ROOT (0x80090325)`. Installed `Rustlang.Rust.MSVC` (`1.100.1`) via `winget` (`rustc 1.100.1`, `cargo 1.100.1`).
+- **Rust (`1.100.1`):** `rustup` failed with `UnknownIssuer` / `SEC_E_UNTRUSTED_ROOT (0x80090325)`. Installed `Rustlang.Rust.MSVC` (`1.100.1`) via `winget` (`rustc 1.100.1`, `cargo 1.100.1`, completed cleanly).
+- **Verified Rust `tax.rs` Unit Tests:** Ran `rustc --test bot\src\tax.rs` -> `3 passed; 0 failed` (`test_scenario_b_small_l2_loan_profitable`, `test_scenario_c_medium_l2_loan_profitable`, `test_scenario_d_high_gas_mev_fails_post_tax`).
 - **Cargo Network Blocker:** `cargo test` failed to fetch `crates.io` index (`[60] SSL peer certificate or SSH remote key was not OK (schannel: SEC_E_UNTRUSTED_ROOT (0x80090325))` via local HTTP CONNECT proxy).
 
 ### Step 4: Files Created
