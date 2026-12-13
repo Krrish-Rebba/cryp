@@ -8,6 +8,7 @@ use alloy::rpc::types::Filter;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use alloy::sol_types::SolEvent;
+use alloy::transports::Transport;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use std::str::FromStr;
@@ -80,11 +81,15 @@ pub async fn run_http_cycle(cfg: &BotConfig, logger: &TaxLogger) -> Result<()> {
     scan_all_pairs(&provider, cfg, logger).await
 }
 
-async fn scan_all_pairs<P: Provider>(
+async fn scan_all_pairs<T, P>(
     provider: &P,
     cfg: &BotConfig,
     logger: &TaxLogger,
-) -> Result<()> {
+) -> Result<()>
+where
+    T: Transport + Clone,
+    P: Provider<T>,
+{
     let router_a = Address::from_str(&cfg.router_a).context("Invalid ROUTER_A")?;
     let router_b = Address::from_str(&cfg.router_b).context("Invalid ROUTER_B")?;
     let weth = Address::from_str(&cfg.weth_address).context("Invalid WETH_ADDRESS")?;
@@ -122,7 +127,7 @@ async fn scan_all_pairs<P: Provider>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn evaluate_direction<P: Provider>(
+async fn evaluate_direction<T, P>(
     provider: &P,
     cfg: &BotConfig,
     logger: &TaxLogger,
@@ -133,7 +138,11 @@ async fn evaluate_direction<P: Provider>(
     token: Address,
     token_str: &str,
     dir_label: &str,
-) -> Result<()> {
+) -> Result<()>
+where
+    T: Transport + Clone,
+    P: Provider<T>,
+{
     let r1 = IUniswapV2Router::new(first_router, provider);
     let r2 = IUniswapV2Router::new(second_router, provider);
     let arb_contract = IFlashLoanArbitrage::new(arb_addr, provider);

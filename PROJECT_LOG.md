@@ -61,3 +61,8 @@
   - Added paper-trade (`DRY_RUN=true`) SQLite/CSV logging (`PAPER_<dir>_<ts>`).
 - Checked `cast block-number --rpc-url https://mainnet.base.org`: failed with `invalid peer certificate: UnknownIssuer` due to local proxy `127.0.0.1:62346` (`HTTP_PROXY` / `HTTPS_PROXY`), blocking both `cargo` crate downloads and `anvil` live L2 forking until the proxy's root CA is trusted in Windows.
 
+### Step 6: Cargo Build & Test Verification
+- User verified `cast block-number --rpc-url https://mainnet.base.org` (`69857248`) and downloaded all 399 `crates.io` dependencies (`alloy v0.8.3`, `rusqlite v0.32.1`, etc.) after clearing `HTTP_PROXY`/`HTTPS_PROXY`.
+- Fixed `Provider<T>` transport generic bound (`T: Transport + Clone, P: Provider<T>`) in `bot/src/scanner.rs` for `alloy 0.8.3`.
+- Ran `cargo test --offline` in `bot/`: compiled cleanly in 13.56s (`3 passed; 0 failed`).
+
