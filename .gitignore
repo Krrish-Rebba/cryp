@@ -12,6 +12,7 @@ out/
 cache/
 broadcast/
 node_modules/
+contracts/lib/
 
 # Local Tax / Trade Logs & Databases
 *.db

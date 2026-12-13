@@ -27,6 +27,29 @@
   - `gh`: `2.102.1` (authenticated as `Krrish-Rebba`)
 
 ### Step 2: Version Control Setup
-- Created `.gitignore` to exclude `.env`, `target/`, `out/`, `cache/`, `broadcast/`, `node_modules/`, and local `.db`/`.csv` tax logs.
+- Created `.gitignore` to exclude `.env`, `target/`, `out/`, `cache/`, `broadcast/`, `node_modules/`, `contracts/lib/`, and local `.db`/`.csv` tax logs.
 - Created `PROJECT_LOG.md`.
-- Initializing local Git repository and creating private GitHub repository `Krrish-Rebba/cryp`.
+- Initialized local Git repository (`main`) and created private GitHub repository `https://github.com/Krrish-Rebba/cryp`.
+
+### Step 3: Toolchain Installation & Observed Environment Findings
+- **Foundry (`v1.10.1`):** Installed `forge`, `anvil`, `cast` to `C:\Users\Krrish Rebba\.foundry\bin`.
+- **Solidity Compiler (`solc 0.8.20`):** `forge` failed to auto-download `solc` due to `invalid peer certificate: UnknownIssuer` (`rustls`/proxy TLS). Downloaded `solc-windows-amd64-v0.8.20+commit.a1b79de6.exe` directly via PowerShell to `C:\Users\Krrish Rebba\.svm\0.8.20\solc-0.8.20.exe`.
+- **Foundry Path Issue on Windows:** `forge build`/`forge test` passes `--base-path` containing the non-ASCII folder `ドキュメント`, which `solc-0.8.20.exe` mangles to `??????` (`Base path does not exist: "/Users/Krrish Rebba/OneDrive/??????/cryp/contracts"`, exit code `1`, `os error 232`).
+  - Verified `FlashLoanArbitrage.sol` compiles cleanly (`EXIT:0`) when invoked directly with `solc-0.8.20.exe` using the Windows 8.3 short path (`c:\Users\KRRISH~1\OneDrive\9831~1\cryp\CONTRA~1`).
+- **Rust (`1.100.1`):** `rustup` failed with `UnknownIssuer` / `SEC_E_UNTRUSTED_ROOT (0x80090325)`. Installed `Rustlang.Rust.MSVC` (`1.100.1`) via `winget` (`rustc 1.100.1`, `cargo 1.100.1`).
+- **Cargo Network Blocker:** `cargo test` failed to fetch `crates.io` index (`[60] SSL peer certificate or SSH remote key was not OK (schannel: SEC_E_UNTRUSTED_ROOT (0x80090325))` via local HTTP CONNECT proxy).
+
+### Step 4: Files Created
+- `.env.example` — Environment configuration template for L2 RPC, contract/router/token addresses, loan/profit thresholds, and Indian VDA tax settings.
+- `contracts/foundry.toml` — Foundry config targeting `solc 0.8.20` with `@aave/core-v3` and `@openzeppelin/contracts` remappings.
+- `contracts/package.json` — Installed `@aave/core-v3` and `@openzeppelin/contracts`.
+- `contracts/src/FlashLoanArbitrage.sol` — Generalized Aave V3 `FlashLoanSimpleReceiverBase` contract with `executeArbitrage`, `executeOperation` (atomic 50/50 treasury split to `savingsWallet`), `setSavingsWallet`, and `withdraw`.
+- `contracts/test/FlashLoanArbitrage.t.sol` — Foundry tests for 50/50 profit split, unprofitable trade revert, `onlyOwner`/`POOL` access control, and `withdraw`/`setSavingsWallet`.
+- `bot/Cargo.toml` — Rust crate manifest (`alloy`, `tokio`, `rusqlite`, `csv`, `dotenvy`, `chrono`, `tracing`, `anyhow`, `serde`).
+- `bot/src/config.rs` — `.env` loader (`BotConfig`).
+- `bot/src/tax.rs` — Indian VDA tax calculator (31.2% tax on gross swap gain with zero deductions, 1% TDS) with unit tests for Scenarios B, C, and D from `m.pdf`.
+- `bot/src/logger.rs` — SQLite (`vda_trades` table) + CSV (`trades_vda.csv`) logger (`TaxLogger`).
+- `bot/src/scanner.rs` — Arbitrage scanner (`IUniswapV2Router::getAmountsOut`), `eth_estimateGas` simulation, post-tax profitability gate, and `executeArbitrage` submission.
+- `bot/src/main.rs` — Tokio polling loop with `is_executing` reentrancy guard.
+- `README.md` — Project overview and setup instructions.
+
