@@ -78,3 +78,6 @@
 - Deployed `FlashLoanArbitrage` (`BYTECODE_LEN: 8360`) to local Anvil fork at `0xdd052acfcdd62f9b2b8ccff19badda8219c6d084` (`tx: 0x95c888da0091af67ce47d7101fb4aee128ffbc55494fb924e05fea8911683735`).
 - Configured gitignored `.env` for `DRY_RUN=true` paper trading.
 
+### Step 8: Paper-Test Runner Script
+- Added `scripts/run_paper_test.ps1` to automate compiling `FlashLoanArbitrage.sol`, deploying to `http://127.0.0.1:8545`, updating `CONTRACT_ADDRESS` in `.env`, and launching `bot/target/release/cryp-arb-bot.exe`.
+
