@@ -1,0 +1,142 @@
+use alloy::network::EthereumWallet;
+use alloy::primitives::{Address, U256};
+use alloy::providers::ProviderBuilder;
+use alloy::signers::local::PrivateKeySigner;
+use alloy::sol;
+use anyhow::{Context, Result};
+use chrono::Utc;
+use shared::config::SystemConfig;
+use shared::ledger::VirtualLedger;
+use shared::types::SimulatedTrade;
+use std::str::FromStr;
+use tokio::sync::mpsc;
+use tracing::{error, info, warn};
+
+sol! {
+    #[sol(rpc)]
+    interface IFlashArbExecutor {
+        function executeArbitrage(
+            address _asset,
+            uint256 _amount,
+            address _routerA,
+            address _routerB,
+            address _tokenOut,
+            uint256 _minOnChainProfit
+        ) external;
+    }
+}
+
+pub async fn run_executor(
+    cfg: SystemConfig,
+    ledger: VirtualLedger,
+    mut rx: mpsc::Receiver<SimulatedTrade>,
+) -> Result<()> {
+    let signer: PrivateKeySigner = cfg.private_key.parse().context("Invalid PRIVATE_KEY")?;
+    let wallet = EthereumWallet::from(signer);
+    let url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
+    let provider = ProviderBuilder::new()
+        .with_recommended_fillers()
+        .wallet(wallet)
+        .on_http(url);
+
+    let executor_addr = Address::from_str(&cfg.contract_address).context("Invalid CONTRACT_ADDRESS")?;
+    let executor = IFlashArbExecutor::new(executor_addr, &provider);
+    let max_gas_wei = (cfg.max_gas_gwei as u128) * 1_000_000_000;
+
+    while let Some(trade) = rx.recv().await {
+        let summary = ledger.summary()?;
+        if summary.daily_reverts >= cfg.max_daily_reverts {
+            error!(
+                reverts = summary.daily_reverts,
+                max = cfg.max_daily_reverts,
+                "Circuit breaker tripped: daily revert limit reached; halting execution"
+            );
+            break;
+        }
+
+        if trade.gas_price_wei > max_gas_wei {
+            warn!(
+                gas_price_wei = trade.gas_price_wei,
+                max_gas_wei,
+                "Gas price exceeds MAX_GAS_GWEI cap; skipping trade"
+            );
+            continue;
+        }
+
+        if cfg.dry_run {
+            let shadow_id = format!(
+                "SHADOW_{}_{}",
+                trade.signal.direction_label,
+                Utc::now().timestamp_millis()
+            );
+            let updated = ledger.record_trade(
+                &shadow_id,
+                trade.signal.block_number,
+                &trade,
+                cfg.eth_inr_rate,
+                true,
+            )?;
+            info!(
+                id = %shadow_id,
+                net_inr = format!("{:.2}", trade.true_net_profit_inr),
+                cumulative_net_inr = format!("{:.2}", updated.cumulative_true_net_profit_inr),
+                tax_reserve_inr = format!("{:.2}", updated.cumulative_tax_reserve_inr),
+                milestone_inr = cfg.scale_out_target_inr,
+                "Shadow/paper trade recorded"
+            );
+            continue;
+        }
+
+        let gas_limit = (trade.estimated_gas_units * 120) / 100;
+        let call = executor
+            .executeArbitrage(
+                trade.signal.pair.base_token,
+                U256::from(trade.signal.candidate_loan_wei),
+                trade.signal.first_router,
+                trade.signal.second_router,
+                trade.signal.pair.quote_token,
+                trade.min_onchain_profit_wei,
+            )
+            .gas(gas_limit);
+
+        match call.send().await {
+            Ok(pending) => {
+                let tx_hash = format!("{:#x}", pending.tx_hash());
+                match pending.get_receipt().await {
+                    Ok(receipt) if receipt.status() => {
+                        let blk = receipt.block_number.unwrap_or(trade.signal.block_number);
+                        let updated = ledger.record_trade(
+                            &tx_hash,
+                            blk,
+                            &trade,
+                            cfg.eth_inr_rate,
+                            false,
+                        )?;
+                        info!(
+                            tx_hash = %tx_hash,
+                            block = blk,
+                            cumulative_net_inr = format!("{:.2}", updated.cumulative_true_net_profit_inr),
+                            "Live arbitrage confirmed"
+                        );
+                        if updated.cumulative_true_net_profit_inr >= cfg.scale_out_target_inr {
+                            info!(
+                                cumulative_net_inr = updated.cumulative_true_net_profit_inr,
+                                "Phase 4 milestone reached: ready to extract INR 500 principal and trade on house money"
+                            );
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        let reverts = ledger.record_revert()?;
+                        warn!(tx_hash = %tx_hash, daily_reverts = reverts, "Transaction reverted or receipt failed");
+                    }
+                }
+            }
+            Err(e) => {
+                let reverts = ledger.record_revert()?;
+                warn!(daily_reverts = reverts, "Failed to submit transaction: {e}");
+            }
+        }
+    }
+
+    Ok(())
+}

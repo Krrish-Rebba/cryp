@@ -1,13 +1,8 @@
-mod config;
-mod logger;
-mod scanner;
-mod tax;
-
 use anyhow::Result;
-use config::BotConfig;
-use logger::TaxLogger;
-use std::time::Duration;
-use tokio::time::sleep;
+use shared::config::SystemConfig;
+use shared::ledger::VirtualLedger;
+use shared::types::{ArbitrageSignal, SimulatedTrade};
+use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 #[tokio::main]
@@ -19,31 +14,63 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cfg = BotConfig::from_env()?;
-    let logger = TaxLogger::new(&cfg.tax_db_path, &cfg.tax_csv_path)?;
+    let cfg = SystemConfig::from_env()?;
+    let ledger = VirtualLedger::new(&cfg.tax_db_path, &cfg.tax_csv_path)?;
 
     info!(
         rpc = %cfg.rpc_url,
         ws = ?cfg.ws_url,
-        contract = %cfg.contract_address,
-        pairs = cfg.target_tokens.len(),
+        balancer_vault = %cfg.balancer_vault,
+        min_net_inr = cfg.min_net_profit_inr,
         dry_run = cfg.dry_run,
-        "Starting Rust Flash Loan Arbitrage Bot"
+        "Starting 4-Worker L2 Flash Loan Arbitrage Pipeline"
     );
 
-    if cfg.ws_url.is_some() {
-        loop {
-            if let Err(e) = scanner::run_ws_loop(&cfg, &logger).await {
-                warn!("WebSocket loop disconnected ({e:#}); retrying in {}ms", cfg.poll_interval_ms);
-                sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
-            }
-        }
-    } else {
-        loop {
-            if let Err(e) = scanner::run_http_cycle(&cfg, &logger).await {
-                error!("HTTP scan cycle error: {e:#}");
-            }
-            sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
+    // Worker 1: Discovery
+    let mut watchlist = discovery::discover_active_pairs(&cfg).await?;
+    if watchlist.is_empty() {
+        warn!("Discovery returned 0 active pairs on factories; falling back to configured TARGET_TOKENS");
+        let weth = cfg.weth_address.parse()?;
+        let router_a = cfg.router_a.parse()?;
+        let router_b = cfg.router_b.parse()?;
+        for (idx, t) in cfg.target_tokens.iter().enumerate() {
+            watchlist.push(shared::types::WatchedPair {
+                symbol: format!("CFG_PAIR_{idx}"),
+                base_token: weth,
+                quote_token: t.parse()?,
+                router_a,
+                router_b,
+            });
         }
     }
+
+    let (sig_tx, sig_rx) = mpsc::channel::<ArbitrageSignal>(128);
+    let (sim_tx, sim_rx) = mpsc::channel::<SimulatedTrade>(64);
+
+    // Worker 2: Monitor
+    let mon_cfg = cfg.clone();
+    let mon_handle = tokio::spawn(async move {
+        if let Err(e) = monitor::run_monitor(mon_cfg, watchlist, sig_tx).await {
+            error!("Monitor worker exited: {e:#}");
+        }
+    });
+
+    // Worker 3: Simulator
+    let sim_cfg = cfg.clone();
+    let sim_handle = tokio::spawn(async move {
+        if let Err(e) = simulator::run_simulator(sim_cfg, sig_rx, sim_tx).await {
+            error!("Simulator worker exited: {e:#}");
+        }
+    });
+
+    // Worker 4: Executor
+    let exec_cfg = cfg.clone();
+    let exec_handle = tokio::spawn(async move {
+        if let Err(e) = executor::run_executor(exec_cfg, ledger, sim_rx).await {
+            error!("Executor worker exited: {e:#}");
+        }
+    });
+
+    let _ = tokio::try_join!(mon_handle, sim_handle, exec_handle)?;
+    Ok(())
 }

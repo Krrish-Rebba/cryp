@@ -88,3 +88,14 @@
 - Verified `cargo test --offline` (3 passed, 0 failed) and `cargo build --release --offline` (17.79s).
 - Updated gitignored `.env` to `RPC_URL=https://mainnet.base.org`, `WS_URL=wss://base-rpc.publicnode.com`, `DRY_RUN=true`.
 
+### Step 10: Hydrogen Spec Multi-Worker Workspace & Balancer V2 Executor
+- Implemented `contracts/src/FlashArbExecutor.sol` (zero-fee Balancer V2 `IFlashLoanRecipient` with `minOnChainProfit` guard and 50/50 treasury split) and `contracts/test/FlashArbExecutor.t.sol`; compiled `FlashArbExecutor.sol` cleanly with `solc 0.8.20` (`SOLC_EXIT:0`).
+- Converted repository to a Cargo workspace (`Cargo.toml`) with 5 modular crates matching `flash_loan_arbitrage_hydrogen_spec.json`:
+  - `crates/shared`: `SystemConfig`, exact Indian VDA tax equations (`0.312 * max(0, gross_gain_inr)`, break-even & `>= INR 85` target formulas, 1% TDS tracking), `VirtualLedger` (SQLite + CSV).
+  - `crates/discovery`: `bot_1_discovery` factory `getPair` + `getReserves` dead-pool filter.
+  - `crates/monitor`: `bot_2_monitor` WebSocket (`subscribe_blocks`) / HTTP multi-size bidirectional scanner emitting `ArbitrageSignal` over `mpsc`.
+  - `crates/simulator`: `bot_3_simulator` `eth_estimateGas` (with `DRY_RUN` `350,000` gas fallback) + `>= INR 85` post-tax filter emitting `SimulatedTrade`.
+  - `crates/executor`: `bot_4_executor` with `max_daily_reverts = 3` circuit breaker, `MAX_GAS_GWEI` cap, shadow/paper ledger logging, and `INR 1,500` Phase-4 milestone tracking.
+  - `bot/src/main.rs`: Orchestrates all 4 async workers via `tokio::sync::mpsc` channels.
+- Verified `cargo check --workspace --offline`, `cargo test --workspace --offline`, and `cargo build --release --workspace --offline` (exit code `0`, `2m 11s`).
+
