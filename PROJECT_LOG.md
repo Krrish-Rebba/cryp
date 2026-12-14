@@ -124,3 +124,7 @@
 - Updated `LOAN_SIZES_WEI` in `.env` and `.env.example` to `0.01 WETH` and `0.05 WETH` to reduce slippage on thin BaseSwap V2 pools.
 - Rebuilt `cargo build --release --workspace --offline` (`18.11s`, exit code `0`).
 
+### Step 16: 15:00 Cutoff & Paper-Test Final Result
+- Stopped `cryp-arb-bot` (`PID 23852`, ran `14:48:14`–`15:00:10`, `CPU: 1.69s`) and verified all bot/anvil tasks stopped (`ALL_STOPPED`).
+- Verified `trades_vda.csv` (`217` bytes, header only) and `trades.db` (`16,384` bytes): `0` trades logged, `INR 0.00` simulated net profit.
+
