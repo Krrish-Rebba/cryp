@@ -6,8 +6,9 @@ use anyhow::{Context, Result};
 use futures::future::join_all;
 use shared::config::SystemConfig;
 use shared::types::{ArbitrageSignal, WatchedPair};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
@@ -120,6 +121,7 @@ where
     P: Provider<T>,
 {
     let mut futs = Vec::new();
+    let sem = Arc::new(Semaphore::new(6));
 
     for pair in watchlist {
         for (first_router, second_router, dir_label) in [
@@ -127,7 +129,9 @@ where
             (pair.router_b, pair.router_a, "B->A"),
         ] {
             for &loan_wei in &cfg.loan_sizes_wei {
+                let sem_ref = Arc::clone(&sem);
                 futs.push(async move {
+                    let _permit = sem_ref.acquire().await.ok()?;
                     let r1 = IUniswapV2Router::new(first_router, provider);
                     let r2 = IUniswapV2Router::new(second_router, provider);
                     let loan_u256 = U256::from(loan_wei);

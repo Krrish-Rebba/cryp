@@ -119,3 +119,8 @@
 - Increased WS short-disconnect fallback window to `60s`, added `best_pair` + `best_spread_bps` to `Monitor HTTP heartbeat` every 5 polls, and set `WS_URL=` in `.env` for stable HTTP polling.
 - Rebuilt `cargo build --release --workspace --offline` (`19.09s`, exit code `0`).
 
+### Step 15: RPC Concurrency Cap & Slippage-Tuned Loan Sizes
+- Added `tokio::sync::Semaphore` (`6` concurrent permits) to `scan_watchlist` in `crates/monitor/src/lib.rs` to prevent public RPC rate-limiting (`best_pair=none`).
+- Updated `LOAN_SIZES_WEI` in `.env` and `.env.example` to `0.01 WETH` and `0.05 WETH` to reduce slippage on thin BaseSwap V2 pools.
+- Rebuilt `cargo build --release --workspace --offline` (`18.11s`, exit code `0`).
+
