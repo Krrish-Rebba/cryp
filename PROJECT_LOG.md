@@ -99,3 +99,8 @@
   - `bot/src/main.rs`: Orchestrates all 4 async workers via `tokio::sync::mpsc` channels.
 - Verified `cargo check --workspace --offline`, `cargo test --workspace --offline`, and `cargo build --release --workspace --offline` (exit code `0`, `2m 11s`).
 
+### Step 11: Monitor WebSocket Reconnect & HTTP Fallback Fix
+- Fixed `crates/monitor/src/lib.rs`: `run_ws_monitor` returning `Ok(())` when `wss://base-rpc.publicnode.com` closed the pubsub channel previously broke out of the monitor loop and exited the bot.
+- Updated `run_monitor` to reconnect on stream close, fall back automatically to HTTP polling (`https://mainnet.base.org`) after 3 consecutive short (<15s) disconnects, and log `Monitor scanning live block` periodically.
+- Rebuilt `cargo build --release --workspace --offline` (`49.74s`, exit code `0`).
+

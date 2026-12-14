@@ -23,27 +23,40 @@ pub async fn run_monitor(
     tx: mpsc::Sender<ArbitrageSignal>,
 ) -> Result<()> {
     if let Some(ws_url) = &cfg.ws_url {
+        let mut consecutive_short_disconnects: u32 = 0;
         loop {
+            let started = std::time::Instant::now();
             match run_ws_monitor(ws_url, &cfg, &watchlist, &tx).await {
-                Ok(_) => break,
+                Ok(_) => {
+                    warn!("Monitor WebSocket stream ended; reconnecting in {}ms", cfg.poll_interval_ms);
+                }
                 Err(e) => {
                     warn!("Monitor WebSocket disconnected ({e:#}); reconnecting in {}ms", cfg.poll_interval_ms);
-                    sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
                 }
             }
-        }
-    } else {
-        let url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
-        let provider = ProviderBuilder::new().on_http(url);
-        loop {
-            let block_num = provider.get_block_number().await.unwrap_or_default();
-            if let Err(e) = scan_watchlist(&provider, block_num, &cfg, &watchlist, &tx).await {
-                error!("Monitor HTTP scan error: {e:#}");
+            if started.elapsed() < Duration::from_secs(15) {
+                consecutive_short_disconnects += 1;
+            } else {
+                consecutive_short_disconnects = 0;
+            }
+            if consecutive_short_disconnects >= 3 {
+                warn!("WebSocket unstable on public RPC; falling back to HTTP polling ({})", cfg.rpc_url);
+                break;
             }
             sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
         }
     }
-    Ok(())
+
+    let url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
+    let provider = ProviderBuilder::new().on_http(url);
+    info!(rpc = %cfg.rpc_url, pairs = watchlist.len(), "Monitor running in HTTP polling mode");
+    loop {
+        let block_num = provider.get_block_number().await.unwrap_or_default();
+        if let Err(e) = scan_watchlist(&provider, block_num, &cfg, &watchlist, &tx).await {
+            error!("Monitor HTTP scan error: {e:#}");
+        }
+        sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
+    }
 }
 
 async fn run_ws_monitor(
@@ -64,7 +77,12 @@ async fn run_ws_monitor(
 
     info!(ws = %ws_url, pairs = watchlist.len(), "Monitor subscribed to live L2 blocks");
 
+    let mut blocks_seen: u64 = 0;
     while let Ok(header) = sub.recv().await {
+        blocks_seen += 1;
+        if blocks_seen == 1 || blocks_seen % 10 == 0 {
+            info!(block = header.number, blocks_seen, "Monitor scanning live block");
+        }
         if let Err(e) = scan_watchlist(&provider, header.number, cfg, watchlist, tx).await {
             error!(block = header.number, "Monitor block scan error: {e:#}");
         }
