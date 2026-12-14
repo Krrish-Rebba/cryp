@@ -50,10 +50,25 @@ pub async fn run_monitor(
     let url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
     let provider = ProviderBuilder::new().on_http(url);
     info!(rpc = %cfg.rpc_url, pairs = watchlist.len(), "Monitor running in HTTP polling mode");
+    let mut poll_count: u64 = 0;
     loop {
+        poll_count += 1;
         let block_num = provider.get_block_number().await.unwrap_or_default();
-        if let Err(e) = scan_watchlist(&provider, block_num, &cfg, &watchlist, &tx).await {
-            error!("Monitor HTTP scan error: {e:#}");
+        match scan_watchlist(&provider, block_num, &cfg, &watchlist, &tx).await {
+            Ok(best_spread_bps) => {
+                if poll_count == 1 || poll_count % 10 == 0 {
+                    info!(
+                        poll = poll_count,
+                        block = block_num,
+                        pairs = watchlist.len(),
+                        best_spread_bps = format!("{best_spread_bps:.2}"),
+                        "Monitor HTTP heartbeat"
+                    );
+                }
+            }
+            Err(e) => {
+                error!("Monitor HTTP scan error: {e:#}");
+            }
         }
         sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
     }
@@ -97,11 +112,13 @@ async fn scan_watchlist<T, P>(
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
     tx: &mpsc::Sender<ArbitrageSignal>,
-) -> Result<()>
+) -> Result<f64>
 where
     T: Transport + Clone,
     P: Provider<T>,
 {
+    let mut best_spread_bps: f64 = f64::NEG_INFINITY;
+
     for pair in watchlist {
         for (first_router, second_router, dir_label) in [
             (pair.router_a, pair.router_b, "A->B"),
@@ -135,6 +152,11 @@ where
                 };
 
                 let final_wei: u128 = final_out.try_into().unwrap_or(u128::MAX);
+                let spread_bps = ((final_wei as f64 - loan_wei as f64) / loan_wei as f64) * 10_000.0;
+                if spread_bps > best_spread_bps {
+                    best_spread_bps = spread_bps;
+                }
+
                 if final_wei > loan_wei {
                     let signal = ArbitrageSignal {
                         block_number,
@@ -146,11 +168,11 @@ where
                         expected_final_wei: final_wei,
                     };
                     if tx.send(signal).await.is_err() {
-                        return Ok(());
+                        return Ok(best_spread_bps);
                     }
                 }
             }
         }
     }
-    Ok(())
+    Ok(if best_spread_bps.is_finite() { best_spread_bps } else { 0.0 })
 }

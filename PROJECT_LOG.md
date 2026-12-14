@@ -104,3 +104,8 @@
 - Updated `run_monitor` to reconnect on stream close, fall back automatically to HTTP polling (`https://mainnet.base.org`) after 3 consecutive short (<15s) disconnects, and log `Monitor scanning live block` periodically.
 - Rebuilt `cargo build --release --workspace --offline` (`49.74s`, exit code `0`).
 
+### Step 12: Long-Tail Pair Discovery & HTTP Heartbeat
+- Upgraded `crates/discovery/src/lib.rs` to scan the latest 80 pairs on `FACTORY_B` (BaseSwap), cross-check `FACTORY_A` (Uniswap V2), and filter for shared WETH pairs with `>= 0.05 WETH` liquidity (up to 15 pairs).
+- Upgraded `crates/monitor/src/lib.rs` to log `Monitor HTTP heartbeat` on poll #1 and every 10 polls with `block`, `pairs`, and `best_spread_bps`.
+- Verified `cargo test --workspace --offline` (`shared`: 2 passed, 0 failed) and `cargo build --release --workspace --offline` (`13.94s`, exit code `0`).
+
