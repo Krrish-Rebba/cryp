@@ -3,6 +3,7 @@ use alloy::providers::{Provider, ProviderBuilder, WsConnect};
 use alloy::sol;
 use alloy::transports::Transport;
 use anyhow::{Context, Result};
+use futures::future::join_all;
 use shared::config::SystemConfig;
 use shared::types::{ArbitrageSignal, WatchedPair};
 use std::time::Duration;
@@ -34,7 +35,7 @@ pub async fn run_monitor(
                     warn!("Monitor WebSocket disconnected ({e:#}); reconnecting in {}ms", cfg.poll_interval_ms);
                 }
             }
-            if started.elapsed() < Duration::from_secs(15) {
+            if started.elapsed() < Duration::from_secs(60) {
                 consecutive_short_disconnects += 1;
             } else {
                 consecutive_short_disconnects = 0;
@@ -55,12 +56,13 @@ pub async fn run_monitor(
         poll_count += 1;
         let block_num = provider.get_block_number().await.unwrap_or_default();
         match scan_watchlist(&provider, block_num, &cfg, &watchlist, &tx).await {
-            Ok(best_spread_bps) => {
-                if poll_count == 1 || poll_count % 10 == 0 {
+            Ok((best_spread_bps, best_label)) => {
+                if poll_count == 1 || poll_count % 5 == 0 {
                     info!(
                         poll = poll_count,
                         block = block_num,
                         pairs = watchlist.len(),
+                        best_pair = %best_label,
                         best_spread_bps = format!("{best_spread_bps:.2}"),
                         "Monitor HTTP heartbeat"
                     );
@@ -112,67 +114,81 @@ async fn scan_watchlist<T, P>(
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
     tx: &mpsc::Sender<ArbitrageSignal>,
-) -> Result<f64>
+) -> Result<(f64, String)>
 where
     T: Transport + Clone,
     P: Provider<T>,
 {
-    let mut best_spread_bps: f64 = f64::NEG_INFINITY;
+    let mut futs = Vec::new();
 
     for pair in watchlist {
         for (first_router, second_router, dir_label) in [
             (pair.router_a, pair.router_b, "A->B"),
             (pair.router_b, pair.router_a, "B->A"),
         ] {
-            let r1 = IUniswapV2Router::new(first_router, provider);
-            let r2 = IUniswapV2Router::new(second_router, provider);
-
             for &loan_wei in &cfg.loan_sizes_wei {
-                let loan_u256 = U256::from(loan_wei);
-                let Ok(leg1) = r1
-                    .getAmountsOut(loan_u256, vec![pair.base_token, pair.quote_token])
-                    .call()
-                    .await
-                else {
-                    continue;
-                };
-                let Some(&mid_out) = leg1.amounts.get(1) else {
-                    continue;
-                };
+                futs.push(async move {
+                    let r1 = IUniswapV2Router::new(first_router, provider);
+                    let r2 = IUniswapV2Router::new(second_router, provider);
+                    let loan_u256 = U256::from(loan_wei);
 
-                let Ok(leg2) = r2
-                    .getAmountsOut(mid_out, vec![pair.quote_token, pair.base_token])
-                    .call()
-                    .await
-                else {
-                    continue;
-                };
-                let Some(&final_out) = leg2.amounts.get(1) else {
-                    continue;
-                };
+                    let leg1 = r1
+                        .getAmountsOut(loan_u256, vec![pair.base_token, pair.quote_token])
+                        .call()
+                        .await
+                        .ok()?;
+                    let &mid_out = leg1.amounts.get(1)?;
 
-                let final_wei: u128 = final_out.try_into().unwrap_or(u128::MAX);
-                let spread_bps = ((final_wei as f64 - loan_wei as f64) / loan_wei as f64) * 10_000.0;
-                if spread_bps > best_spread_bps {
-                    best_spread_bps = spread_bps;
-                }
+                    let leg2 = r2
+                        .getAmountsOut(mid_out, vec![pair.quote_token, pair.base_token])
+                        .call()
+                        .await
+                        .ok()?;
+                    let &final_out = leg2.amounts.get(1)?;
 
-                if final_wei > loan_wei {
-                    let signal = ArbitrageSignal {
-                        block_number,
-                        pair: pair.clone(),
-                        first_router,
-                        second_router,
-                        direction_label: dir_label,
-                        candidate_loan_wei: loan_wei,
-                        expected_final_wei: final_wei,
-                    };
-                    if tx.send(signal).await.is_err() {
-                        return Ok(best_spread_bps);
-                    }
-                }
+                    let final_wei: u128 = final_out.try_into().unwrap_or(u128::MAX);
+                    let spread_bps =
+                        ((final_wei as f64 - loan_wei as f64) / loan_wei as f64) * 10_000.0;
+
+                    Some((
+                        spread_bps,
+                        format!("{} {}", pair.symbol, dir_label),
+                        ArbitrageSignal {
+                            block_number,
+                            pair: pair.clone(),
+                            first_router,
+                            second_router,
+                            direction_label: dir_label,
+                            candidate_loan_wei: loan_wei,
+                            expected_final_wei: final_wei,
+                        },
+                    ))
+                });
             }
         }
     }
-    Ok(if best_spread_bps.is_finite() { best_spread_bps } else { 0.0 })
+
+    let results = join_all(futs).await;
+    let mut best_spread_bps: f64 = f64::NEG_INFINITY;
+    let mut best_label = String::from("none");
+
+    for item in results.into_iter().flatten() {
+        let (spread_bps, label, signal) = item;
+        if spread_bps > best_spread_bps {
+            best_spread_bps = spread_bps;
+            best_label = label;
+        }
+        if signal.expected_final_wei > signal.candidate_loan_wei && tx.send(signal).await.is_err() {
+            break;
+        }
+    }
+
+    Ok((
+        if best_spread_bps.is_finite() {
+            best_spread_bps
+        } else {
+            0.0
+        },
+        best_label,
+    ))
 }

@@ -114,3 +114,8 @@
 - Updated `crates/discovery/src/lib.rs`: lowered `MIN_WETH_RESERVE_WEI` to `0.01 WETH` and increased `MAX_FACTORY_SCAN` to `200`.
 - Rebuilt `cargo build --release --workspace --offline` (`15.66s`, exit code `0`).
 
+### Step 14: Parallelized Monitor Scanning & Clean HTTP Heartbeat
+- Parallelized `scan_watchlist` in `crates/monitor/src/lib.rs` using `futures::future::join_all` across all pairs, directions, and loan sizes.
+- Increased WS short-disconnect fallback window to `60s`, added `best_pair` + `best_spread_bps` to `Monitor HTTP heartbeat` every 5 polls, and set `WS_URL=` in `.env` for stable HTTP polling.
+- Rebuilt `cargo build --release --workspace --offline` (`19.09s`, exit code `0`).
+
