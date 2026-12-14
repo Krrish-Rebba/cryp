@@ -109,3 +109,8 @@
 - Upgraded `crates/monitor/src/lib.rs` to log `Monitor HTTP heartbeat` on poll #1 and every 10 polls with `block`, `pairs`, and `best_spread_bps`.
 - Verified `cargo test --workspace --offline` (`shared`: 2 passed, 0 failed) and `cargo build --release --workspace --offline` (`13.94s`, exit code `0`).
 
+### Step 13: Expanded Base Token Coverage & INR >= 1.0 Paper-Test Threshold
+- Updated `.env` and `.env.example`: set `MIN_NET_PROFIT_INR=1.0` and expanded `TARGET_TOKENS` to `USDC`, `BRETT`, `DEGEN`, `TOSHI`, `AERO`, and `cbBTC`.
+- Updated `crates/discovery/src/lib.rs`: lowered `MIN_WETH_RESERVE_WEI` to `0.01 WETH` and increased `MAX_FACTORY_SCAN` to `200`.
+- Rebuilt `cargo build --release --workspace --offline` (`15.66s`, exit code `0`).
+

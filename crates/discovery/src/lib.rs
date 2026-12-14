@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use std::str::FromStr;
 use tracing::{info, warn};
 
-const MIN_WETH_RESERVE_WEI: u128 = 50_000_000_000_000_000; // 0.05 WETH
-const MAX_FACTORY_SCAN: u64 = 80;
+const MIN_WETH_RESERVE_WEI: u128 = 10_000_000_000_000_000; // 0.01 WETH
+const MAX_FACTORY_SCAN: u64 = 200;
 const MAX_WATCHLIST_PAIRS: usize = 15;
 
 sol! {
