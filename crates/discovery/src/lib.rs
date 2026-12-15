@@ -9,7 +9,7 @@ use std::str::FromStr;
 use tracing::{info, warn};
 
 const MIN_WETH_RESERVE_WEI: u128 = 10_000_000_000_000_000; // 0.01 WETH
-const MAX_FACTORY_SCAN: u64 = 200;
+const MAX_FACTORY_SCAN: u64 = 50;
 const MAX_WATCHLIST_PAIRS: usize = 15;
 
 sol! {
@@ -70,26 +70,31 @@ pub async fn discover_active_pairs(cfg: &SystemConfig) -> Result<Vec<WatchedPair
         }
     }
 
-    // 2. Auto-discover recent shared WETH pairs from Factory B -> Factory A
+    // 2. Auto-discover recent active WETH pairs from Factory A (Uniswap V2) for V3<->V2 or V2<->V2
     if active.len() < MAX_WATCHLIST_PAIRS {
-        if let Ok(len_res) = factory_b.allPairsLength().call().await {
+        let scan_factory = if cfg.uniswap_v3_quoter.is_some() {
+            &factory_a
+        } else {
+            &factory_b
+        };
+        if let Ok(len_res) = scan_factory.allPairsLength().call().await {
             let total: u64 = len_res._0.try_into().unwrap_or(0);
             let start = total.saturating_sub(MAX_FACTORY_SCAN);
             info!(
-                factory_b_pairs = total,
+                factory_pairs = total,
                 scanning_from = start,
-                "Scanning Factory B for shared long-tail WETH pairs"
+                "Scanning recent factory pairs for long-tail WETH opportunities"
             );
 
             for idx in (start..total).rev() {
                 if active.len() >= MAX_WATCHLIST_PAIRS {
                     break;
                 }
-                let Ok(pair_res) = factory_b.allPairs(alloy::primitives::U256::from(idx)).call().await else {
+                let Ok(pair_res) = scan_factory.allPairs(alloy::primitives::U256::from(idx)).call().await else {
                     continue;
                 };
-                let pair_b_addr = pair_res.pair;
-                let pair_contract = IUniswapV2Pair::new(pair_b_addr, &provider);
+                let pair_addr = pair_res.pair;
+                let pair_contract = IUniswapV2Pair::new(pair_addr, &provider);
                 let (Ok(t0), Ok(t1)) = (pair_contract.token0().call().await, pair_contract.token1().call().await) else {
                     continue;
                 };
@@ -114,7 +119,7 @@ pub async fn discover_active_pairs(cfg: &SystemConfig) -> Result<Vec<WatchedPair
                     other,
                     router_a,
                     router_b,
-                    false,
+                    cfg.uniswap_v3_quoter.is_some(),
                     format!("LT_{idx}"),
                 )
                 .await

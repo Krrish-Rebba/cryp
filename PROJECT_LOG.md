@@ -140,3 +140,8 @@
 - Fixed `executor` crash (`table vda_trades has no column named symbol`) by adding legacy-table schema detection/migration in `crates/shared/src/ledger.rs` and clearing stale `trades.db` / `trades_vda.csv`.
 - Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`32.22s`, exit code `0`).
 
+### Step 19: Broadened 10-Token Watchlist & Faster Uniswap V2 Discovery
+- Expanded `TARGET_TOKENS` in `.env` and `.env.example` to 10 Base Mainnet tokens: `USDC`, `BRETT`, `DEGEN`, `TOSHI`, `AERO`, `cbBTC`, `VIRTUAL`, `AIXBT`, `MORPHO`, and `WELL`.
+- Updated `crates/discovery/src/lib.rs` (`MAX_FACTORY_SCAN = 50` on `FACTORY_A` Uniswap V2 when V3 Quoter is enabled) to discover newer active WETH pairs faster.
+- Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`18.03s`, exit code `0`).
+
