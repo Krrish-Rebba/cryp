@@ -8,10 +8,14 @@ pub struct SystemConfig {
     pub private_key: String,
     pub contract_address: String,
     pub balancer_vault: String,
+    pub multicall3: String,
     pub uniswap_v3_quoter: Option<String>,
     pub uniswap_v3_router: Option<String>,
     pub aerodrome_router: Option<String>,
     pub aerodrome_factory: Option<String>,
+    pub aero_cl_quoter: Option<String>,
+    pub aero_cl_router: Option<String>,
+    pub enable_factory_scan: bool,
     pub router_a: String,
     pub router_b: String,
     pub factory_a: String,
@@ -80,6 +84,16 @@ impl SystemConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let aero_cl_quoter = env::var("AERO_CL_QUOTER")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let aero_cl_router = env::var("AERO_CL_ROUTER")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         Ok(Self {
             rpc_url: required_env("RPC_URL")?,
             ws_url,
@@ -89,10 +103,17 @@ impl SystemConfig {
                 "BALANCER_VAULT",
                 "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
             ),
+            multicall3: env_or(
+                "MULTICALL3",
+                "0xcA11bde05977b3631167028862bE2a173976CA11",
+            ),
             uniswap_v3_quoter,
             uniswap_v3_router,
             aerodrome_router,
             aerodrome_factory,
+            aero_cl_quoter,
+            aero_cl_router,
+            enable_factory_scan: env_or("ENABLE_FACTORY_SCAN", "false").eq_ignore_ascii_case("true"),
             router_a: required_env("ROUTER_A")?,
             router_b: required_env("ROUTER_B")?,
             factory_a: env_or(

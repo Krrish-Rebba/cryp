@@ -151,3 +151,9 @@
 - Added `0.005 WETH` to `LOAN_SIZES_WEI` (`0.005`, `0.01`, `0.05 WETH`).
 - Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`25.76s`, exit code `0`).
 
+### Step 21: Multicall3 Batching, Aerodrome Slipstream CL, and Multi-DEX FlashArbExecutor
+- Updated `contracts/src/FlashArbExecutor.sol` (`SOLC_EXIT:0`) with `executeArbitrageMulti` supporting `UniswapV2`, `UniswapV3` (`SwapRouter02`), `AerodromeV2`, and `AerodromeCL` (`Slipstream`).
+- Added `MULTICALL3` (`0xcA11bde05977b3631167028862bE2a173976CA11`), `AERO_CL_QUOTER` (`0x254cF9E1E6e233aa1AC962CB9B05b2cfeAaE15b0`), `AERO_CL_ROUTER` (`0xBE6D8f0d05cC4be24d5167a3eF062215bE6D18a5`), and `ENABLE_FACTORY_SCAN=false` to `crates/shared/src/config.rs`, `.env`, and `.env.example` with `POLL_INTERVAL_MS=2000`.
+- Rewrote `crates/monitor/src/lib.rs` to batch all Leg 1 and Leg 2 quotes via `IMulticall3.aggregate3` (chunks of 80) across V2, Uniswap V3 (`0.01%`/`0.05%`/`0.30%`), Aerodrome V2, and Aerodrome Slipstream CL (`tickSpacing` `1`, `50`, `100`, `200`).
+- Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`34.52s`, exit code `0`).
+

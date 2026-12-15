@@ -70,8 +70,8 @@ pub async fn discover_active_pairs(cfg: &SystemConfig) -> Result<Vec<WatchedPair
         }
     }
 
-    // 2. Auto-discover recent active WETH pairs from Factory A (Uniswap V2) for V3<->V2 or V2<->V2
-    if active.len() < MAX_WATCHLIST_PAIRS {
+    // 2. Optional factory scan for long-tail WETH pairs (disabled by default for fast startup)
+    if cfg.enable_factory_scan && active.len() < MAX_WATCHLIST_PAIRS {
         let scan_factory = if cfg.uniswap_v3_quoter.is_some() {
             &factory_a
         } else {
