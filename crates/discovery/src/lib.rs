@@ -61,6 +61,7 @@ pub async fn discover_active_pairs(cfg: &SystemConfig) -> Result<Vec<WatchedPair
             token,
             router_a,
             router_b,
+            cfg.uniswap_v3_quoter.is_some(),
             format!("CFG_{idx}"),
         )
         .await
@@ -113,6 +114,7 @@ pub async fn discover_active_pairs(cfg: &SystemConfig) -> Result<Vec<WatchedPair
                     other,
                     router_a,
                     router_b,
+                    false,
                     format!("LT_{idx}"),
                 )
                 .await
@@ -136,6 +138,7 @@ async fn validate_cross_dex_pair<P: alloy::providers::Provider<alloy::transports
     token: Address,
     router_a: Address,
     router_b: Address,
+    allow_single_v2_for_v3: bool,
     symbol: String,
 ) -> Option<WatchedPair> {
     let pair_a = factory_a
@@ -151,13 +154,14 @@ async fn validate_cross_dex_pair<P: alloy::providers::Provider<alloy::transports
         .map(|r| r.pair)
         .unwrap_or(Address::ZERO);
 
-    if pair_a == Address::ZERO || pair_b == Address::ZERO {
-        return None;
-    }
+    let ok_a = pair_a != Address::ZERO && has_min_weth_liquidity(provider, pair_a, weth).await;
+    let ok_b = pair_b != Address::ZERO && has_min_weth_liquidity(provider, pair_b, weth).await;
 
-    let ok_a = has_min_weth_liquidity(provider, pair_a, weth).await;
-    let ok_b = has_min_weth_liquidity(provider, pair_b, weth).await;
-    if !ok_a || !ok_b {
+    if allow_single_v2_for_v3 {
+        if !ok_a && !ok_b {
+            return None;
+        }
+    } else if !ok_a || !ok_b {
         return None;
     }
 

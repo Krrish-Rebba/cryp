@@ -43,6 +43,7 @@ contract FlashArbExecutor is IFlashLoanRecipient {
     address public immutable owner;
     IBalancerVault public immutable vault;
     address public savingsWallet;
+    uint256 public sweepThreshold;
 
     struct ArbParams {
         address routerA;
@@ -62,6 +63,7 @@ contract FlashArbExecutor is IFlashLoanRecipient {
     );
 
     event SavingsWalletUpdated(address indexed oldWallet, address indexed newWallet);
+    event SweepThresholdUpdated(uint256 oldThreshold, uint256 newThreshold);
     event Withdrawn(address indexed token, address indexed to, uint256 amount);
 
     modifier onlyOwner() {
@@ -69,12 +71,19 @@ contract FlashArbExecutor is IFlashLoanRecipient {
         _;
     }
 
-    constructor(address _balancerVault, address _savingsWallet) {
+    constructor(address _balancerVault, address _savingsWallet, uint256 _sweepThreshold) {
         require(_balancerVault != address(0), "Invalid vault");
         require(_savingsWallet != address(0), "Invalid savings wallet");
         owner = msg.sender;
         vault = IBalancerVault(_balancerVault);
         savingsWallet = _savingsWallet;
+        sweepThreshold = _sweepThreshold;
+    }
+
+    function setSweepThreshold(uint256 _newThreshold) external onlyOwner {
+        uint256 old = sweepThreshold;
+        sweepThreshold = _newThreshold;
+        emit SweepThresholdUpdated(old, _newThreshold);
     }
 
     function setSavingsWallet(address _newSavingsWallet) external onlyOwner {
@@ -166,7 +175,7 @@ contract FlashArbExecutor is IFlashLoanRecipient {
         require(assetReceived >= amountOwed + arb.minOnChainProfit, "Unprofitable trade");
 
         uint256 netProfit = assetReceived - amountOwed;
-        uint256 savingsShare = netProfit / 2;
+        uint256 savingsShare = netProfit > sweepThreshold ? (netProfit / 2) : 0;
         uint256 operatingRetained = netProfit - savingsShare;
 
         if (savingsShare > 0) {

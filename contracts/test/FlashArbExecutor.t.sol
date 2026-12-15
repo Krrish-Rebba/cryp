@@ -76,7 +76,7 @@ contract FlashArbExecutorTest is Test {
         routerA = new MockDexRouter();
         routerB = new MockDexRouter();
         vault = new MockBalancerVault();
-        executor = new FlashArbExecutor(address(vault), savings);
+        executor = new FlashArbExecutor(address(vault), savings, 1.5 ether);
     }
 
     function test_BalancerZeroFeeArbitrage_Splits5050() public {
@@ -92,9 +92,27 @@ contract FlashArbExecutorTest is Test {
             1 ether
         );
 
+        // 2 ether > 1.5 ether sweepThreshold -> 50/50 split
         assertEq(weth.balanceOf(savings), 1 ether);
         assertEq(weth.balanceOf(address(executor)), 1 ether);
         assertEq(weth.balanceOf(address(vault)), 1000 ether);
+    }
+
+    function test_Retains100PctBelowSweepThreshold() public {
+        routerA.setRate(1e18);
+        routerB.setRate(1.001e18); // +0.1% spread -> 1 ether <= 1.5 ether sweepThreshold
+
+        executor.executeArbitrage(
+            address(weth),
+            1000 ether,
+            address(routerA),
+            address(routerB),
+            address(usdc),
+            0.5 ether
+        );
+
+        assertEq(weth.balanceOf(savings), 0);
+        assertEq(weth.balanceOf(address(executor)), 1 ether);
     }
 
     function test_RevertsWhenSpreadBelowMinProfit() public {

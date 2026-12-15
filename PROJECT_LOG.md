@@ -128,3 +128,10 @@
 - Stopped `cryp-arb-bot` (`PID 23852`, ran `14:48:14`–`15:00:10`, `CPU: 1.69s`) and verified all bot/anvil tasks stopped (`ALL_STOPPED`).
 - Verified `trades_vda.csv` (`217` bytes, header only) and `trades.db` (`16,384` bytes): `0` trades logged, `INR 0.00` simulated net profit.
 
+### Step 17: Uniswap V3 QuoterV2 Cross-Routing & >INR 100 Sweep Threshold
+- Added Base Mainnet Uniswap V3 `QuoterV2` (`0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a`) and `SwapRouter02` (`0x2626664c2603336E57B271c5C0b26F421741e481`) to `crates/shared/src/config.rs`, `.env`, and `.env.example`.
+- Updated `crates/discovery/src/lib.rs` so configured `TARGET_TOKENS` (including `cbBTC`) require only one active V2 pool when V3 Quoter is enabled.
+- Updated `crates/monitor/src/lib.rs` to quote `V3(0.05% / 0.30%) -> V2` and `V2 -> V3(0.05% / 0.30%)` alongside `V2 <-> V2` using `Semaphore(6)` throttling.
+- Updated `contracts/src/FlashArbExecutor.sol` and `contracts/test/FlashArbExecutor.t.sol` with `sweepThreshold`: 100% of profit stays in the operating contract when `netProfit <= sweepThreshold` (50/50 savings sweep triggers only when a single trade nets above threshold, e.g. > INR 100). Compiled cleanly (`SOLC_EXIT:0`).
+- Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`40.79s`, exit code `0`).
+
