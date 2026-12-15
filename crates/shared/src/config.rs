@@ -10,6 +10,8 @@ pub struct SystemConfig {
     pub balancer_vault: String,
     pub uniswap_v3_quoter: Option<String>,
     pub uniswap_v3_router: Option<String>,
+    pub aerodrome_router: Option<String>,
+    pub aerodrome_factory: Option<String>,
     pub router_a: String,
     pub router_b: String,
     pub factory_a: String,
@@ -68,6 +70,16 @@ impl SystemConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let aerodrome_router = env::var("AERODROME_ROUTER")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let aerodrome_factory = env::var("AERODROME_FACTORY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         Ok(Self {
             rpc_url: required_env("RPC_URL")?,
             ws_url,
@@ -79,6 +91,8 @@ impl SystemConfig {
             ),
             uniswap_v3_quoter,
             uniswap_v3_router,
+            aerodrome_router,
+            aerodrome_factory,
             router_a: required_env("ROUTER_A")?,
             router_b: required_env("ROUTER_B")?,
             factory_a: env_or(

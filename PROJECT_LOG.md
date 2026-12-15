@@ -145,3 +145,9 @@
 - Updated `crates/discovery/src/lib.rs` (`MAX_FACTORY_SCAN = 50` on `FACTORY_A` Uniswap V2 when V3 Quoter is enabled) to discover newer active WETH pairs faster.
 - Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`18.03s`, exit code `0`).
 
+### Step 20: Aerodrome Finance + Uniswap V3 0.01% Tier + 0.005 WETH Micro-Sizing
+- Added Base Mainnet `AERODROME_ROUTER` (`0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43`) and `AERODROME_FACTORY` (`0x420DD381b31aEf6683db6B902084cB0FFECe40Da`) to `crates/shared/src/config.rs`, `.env`, and `.env.example`.
+- Updated `crates/monitor/src/lib.rs` with `IAeroRouter` quoting (`Aero <-> Uniswap V3` across `0.01%`, `0.05%`, `0.30%` fee tiers alongside `V3 <-> V2` and `V2 <-> V2`).
+- Added `0.005 WETH` to `LOAN_SIZES_WEI` (`0.005`, `0.01`, `0.05 WETH`).
+- Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`25.76s`, exit code `0`).
+

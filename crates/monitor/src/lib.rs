@@ -38,6 +38,21 @@ sol! {
                 uint256 gasEstimate
             );
     }
+
+    #[sol(rpc)]
+    interface IAeroRouter {
+        struct Route {
+            address from;
+            address to;
+            bool stable;
+            address factory;
+        }
+
+        function getAmountsOut(uint256 amountIn, Route[] memory routes)
+            external
+            view
+            returns (uint256[] memory amounts);
+    }
 }
 
 pub async fn run_monitor(
@@ -142,7 +157,7 @@ where
     P: Provider<T>,
 {
     let mut futs = Vec::new();
-    let sem = Arc::new(Semaphore::new(6));
+    let sem = Arc::new(Semaphore::new(8));
     let v3_quoter_addr = cfg
         .uniswap_v3_quoter
         .as_deref()
@@ -152,6 +167,14 @@ where
         .as_deref()
         .and_then(|s| Address::from_str(s).ok())
         .or(v3_quoter_addr);
+    let aero_router_addr = cfg
+        .aerodrome_router
+        .as_deref()
+        .and_then(|s| Address::from_str(s).ok());
+    let aero_factory_addr = cfg
+        .aerodrome_factory
+        .as_deref()
+        .and_then(|s| Address::from_str(s).ok());
 
     for pair in watchlist {
         // 1. V2 <-> V2 routes
@@ -202,10 +225,10 @@ where
             }
         }
 
-        // 2. Uniswap V3 (0.05% / 0.30%) <-> V2 cross-architecture routes
+        // 2. Uniswap V3 (0.01% / 0.05% / 0.30%) <-> V2 cross-architecture routes
         if let (Some(quoter_addr), Some(v3_router)) = (v3_quoter_addr, v3_router_addr) {
             for (v2_router, v2_name) in [(pair.router_a, "V2A"), (pair.router_b, "V2B")] {
-                for fee_bps_u32 in [500_u32, 3000_u32] {
+                for fee_bps_u32 in [100_u32, 500_u32, 3000_u32] {
                     for &loan_wei in &cfg.loan_sizes_wei {
                         // V3 -> V2
                         let sem_ref = Arc::clone(&sem);
@@ -301,6 +324,123 @@ where
                             ))
                         }));
                     }
+                }
+            }
+        }
+
+        // 3. Aerodrome (Base #1 DEX) <-> Uniswap V3 (0.01% / 0.05% / 0.30%)
+        if let (Some(aero_router), Some(aero_factory), Some(quoter_addr), Some(v3_router)) =
+            (aero_router_addr, aero_factory_addr, v3_quoter_addr, v3_router_addr)
+        {
+            for fee_bps_u32 in [100_u32, 500_u32, 3000_u32] {
+                for &loan_wei in &cfg.loan_sizes_wei {
+                    // Aero -> V3
+                    let sem_ref = Arc::clone(&sem);
+                    futs.push(Box::pin(async move {
+                        let _permit = sem_ref.acquire().await.ok()?;
+                        let aero = IAeroRouter::new(aero_router, provider);
+                        let q = IQuoterV2::new(quoter_addr, provider);
+                        let loan_u256 = U256::from(loan_wei);
+
+                        let leg1 = aero
+                            .getAmountsOut(
+                                loan_u256,
+                                vec![IAeroRouter::Route {
+                                    from: pair.base_token,
+                                    to: pair.quote_token,
+                                    stable: false,
+                                    factory: aero_factory,
+                                }],
+                            )
+                            .call()
+                            .await
+                            .ok()?;
+                        let &mid_out = leg1.amounts.get(1)?;
+
+                        let leg2 = q
+                            .quoteExactInputSingle(IQuoterV2::QuoteExactInputSingleParams {
+                                tokenIn: pair.quote_token,
+                                tokenOut: pair.base_token,
+                                amountIn: mid_out,
+                                fee: U24::from(fee_bps_u32),
+                                sqrtPriceLimitX96: U160::ZERO,
+                            })
+                            .call()
+                            .await
+                            .ok()?;
+
+                        let final_wei: u128 = leg2.amountOut.try_into().unwrap_or(u128::MAX);
+                        let spread_bps =
+                            ((final_wei as f64 - loan_wei as f64) / loan_wei as f64) * 10_000.0;
+
+                        Some((
+                            spread_bps,
+                            format!("{} Aero->V3({})", pair.symbol, fee_bps_u32),
+                            ArbitrageSignal {
+                                block_number,
+                                pair: pair.clone(),
+                                first_router: aero_router,
+                                second_router: v3_router,
+                                direction_label: "Aero->V3",
+                                candidate_loan_wei: loan_wei,
+                                expected_final_wei: final_wei,
+                            },
+                        ))
+                    }));
+
+                    // V3 -> Aero
+                    let sem_ref2 = Arc::clone(&sem);
+                    futs.push(Box::pin(async move {
+                        let _permit = sem_ref2.acquire().await.ok()?;
+                        let q = IQuoterV2::new(quoter_addr, provider);
+                        let aero = IAeroRouter::new(aero_router, provider);
+                        let loan_u256 = U256::from(loan_wei);
+
+                        let leg1 = q
+                            .quoteExactInputSingle(IQuoterV2::QuoteExactInputSingleParams {
+                                tokenIn: pair.base_token,
+                                tokenOut: pair.quote_token,
+                                amountIn: loan_u256,
+                                fee: U24::from(fee_bps_u32),
+                                sqrtPriceLimitX96: U160::ZERO,
+                            })
+                            .call()
+                            .await
+                            .ok()?;
+
+                        let leg2 = aero
+                            .getAmountsOut(
+                                leg1.amountOut,
+                                vec![IAeroRouter::Route {
+                                    from: pair.quote_token,
+                                    to: pair.base_token,
+                                    stable: false,
+                                    factory: aero_factory,
+                                }],
+                            )
+                            .call()
+                            .await
+                            .ok()?;
+                        let &final_out = leg2.amounts.get(1)?;
+
+                        let final_wei: u128 = final_out.try_into().unwrap_or(u128::MAX);
+                        let spread_bps =
+                            ((final_wei as f64 - loan_wei as f64) / loan_wei as f64) * 10_000.0;
+
+                        Some((
+                            spread_bps,
+                            format!("{} V3({})->Aero", pair.symbol, fee_bps_u32),
+                            ArbitrageSignal {
+                                block_number,
+                                pair: pair.clone(),
+                                first_router: v3_router,
+                                second_router: aero_router,
+                                direction_label: "V3->Aero",
+                                candidate_loan_wei: loan_wei,
+                                expected_final_wei: final_wei,
+                            },
+                        ))
+                    }));
                 }
             }
         }
