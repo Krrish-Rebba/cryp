@@ -22,6 +22,28 @@ pub struct VirtualLedger {
 impl VirtualLedger {
     pub fn new(db_path: &str, csv_path: &str) -> Result<Self> {
         let conn = Connection::open(db_path)?;
+
+        // Migrate legacy vda_trades schema if it lacks the `symbol` column
+        let has_legacy_table: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='vda_trades'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+
+        if has_legacy_table {
+            let mut stmt = conn.prepare("PRAGMA table_info(vda_trades)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !cols.iter().any(|c| c == "symbol") {
+                conn.execute("DROP TABLE vda_trades", [])?;
+            }
+        }
+
         conn.execute(
             "CREATE TABLE IF NOT EXISTS vda_trades (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -135,3 +135,8 @@
 - Updated `contracts/src/FlashArbExecutor.sol` and `contracts/test/FlashArbExecutor.t.sol` with `sweepThreshold`: 100% of profit stays in the operating contract when `netProfit <= sweepThreshold` (50/50 savings sweep triggers only when a single trade nets above threshold, e.g. > INR 100). Compiled cleanly (`SOLC_EXIT:0`).
 - Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`40.79s`, exit code `0`).
 
+### Step 18: First Live V3<->V2 Paper Trade Detected & Ledger Schema Fix
+- Observed live Base Mainnet trade approved by `simulator` at `block=70632459` (`CFG_0`, `V2B->V3`): `gross_inr=2.71`, `tax_inr=0.85`, `gas_inr=0.05`, `net_inr=1.81`.
+- Fixed `executor` crash (`table vda_trades has no column named symbol`) by adding legacy-table schema detection/migration in `crates/shared/src/ledger.rs` and clearing stale `trades.db` / `trades_vda.csv`.
+- Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`32.22s`, exit code `0`).
+
