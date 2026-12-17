@@ -27,6 +27,8 @@ pub struct SystemConfig {
     pub dex_fee_bps: u128,
     pub poll_interval_ms: u64,
     pub eth_inr_rate: f64,
+    pub usd_inr_rate: f64,
+    pub chainlink_eth_usd: Option<String>,
     pub min_net_profit_inr: f64,
     pub max_gas_gwei: u64,
     pub max_daily_reverts: u32,
@@ -94,6 +96,11 @@ impl SystemConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let chainlink_eth_usd = env::var("CHAINLINK_ETH_USD")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         Ok(Self {
             rpc_url: required_env("RPC_URL")?,
             ws_url,
@@ -139,6 +146,10 @@ impl SystemConfig {
             eth_inr_rate: env_or("ETH_INR_RATE", "300000.0")
                 .parse()
                 .context("Invalid ETH_INR_RATE")?,
+            usd_inr_rate: env_or("USD_INR_RATE", "85.0")
+                .parse()
+                .context("Invalid USD_INR_RATE")?,
+            chainlink_eth_usd,
             min_net_profit_inr: env_or("MIN_NET_PROFIT_INR", "85.0")
                 .parse()
                 .context("Invalid MIN_NET_PROFIT_INR")?,

@@ -103,9 +103,8 @@ contract FlashArbExecutor is IFlashLoanRecipient {
     }
 
     struct ArbParams {
-        SwapLeg leg1;
-        SwapLeg leg2;
-        address tokenOut;
+        SwapLeg[] legs;
+        address[] pathTokens;
         uint256 minOnChainProfit;
     }
 
@@ -191,6 +190,19 @@ contract FlashArbExecutor is IFlashLoanRecipient {
         _launchFlashLoan(_asset, _amount, _leg1, _leg2, _tokenOut, _minOnChainProfit);
     }
 
+    function executeArbitragePath(
+        address _asset,
+        uint256 _amount,
+        SwapLeg[] calldata _legs,
+        address[] calldata _pathTokens,
+        uint256 _minOnChainProfit
+    ) external onlyOwner {
+        require(_legs.length >= 2, "Need >= 2 legs");
+        require(_pathTokens.length == _legs.length + 1, "Invalid path length");
+        require(_pathTokens[0] == _asset && _pathTokens[_legs.length] == _asset, "Path must close in asset");
+        _launchFlashLoanPath(_asset, _amount, _legs, _pathTokens, _minOnChainProfit);
+    }
+
     function _launchFlashLoan(
         address _asset,
         uint256 _amount,
@@ -199,9 +211,32 @@ contract FlashArbExecutor is IFlashLoanRecipient {
         address _tokenOut,
         uint256 _minOnChainProfit
     ) internal {
-        require(_asset != address(0) && _tokenOut != address(0), "Invalid token");
-        require(_leg1.router != address(0) && _leg2.router != address(0), "Invalid router");
+        require(_tokenOut != address(0), "Invalid token");
+        SwapLeg[] memory legs = new SwapLeg[](2);
+        legs[0] = _leg1;
+        legs[1] = _leg2;
+
+        address[] memory pathTokens = new address[](3);
+        pathTokens[0] = _asset;
+        pathTokens[1] = _tokenOut;
+        pathTokens[2] = _asset;
+
+        _launchFlashLoanPath(_asset, _amount, legs, pathTokens, _minOnChainProfit);
+    }
+
+    function _launchFlashLoanPath(
+        address _asset,
+        uint256 _amount,
+        SwapLeg[] memory _legs,
+        address[] memory _pathTokens,
+        uint256 _minOnChainProfit
+    ) internal {
+        require(_asset != address(0), "Invalid asset");
         require(_amount > 0, "Zero loan amount");
+        for (uint256 i = 0; i < _legs.length; i++) {
+            require(_legs[i].router != address(0), "Invalid router");
+            require(_pathTokens[i + 1] != address(0), "Invalid path token");
+        }
 
         IERC20[] memory tokens = new IERC20[](1);
         tokens[0] = IERC20(_asset);
@@ -211,9 +246,8 @@ contract FlashArbExecutor is IFlashLoanRecipient {
 
         bytes memory userData = abi.encode(
             ArbParams({
-                leg1: _leg1,
-                leg2: _leg2,
-                tokenOut: _tokenOut,
+                legs: _legs,
+                pathTokens: _pathTokens,
                 minOnChainProfit: _minOnChainProfit
             })
         );
@@ -235,8 +269,16 @@ contract FlashArbExecutor is IFlashLoanRecipient {
         uint256 fee = feeAmounts[0];
         ArbParams memory arb = abi.decode(userData, (ArbParams));
 
-        uint256 tokenOutReceived = _executeSwap(address(asset), arb.tokenOut, amount, arb.leg1);
-        uint256 assetReceived = _executeSwap(arb.tokenOut, address(asset), tokenOutReceived, arb.leg2);
+        uint256 currentAmount = amount;
+        for (uint256 i = 0; i < arb.legs.length; i++) {
+            currentAmount = _executeSwap(
+                arb.pathTokens[i],
+                arb.pathTokens[i + 1],
+                currentAmount,
+                arb.legs[i]
+            );
+        }
+        uint256 assetReceived = currentAmount;
 
         uint256 amountOwed = amount + fee;
         require(assetReceived >= amountOwed + arb.minOnChainProfit, "Unprofitable trade");
@@ -253,7 +295,7 @@ contract FlashArbExecutor is IFlashLoanRecipient {
 
         emit ArbitrageExecuted(
             address(asset),
-            arb.tokenOut,
+            arb.pathTokens[1],
             amount,
             fee,
             netProfit,

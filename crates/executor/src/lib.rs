@@ -1,5 +1,5 @@
 use alloy::network::EthereumWallet;
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{aliases::I24, Address, U256};
 use alloy::providers::ProviderBuilder;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
@@ -15,12 +15,19 @@ use tracing::{error, info, warn};
 sol! {
     #[sol(rpc)]
     interface IFlashArbExecutor {
-        function executeArbitrage(
+        struct SwapLeg {
+            uint8 kind;
+            address router;
+            address factory;
+            int24 feeOrTickSpacing;
+            bool stable;
+        }
+
+        function executeArbitragePath(
             address _asset,
             uint256 _amount,
-            address _routerA,
-            address _routerB,
-            address _tokenOut,
+            SwapLeg[] calldata _legs,
+            address[] calldata _pathTokens,
             uint256 _minOnChainProfit
         ) external;
     }
@@ -73,7 +80,7 @@ pub async fn run_executor(
                 &shadow_id,
                 trade.signal.block_number,
                 &trade,
-                cfg.eth_inr_rate,
+                trade.eth_inr_rate,
                 true,
             )?;
             info!(
@@ -88,13 +95,25 @@ pub async fn run_executor(
         }
 
         let gas_limit = (trade.estimated_gas_units * 120) / 100;
+        let sol_legs: Vec<IFlashArbExecutor::SwapLeg> = trade
+            .signal
+            .legs
+            .iter()
+            .map(|l| IFlashArbExecutor::SwapLeg {
+                kind: l.kind as u8,
+                router: l.router,
+                factory: l.factory,
+                feeOrTickSpacing: I24::try_from(l.fee_or_tick_spacing).unwrap_or_default(),
+                stable: l.stable,
+            })
+            .collect();
+
         let call = executor
-            .executeArbitrage(
+            .executeArbitragePath(
                 trade.signal.pair.base_token,
                 U256::from(trade.signal.candidate_loan_wei),
-                trade.signal.first_router,
-                trade.signal.second_router,
-                trade.signal.pair.quote_token,
+                sol_legs,
+                trade.signal.path_tokens.clone(),
                 trade.min_onchain_profit_wei,
             )
             .gas(gas_limit);
@@ -109,7 +128,7 @@ pub async fn run_executor(
                             &tx_hash,
                             blk,
                             &trade,
-                            cfg.eth_inr_rate,
+                            trade.eth_inr_rate,
                             false,
                         )?;
                         info!(

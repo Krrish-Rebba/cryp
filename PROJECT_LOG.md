@@ -166,3 +166,11 @@
 - Updated `crates/monitor/src/lib.rs` to `MULTICALL_CHUNK_SIZE = 80` with `Semaphore(4)` and `120ms` pacing per chunk (avoiding both the 600M `eth_call` gas cap and the 25/s RPC rate limit).
 - Rebuilt `cargo build --release --workspace --offline` (`59.89s`, exit code `0`).
 
+### Step 24: Multi-Hop Triangular Routing, Per-Block Deduplication, Scaled Sizing & Chainlink ETH/INR
+- Generalized `contracts/src/FlashArbExecutor.sol` (`SOLC_EXIT:0`) with `executeArbitragePath` for N-hop / 3-hop triangular swaps across `UniswapV2`, `UniswapV3`, `AerodromeV2`, and `AerodromeCL`.
+- Updated `crates/shared/src/types.rs` (`DexKind`, `SwapLegSpec`, `legs`, `path_tokens`, `eth_inr_rate`) and `crates/shared/src/config.rs` (`CHAINLINK_ETH_USD`, `USD_INR_RATE`).
+- Updated `crates/monitor/src/lib.rs`: added 3-hop triangular routes (`WETH -> USDC -> cbBTC -> WETH` and reverse) and per-block, per-pair deduplication (emitting only the single highest-gain route).
+- Updated `crates/simulator/src/lib.rs` and `crates/executor/src/lib.rs` to call `executeArbitragePath` with full `SwapLeg` structs, cache block gas prices, and refresh `eth_inr_rate` every 50 blocks from Chainlink `ETH/USD` (`0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70`).
+- Scaled `LOAN_SIZES_WEI` in `.env` and `.env.example` to `0.01`, `0.05`, `0.25`, `0.50 WETH`.
+- Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`24.49s`, exit code `0`).
+

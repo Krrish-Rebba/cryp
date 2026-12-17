@@ -9,7 +9,8 @@ use alloy::transports::Transport;
 use anyhow::{Context, Result};
 use futures::future::join_all;
 use shared::config::SystemConfig;
-use shared::types::{ArbitrageSignal, WatchedPair};
+use shared::types::{ArbitrageSignal, DexKind, SwapLegSpec, WatchedPair};
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,61 +78,102 @@ sol! {
 }
 
 #[derive(Clone, Copy)]
-enum LegQuoter {
-    V2 { router: Address },
-    V3 { quoter: Address, router: Address, fee: u32 },
-    AeroV2 { router: Address, factory: Address },
-    AeroCl { quoter: Address, router: Address, tick_spacing: i32 },
+struct QuoterLeg {
+    spec: SwapLegSpec,
+    quoter: Address,
 }
 
-impl LegQuoter {
-    fn exec_router(&self) -> Address {
-        match *self {
-            LegQuoter::V2 { router } => router,
-            LegQuoter::V3 { router, .. } => router,
-            LegQuoter::AeroV2 { router, .. } => router,
-            LegQuoter::AeroCl { router, .. } => router,
+impl QuoterLeg {
+    fn v2(router: Address) -> Self {
+        Self {
+            spec: SwapLegSpec {
+                kind: DexKind::UniswapV2,
+                router,
+                factory: Address::ZERO,
+                fee_or_tick_spacing: 0,
+                stable: false,
+            },
+            quoter: router,
+        }
+    }
+
+    fn v3(quoter: Address, router: Address, fee: u32) -> Self {
+        Self {
+            spec: SwapLegSpec {
+                kind: DexKind::UniswapV3,
+                router,
+                factory: Address::ZERO,
+                fee_or_tick_spacing: fee as i32,
+                stable: false,
+            },
+            quoter,
+        }
+    }
+
+    fn aero_v2(router: Address, factory: Address) -> Self {
+        Self {
+            spec: SwapLegSpec {
+                kind: DexKind::AerodromeV2,
+                router,
+                factory,
+                fee_or_tick_spacing: 0,
+                stable: false,
+            },
+            quoter: router,
+        }
+    }
+
+    fn aero_cl(quoter: Address, router: Address, tick_spacing: i32) -> Self {
+        Self {
+            spec: SwapLegSpec {
+                kind: DexKind::AerodromeCL,
+                router,
+                factory: Address::ZERO,
+                fee_or_tick_spacing: tick_spacing,
+                stable: false,
+            },
+            quoter,
         }
     }
 
     fn encode_quote(&self, token_in: Address, token_out: Address, amount_in: U256) -> (Address, Bytes) {
-        match *self {
-            LegQuoter::V2 { router } => {
+        match self.spec.kind {
+            DexKind::UniswapV2 => {
                 let data = IUniswapV2Router::getAmountsOutCall {
                     amountIn: amount_in,
                     path: vec![token_in, token_out],
                 }
                 .abi_encode();
-                (router, Bytes::from(data))
+                (self.quoter, Bytes::from(data))
             }
-            LegQuoter::V3 { quoter, fee, .. } => {
+            DexKind::UniswapV3 => {
                 let data = IQuoterV2::quoteExactInputSingleCall {
                     params: IQuoterV2::QuoteExactInputSingleParams {
                         tokenIn: token_in,
                         tokenOut: token_out,
                         amountIn: amount_in,
-                        fee: U24::from(fee),
+                        fee: U24::from(self.spec.fee_or_tick_spacing as u32),
                         sqrtPriceLimitX96: U160::ZERO,
                     },
                 }
                 .abi_encode();
-                (quoter, Bytes::from(data))
+                (self.quoter, Bytes::from(data))
             }
-            LegQuoter::AeroV2 { router, factory } => {
+            DexKind::AerodromeV2 => {
                 let data = IAeroRouter::getAmountsOutCall {
                     amountIn: amount_in,
                     routes: vec![IAeroRouter::Route {
                         from: token_in,
                         to: token_out,
-                        stable: false,
-                        factory,
+                        stable: self.spec.stable,
+                        factory: self.spec.factory,
                     }],
                 }
                 .abi_encode();
-                (router, Bytes::from(data))
+                (self.quoter, Bytes::from(data))
             }
-            LegQuoter::AeroCl { quoter, tick_spacing, .. } => {
-                let ts = I24::try_from(tick_spacing).unwrap_or_default();
+            DexKind::AerodromeCL => {
+                let ts = I24::try_from(self.spec.fee_or_tick_spacing).unwrap_or_default();
                 let data = IAeroClQuoter::quoteExactInputSingleCall {
                     params: IAeroClQuoter::QuoteExactInputSingleParams {
                         tokenIn: token_in,
@@ -142,23 +184,23 @@ impl LegQuoter {
                     },
                 }
                 .abi_encode();
-                (quoter, Bytes::from(data))
+                (self.quoter, Bytes::from(data))
             }
         }
     }
 
     fn decode_amount_out(&self, data: &[u8]) -> Option<U256> {
-        match *self {
-            LegQuoter::V2 { .. } => IUniswapV2Router::getAmountsOutCall::abi_decode_returns(data, false)
+        match self.spec.kind {
+            DexKind::UniswapV2 => IUniswapV2Router::getAmountsOutCall::abi_decode_returns(data, false)
                 .ok()
                 .and_then(|r| r.amounts.get(1).copied()),
-            LegQuoter::V3 { .. } => IQuoterV2::quoteExactInputSingleCall::abi_decode_returns(data, false)
+            DexKind::UniswapV3 => IQuoterV2::quoteExactInputSingleCall::abi_decode_returns(data, false)
                 .ok()
                 .map(|r| r.amountOut),
-            LegQuoter::AeroV2 { .. } => IAeroRouter::getAmountsOutCall::abi_decode_returns(data, false)
+            DexKind::AerodromeV2 => IAeroRouter::getAmountsOutCall::abi_decode_returns(data, false)
                 .ok()
                 .and_then(|r| r.amounts.get(1).copied()),
-            LegQuoter::AeroCl { .. } => IAeroClQuoter::quoteExactInputSingleCall::abi_decode_returns(data, false)
+            DexKind::AerodromeCL => IAeroClQuoter::quoteExactInputSingleCall::abi_decode_returns(data, false)
                 .ok()
                 .map(|r| r.amountOut),
         }
@@ -167,8 +209,8 @@ impl LegQuoter {
 
 struct CandidateRoute {
     pair: WatchedPair,
-    leg1: LegQuoter,
-    leg2: LegQuoter,
+    legs: Vec<QuoterLeg>,
+    path_tokens: Vec<Address>,
     label: String,
     dir_label: &'static str,
     loan_wei: u128,
@@ -336,22 +378,23 @@ where
 
     let mut routes = Vec::new();
     for pair in watchlist {
+        let p2 = vec![pair.base_token, pair.quote_token, pair.base_token];
         for &loan_wei in &cfg.loan_sizes_wei {
-            let v2a = LegQuoter::V2 { router: pair.router_a };
-            let v2b = LegQuoter::V2 { router: pair.router_b };
+            let v2a = QuoterLeg::v2(pair.router_a);
+            let v2b = QuoterLeg::v2(pair.router_b);
 
             routes.push(CandidateRoute {
                 pair: pair.clone(),
-                leg1: v2a,
-                leg2: v2b,
+                legs: vec![v2a, v2b],
+                path_tokens: p2.clone(),
                 label: format!("{} V2A->V2B", pair.symbol),
                 dir_label: "V2A->V2B",
                 loan_wei,
             });
             routes.push(CandidateRoute {
                 pair: pair.clone(),
-                leg1: v2b,
-                leg2: v2a,
+                legs: vec![v2b, v2a],
+                path_tokens: p2.clone(),
                 label: format!("{} V2B->V2A", pair.symbol),
                 dir_label: "V2B->V2A",
                 loan_wei,
@@ -359,20 +402,20 @@ where
 
             if let (Some(q), Some(r)) = (v3_quoter, v3_router) {
                 for fee in [100_u32, 500_u32, 3000_u32] {
-                    let v3 = LegQuoter::V3 { quoter: q, router: r, fee };
+                    let v3 = QuoterLeg::v3(q, r, fee);
                     for (v2, v2_name) in [(v2a, "V2A"), (v2b, "V2B")] {
                         routes.push(CandidateRoute {
                             pair: pair.clone(),
-                            leg1: v3,
-                            leg2: v2,
+                            legs: vec![v3, v2],
+                            path_tokens: p2.clone(),
                             label: format!("{} V3({fee})->{v2_name}", pair.symbol),
                             dir_label: "V3->V2",
                             loan_wei,
                         });
                         routes.push(CandidateRoute {
                             pair: pair.clone(),
-                            leg1: v2,
-                            leg2: v3,
+                            legs: vec![v2, v3],
+                            path_tokens: p2.clone(),
                             label: format!("{} {v2_name}->V3({fee})", pair.symbol),
                             dir_label: "V2->V3",
                             loan_wei,
@@ -380,19 +423,19 @@ where
                     }
 
                     if let (Some(ar), Some(af)) = (aero_router, aero_factory) {
-                        let aero = LegQuoter::AeroV2 { router: ar, factory: af };
+                        let aero = QuoterLeg::aero_v2(ar, af);
                         routes.push(CandidateRoute {
                             pair: pair.clone(),
-                            leg1: aero,
-                            leg2: v3,
+                            legs: vec![aero, v3],
+                            path_tokens: p2.clone(),
                             label: format!("{} Aero->V3({fee})", pair.symbol),
                             dir_label: "Aero->V3",
                             loan_wei,
                         });
                         routes.push(CandidateRoute {
                             pair: pair.clone(),
-                            leg1: v3,
-                            leg2: aero,
+                            legs: vec![v3, aero],
+                            path_tokens: p2.clone(),
                             label: format!("{} V3({fee})->Aero", pair.symbol),
                             dir_label: "V3->Aero",
                             loan_wei,
@@ -401,19 +444,19 @@ where
 
                     if let (Some(clq), Some(clr)) = (aero_cl_quoter, aero_cl_router) {
                         for ts in [1_i32, 50_i32, 100_i32, 200_i32] {
-                            let acl = LegQuoter::AeroCl { quoter: clq, router: clr, tick_spacing: ts };
+                            let acl = QuoterLeg::aero_cl(clq, clr, ts);
                             routes.push(CandidateRoute {
                                 pair: pair.clone(),
-                                leg1: acl,
-                                leg2: v3,
+                                legs: vec![acl, v3],
+                                path_tokens: p2.clone(),
                                 label: format!("{} AeroCL({ts})->V3({fee})", pair.symbol),
                                 dir_label: "AeroCL->V3",
                                 loan_wei,
                             });
                             routes.push(CandidateRoute {
                                 pair: pair.clone(),
-                                leg1: v3,
-                                leg2: acl,
+                                legs: vec![v3, acl],
+                                path_tokens: p2.clone(),
                                 label: format!("{} V3({fee})->AeroCL({ts})", pair.symbol),
                                 dir_label: "V3->AeroCL",
                                 loan_wei,
@@ -425,67 +468,117 @@ where
         }
     }
 
+    // Add 3-hop triangular routes on WETH -> USDC -> cbBTC -> WETH (and reverse)
+    if let (Some(q), Some(r), Some(clq), Some(clr)) =
+        (v3_quoter, v3_router, aero_cl_quoter, aero_cl_router)
+    {
+        if let (Some(usdc_pair), Some(cbbtc_pair)) = (
+            watchlist.iter().find(|p| p.symbol == "CFG_0"),
+            watchlist.iter().find(|p| p.symbol == "CFG_5"),
+        ) {
+            let weth = usdc_pair.base_token;
+            let usdc = usdc_pair.quote_token;
+            let cbbtc = cbbtc_pair.quote_token;
+            let v3_100 = QuoterLeg::v3(q, r, 100);
+            let v3_500 = QuoterLeg::v3(q, r, 500);
+            let acl_1 = QuoterLeg::aero_cl(clq, clr, 1);
+            let acl_100 = QuoterLeg::aero_cl(clq, clr, 100);
+
+            for &loan_wei in &cfg.loan_sizes_wei {
+                routes.push(CandidateRoute {
+                    pair: usdc_pair.clone(),
+                    legs: vec![acl_100, v3_500, v3_100],
+                    path_tokens: vec![weth, usdc, cbbtc, weth],
+                    label: "TRI WETH->USDC->cbBTC->WETH".to_string(),
+                    dir_label: "TRI_A",
+                    loan_wei,
+                });
+                routes.push(CandidateRoute {
+                    pair: cbbtc_pair.clone(),
+                    legs: vec![acl_1, v3_500, v3_100],
+                    path_tokens: vec![weth, cbbtc, usdc, weth],
+                    label: "TRI WETH->cbBTC->USDC->WETH".to_string(),
+                    dir_label: "TRI_B",
+                    loan_wei,
+                });
+            }
+        }
+    }
+
     if routes.is_empty() {
         return Ok((0.0, String::from("none")));
     }
 
-    // Batch 1: All Leg 1 quotes via Multicall3
-    let leg1_calls: Vec<IMulticall3::Call3> = routes
+    // Sequentially evaluate hops 0, 1, (and 2 for 3-hop) via Multicall3
+    let max_hops = routes.iter().map(|r| r.legs.len()).max().unwrap_or(2);
+    let mut active_states: Vec<(usize, U256)> = routes
         .iter()
-        .map(|rt| {
-            let (target, call_data) =
-                rt.leg1
-                    .encode_quote(rt.pair.base_token, rt.pair.quote_token, U256::from(rt.loan_wei));
-            IMulticall3::Call3 {
+        .enumerate()
+        .map(|(i, r)| (i, U256::from(r.loan_wei)))
+        .collect();
+
+    for hop in 0..max_hops {
+        let mut hop_indices = Vec::new();
+        let mut hop_calls = Vec::new();
+
+        for &(rt_idx, amount_in) in &active_states {
+            let rt = &routes[rt_idx];
+            if hop >= rt.legs.len() {
+                continue;
+            }
+            let (target, call_data) = rt.legs[hop].encode_quote(
+                rt.path_tokens[hop],
+                rt.path_tokens[hop + 1],
+                amount_in,
+            );
+            hop_indices.push(rt_idx);
+            hop_calls.push(IMulticall3::Call3 {
                 target,
                 allowFailure: true,
                 callData: call_data,
+            });
+        }
+
+        if hop_calls.is_empty() {
+            break;
+        }
+
+        let hop_res = execute_multicall_chunks(provider, multicall_addr, hop_calls).await?;
+        let mut next_states: Vec<(usize, U256)> = Vec::new();
+
+        // Preserve any 2-hop routes already finished when advancing to hop 2
+        for &(rt_idx, amt) in &active_states {
+            if routes[rt_idx].legs.len() <= hop {
+                next_states.push((rt_idx, amt));
             }
-        })
-        .collect();
-
-    let leg1_res = execute_multicall_chunks(provider, multicall_addr, leg1_calls).await?;
-
-    // Batch 2: All successful Leg 2 quotes via Multicall3
-    let mut leg2_indices = Vec::new();
-    let mut leg2_calls = Vec::new();
-    for (idx, res) in leg1_res.into_iter().enumerate() {
-        if !res.success {
-            continue;
         }
-        let rt = &routes[idx];
-        let Some(mid_out) = rt.leg1.decode_amount_out(&res.returnData) else {
-            continue;
-        };
-        if mid_out.is_zero() {
-            continue;
+
+        for (pos, res) in hop_res.into_iter().enumerate() {
+            if !res.success {
+                continue;
+            }
+            let rt_idx = hop_indices[pos];
+            let Some(out) = routes[rt_idx].legs[hop].decode_amount_out(&res.returnData) else {
+                continue;
+            };
+            if !out.is_zero() {
+                next_states.push((rt_idx, out));
+            }
         }
-        let (target, call_data) = rt.leg2.encode_quote(rt.pair.quote_token, rt.pair.base_token, mid_out);
-        leg2_indices.push(idx);
-        leg2_calls.push(IMulticall3::Call3 {
-            target,
-            allowFailure: true,
-            callData: call_data,
-        });
-    }
 
-    if leg2_calls.is_empty() {
-        return Ok((0.0, String::from("none")));
+        active_states = next_states;
+        if active_states.is_empty() {
+            return Ok((0.0, String::from("none")));
+        }
     }
-
-    let leg2_res = execute_multicall_chunks(provider, multicall_addr, leg2_calls).await?;
 
     let mut best_spread_bps: f64 = f64::NEG_INFINITY;
     let mut best_label = String::from("none");
+    // Deduplicate to only the single highest-gain signal per (block, pair/direction_group)
+    let mut best_per_pair: HashMap<Address, (u128, ArbitrageSignal)> = HashMap::new();
 
-    for (pos, res) in leg2_res.into_iter().enumerate() {
-        if !res.success {
-            continue;
-        }
-        let rt = &routes[leg2_indices[pos]];
-        let Some(final_out) = rt.leg2.decode_amount_out(&res.returnData) else {
-            continue;
-        };
+    for (rt_idx, final_out) in active_states {
+        let rt = &routes[rt_idx];
         let final_wei: u128 = final_out.try_into().unwrap_or(u128::MAX);
         let spread_bps = ((final_wei as f64 - rt.loan_wei as f64) / rt.loan_wei as f64) * 10_000.0;
 
@@ -495,18 +588,31 @@ where
         }
 
         if final_wei > rt.loan_wei {
-            let signal = ArbitrageSignal {
-                block_number,
-                pair: rt.pair.clone(),
-                first_router: rt.leg1.exec_router(),
-                second_router: rt.leg2.exec_router(),
-                direction_label: rt.dir_label,
-                candidate_loan_wei: rt.loan_wei,
-                expected_final_wei: final_wei,
-            };
-            if tx.send(signal).await.is_err() {
-                break;
+            let gain = final_wei - rt.loan_wei;
+            let key = rt.pair.quote_token;
+            let replace = best_per_pair
+                .get(&key)
+                .map(|(best_gain, _)| gain > *best_gain)
+                .unwrap_or(true);
+
+            if replace {
+                let signal = ArbitrageSignal {
+                    block_number,
+                    pair: rt.pair.clone(),
+                    legs: rt.legs.iter().map(|l| l.spec).collect(),
+                    path_tokens: rt.path_tokens.clone(),
+                    direction_label: rt.dir_label,
+                    candidate_loan_wei: rt.loan_wei,
+                    expected_final_wei: final_wei,
+                };
+                best_per_pair.insert(key, (gain, signal));
             }
+        }
+    }
+
+    for (_, (_, signal)) in best_per_pair {
+        if tx.send(signal).await.is_err() {
+            break;
         }
     }
 

@@ -1,6 +1,24 @@
 use alloy::primitives::{Address, U256};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum DexKind {
+    UniswapV2 = 0,
+    UniswapV3 = 1,
+    AerodromeV2 = 2,
+    AerodromeCL = 3,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SwapLegSpec {
+    pub kind: DexKind,
+    pub router: Address,
+    pub factory: Address,
+    pub fee_or_tick_spacing: i32,
+    pub stable: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchedPair {
     pub symbol: String,
@@ -14,8 +32,8 @@ pub struct WatchedPair {
 pub struct ArbitrageSignal {
     pub block_number: u64,
     pub pair: WatchedPair,
-    pub first_router: Address,
-    pub second_router: Address,
+    pub legs: Vec<SwapLegSpec>,
+    pub path_tokens: Vec<Address>,
     pub direction_label: &'static str,
     pub candidate_loan_wei: u128,
     pub expected_final_wei: u128,
@@ -27,6 +45,7 @@ pub struct SimulatedTrade {
     pub estimated_gas_units: u64,
     pub gas_price_wei: u128,
     pub min_onchain_profit_wei: U256,
+    pub eth_inr_rate: f64,
     pub gross_gain_inr: f64,
     pub tax_liability_inr: f64,
     pub gas_cost_inr: f64,
