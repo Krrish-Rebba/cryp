@@ -178,3 +178,8 @@
 - Lowered `MULTICALL_CHUNK_SIZE` to `40` and pacing to `160ms` in `crates/monitor/src/lib.rs` so `0.25–0.50 WETH` `QuoterV2` tick-crossing simulations stay under the `600M` RPC `eth_call` gas cap.
 - Rebuilt `cargo build --release --workspace --offline` (`22.36s`, exit code `0`).
 
+### Step 26: Pruned Tick Spacings & 55-Call Multicall3 Speedup
+- Removed `tickSpacing=200` and trimmed `LOAN_SIZES_WEI` to `0.01, 0.10, 0.50 WETH` in `.env` and `.env.example`.
+- Set `MULTICALL_CHUNK_SIZE = 55` and `120ms` pacing in `crates/monitor/src/lib.rs`.
+- Rebuilt `cargo build --release --workspace --offline` (`20.83s`, exit code `0`).
+

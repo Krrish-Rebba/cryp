@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
-const MULTICALL_CHUNK_SIZE: usize = 40;
+const MULTICALL_CHUNK_SIZE: usize = 55;
 const MAX_CONCURRENT_MULTICALLS: usize = 4;
 
 sol! {
@@ -336,7 +336,7 @@ where
         async move {
             let _permit = sem_ref.acquire().await.ok();
             let res = mc_ref.aggregate3(chunk).call().await.map(|r| r.returnData);
-            sleep(Duration::from_millis(160)).await;
+            sleep(Duration::from_millis(120)).await;
             res
         }
     });
@@ -443,7 +443,7 @@ where
                     }
 
                     if let (Some(clq), Some(clr)) = (aero_cl_quoter, aero_cl_router) {
-                        for ts in [1_i32, 50_i32, 100_i32, 200_i32] {
+                        for ts in [1_i32, 50_i32, 100_i32] {
                             let acl = QuoterLeg::aero_cl(clq, clr, ts);
                             routes.push(CandidateRoute {
                                 pair: pair.clone(),
