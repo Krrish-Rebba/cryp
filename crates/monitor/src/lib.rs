@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
-const MULTICALL_CHUNK_SIZE: usize = 80;
+const MULTICALL_CHUNK_SIZE: usize = 250;
 
 sol! {
     #[sol(rpc)]

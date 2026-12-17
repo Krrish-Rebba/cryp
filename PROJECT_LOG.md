@@ -157,3 +157,7 @@
 - Rewrote `crates/monitor/src/lib.rs` to batch all Leg 1 and Leg 2 quotes via `IMulticall3.aggregate3` (chunks of 80) across V2, Uniswap V3 (`0.01%`/`0.05%`/`0.30%`), Aerodrome V2, and Aerodrome Slipstream CL (`tickSpacing` `1`, `50`, `100`, `200`).
 - Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`34.52s`, exit code `0`).
 
+### Step 22: Multicall3 Chunk Size Tuning (Fix HTTP 429)
+- Increased `MULTICALL_CHUNK_SIZE` from `80` to `250` in `crates/monitor/src/lib.rs` to keep RPC requests well below `https://mainnet.base.org`'s `25/second` rate limit.
+- Rebuilt `cargo build --release --workspace --offline` (`56.53s`, exit code `0`).
+
