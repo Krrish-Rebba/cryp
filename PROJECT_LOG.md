@@ -194,3 +194,8 @@
 - Expanded `LOAN_SIZES_WEI` in `.env` and `.env.example` to `0.10, 0.25, 0.50, 1.00, 2.00, 3.00 WETH` (0% Balancer flash loan fee, 100% free public RPC).
 - Verified `cargo test --workspace --offline` (`2` passed, `0` failed) and `cargo build --release --workspace --offline` (`22.14s`, exit code `0`).
 
+### Step 29: Continuous Capital Compounding (`watch` Channel Loan Scaling)
+- Wired a `tokio::sync::watch<f64>` channel from `bot/src/main.rs` (`starting_capital_inr = initial_capital_inr + cumulative_true_net_profit_inr`) between `crates/executor/src/lib.rs` and `crates/monitor/src/lib.rs`.
+- Every recorded profit immediately updates `wallet_balance_inr` and scales `monitor`'s candidate flash loan sizes by `wallet_balance_inr / initial_capital_inr` (capped at `5.0 WETH`).
+- Verified `cargo test --workspace --offline` (`2` passed, `0` failed) and `cargo build --release --workspace --offline` (`20.58s`, exit code `0`).
+

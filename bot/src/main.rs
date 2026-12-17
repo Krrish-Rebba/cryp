@@ -2,7 +2,7 @@ use anyhow::Result;
 use shared::config::SystemConfig;
 use shared::ledger::VirtualLedger;
 use shared::types::{ArbitrageSignal, SimulatedTrade};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 #[tokio::main]
@@ -16,12 +16,15 @@ async fn main() -> Result<()> {
 
     let cfg = SystemConfig::from_env()?;
     let ledger = VirtualLedger::new(&cfg.tax_db_path, &cfg.tax_csv_path)?;
+    let starting_capital_inr =
+        cfg.initial_capital_inr + ledger.summary()?.cumulative_true_net_profit_inr;
 
     info!(
         rpc = %cfg.rpc_url,
         ws = ?cfg.ws_url,
         balancer_vault = %cfg.balancer_vault,
         min_net_inr = cfg.min_net_profit_inr,
+        starting_capital_inr = format!("{:.2}", starting_capital_inr),
         dry_run = cfg.dry_run,
         "Starting 4-Worker L2 Flash Loan Arbitrage Pipeline"
     );
@@ -46,11 +49,12 @@ async fn main() -> Result<()> {
 
     let (sig_tx, sig_rx) = mpsc::channel::<ArbitrageSignal>(128);
     let (sim_tx, sim_rx) = mpsc::channel::<SimulatedTrade>(64);
+    let (cap_tx, cap_rx) = watch::channel(starting_capital_inr);
 
     // Worker 2: Monitor
     let mon_cfg = cfg.clone();
     let mon_handle = tokio::spawn(async move {
-        if let Err(e) = monitor::run_monitor(mon_cfg, watchlist, sig_tx).await {
+        if let Err(e) = monitor::run_monitor(mon_cfg, watchlist, sig_tx, cap_rx).await {
             error!("Monitor worker exited: {e:#}");
         }
     });
@@ -66,7 +70,7 @@ async fn main() -> Result<()> {
     // Worker 4: Executor
     let exec_cfg = cfg.clone();
     let exec_handle = tokio::spawn(async move {
-        if let Err(e) = executor::run_executor(exec_cfg, ledger, sim_rx).await {
+        if let Err(e) = executor::run_executor(exec_cfg, ledger, sim_rx, cap_tx).await {
             error!("Executor worker exited: {e:#}");
         }
     });
