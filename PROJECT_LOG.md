@@ -203,3 +203,6 @@
 ### Step 30: High-Frequency Low-Slippage Loan Ladder (0.01–0.25 WETH)
 - Updated `LOAN_SIZES_WEI` in `.env` and `.env.example` to `0.01, 0.025, 0.05, 0.075, 0.10, 0.25 WETH` (`10000000000000000,25000000000000000,50000000000000000,75000000000000000,100000000000000000,250000000000000000`) based on `trades_vda.csv` showing 61 of 66 wins came from `0.01–0.10 WETH`.
 - Kept `6` loan sizes so `Multicall3` batching stays at the same 2-second cadence with 100% free public RPC and continuous capital compounding active.
+
+### Step 31: Lowered Net Profit Floor to INR 0.25 for Steady Quiet-Window Cash Flow
+- Updated `MIN_NET_PROFIT_INR` from `1.0` to `0.25` in `.env` and `.env.example` so small `0.01–0.05 WETH` trades (`₹0.25–₹0.99` net after 30% VDA tax + 4% cess + `~₹0.02` L2 gas) execute during low-volatility windows instead of being filtered out.
