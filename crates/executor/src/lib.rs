@@ -9,7 +9,7 @@ use shared::config::SystemConfig;
 use shared::ledger::VirtualLedger;
 use shared::types::SimulatedTrade;
 use std::str::FromStr;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 sol! {
@@ -37,7 +37,6 @@ pub async fn run_executor(
     cfg: SystemConfig,
     ledger: VirtualLedger,
     mut rx: mpsc::Receiver<SimulatedTrade>,
-    cap_tx: watch::Sender<f64>,
 ) -> Result<()> {
     let signer: PrivateKeySigner = cfg.private_key.parse().context("Invalid PRIVATE_KEY")?;
     let wallet = EthereumWallet::from(signer);
@@ -84,14 +83,10 @@ pub async fn run_executor(
                 trade.eth_inr_rate,
                 true,
             )?;
-            let wallet_balance_inr = cfg.initial_capital_inr + updated.cumulative_true_net_profit_inr;
-            let _ = cap_tx.send(wallet_balance_inr);
             info!(
                 id = %shadow_id,
                 net_inr = format!("{:.2}", trade.true_net_profit_inr),
                 cumulative_net_inr = format!("{:.2}", updated.cumulative_true_net_profit_inr),
-                wallet_balance_inr = format!("{:.2}", wallet_balance_inr),
-                capital_multiplier = format!("{:.2}x", wallet_balance_inr / cfg.initial_capital_inr.max(1.0)),
                 tax_reserve_inr = format!("{:.2}", updated.cumulative_tax_reserve_inr),
                 milestone_inr = cfg.scale_out_target_inr,
                 "Shadow/paper trade recorded"
@@ -136,14 +131,10 @@ pub async fn run_executor(
                             trade.eth_inr_rate,
                             false,
                         )?;
-                        let wallet_balance_inr =
-                            cfg.initial_capital_inr + updated.cumulative_true_net_profit_inr;
-                        let _ = cap_tx.send(wallet_balance_inr);
                         info!(
                             tx_hash = %tx_hash,
                             block = blk,
                             cumulative_net_inr = format!("{:.2}", updated.cumulative_true_net_profit_inr),
-                            wallet_balance_inr = format!("{:.2}", wallet_balance_inr),
                             "Live arbitrage confirmed"
                         );
                         if updated.cumulative_true_net_profit_inr >= cfg.scale_out_target_inr {

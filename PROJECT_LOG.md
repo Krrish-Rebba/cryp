@@ -166,6 +166,11 @@
 - Updated `crates/monitor/src/lib.rs` to `MULTICALL_CHUNK_SIZE = 80` with `Semaphore(4)` and `120ms` pacing per chunk (avoiding both the 600M `eth_call` gas cap and the 25/s RPC rate limit).
 - Rebuilt `cargo build --release --workspace --offline` (`59.89s`, exit code `0`).
 
+### Step 24: Reverted to 39b959f (Continuous Profit Configuration)
+- Reverted `Cargo.toml`, `.env.example`, `contracts/`, `crates/`, `bot/`, `scripts/`, and `README.md` back to `39b959f` (reverting experimental commits `8e7224b..ef83712`).
+- Restored `.env` to `39b959f` parameters: 10 Base tokens, `LOAN_SIZES_WEI=0.01,0.1,0.5 WETH`, `MIN_NET_PROFIT_INR=1.0`, `POLL_INTERVAL_MS=2000`.
+- Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`22.86s`, exit code `0`).
+
 ### Step 24: Multi-Hop Triangular Routing, Per-Block Deduplication, Scaled Sizing & Chainlink ETH/INR
 - Generalized `contracts/src/FlashArbExecutor.sol` (`SOLC_EXIT:0`) with `executeArbitragePath` for N-hop / 3-hop triangular swaps across `UniswapV2`, `UniswapV3`, `AerodromeV2`, and `AerodromeCL`.
 - Updated `crates/shared/src/types.rs` (`DexKind`, `SwapLegSpec`, `legs`, `path_tokens`, `eth_inr_rate`) and `crates/shared/src/config.rs` (`CHAINLINK_ETH_USD`, `USD_INR_RATE`).

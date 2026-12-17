@@ -30,7 +30,6 @@ pub struct SystemConfig {
     pub usd_inr_rate: f64,
     pub chainlink_eth_usd: Option<String>,
     pub min_net_profit_inr: f64,
-    pub initial_capital_inr: f64,
     pub max_gas_gwei: u64,
     pub max_daily_reverts: u32,
     pub scale_out_target_inr: f64,
@@ -154,9 +153,6 @@ impl SystemConfig {
             min_net_profit_inr: env_or("MIN_NET_PROFIT_INR", "85.0")
                 .parse()
                 .context("Invalid MIN_NET_PROFIT_INR")?,
-            initial_capital_inr: env_or("INITIAL_CAPITAL_INR", "500.0")
-                .parse()
-                .context("Invalid INITIAL_CAPITAL_INR")?,
             max_gas_gwei: env_or("MAX_GAS_GWEI", "2")
                 .parse()
                 .context("Invalid MAX_GAS_GWEI")?,

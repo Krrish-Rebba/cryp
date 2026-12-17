@@ -14,13 +14,12 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, Semaphore};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
 const MULTICALL_CHUNK_SIZE: usize = 55;
 const MAX_CONCURRENT_MULTICALLS: usize = 4;
-const MAX_COMPOUNDED_LOAN_WEI: u128 = 5_000_000_000_000_000_000; // 5.0 WETH cap
 
 sol! {
     #[sol(rpc)]
@@ -221,13 +220,12 @@ pub async fn run_monitor(
     cfg: SystemConfig,
     watchlist: Vec<WatchedPair>,
     tx: mpsc::Sender<ArbitrageSignal>,
-    cap_rx: watch::Receiver<f64>,
 ) -> Result<()> {
     if let Some(ws_url) = &cfg.ws_url {
         let mut consecutive_short_disconnects: u32 = 0;
         loop {
             let started = std::time::Instant::now();
-            match run_ws_monitor(ws_url, &cfg, &watchlist, &tx, &cap_rx).await {
+            match run_ws_monitor(ws_url, &cfg, &watchlist, &tx).await {
                 Ok(_) => warn!("Monitor WebSocket stream ended; reconnecting in {}ms", cfg.poll_interval_ms),
                 Err(e) => warn!("Monitor WebSocket disconnected ({e:#}); reconnecting in {}ms", cfg.poll_interval_ms),
             }
@@ -256,10 +254,8 @@ pub async fn run_monitor(
     let mut poll_count: u64 = 0;
     loop {
         poll_count += 1;
-        let started = std::time::Instant::now();
         let block_num = provider.get_block_number().await.unwrap_or_default();
-        let cap_inr = *cap_rx.borrow();
-        match scan_watchlist(&provider, block_num, &cfg, &watchlist, &tx, cap_inr).await {
+        match scan_watchlist(&provider, block_num, &cfg, &watchlist, &tx).await {
             Ok((best_spread_bps, best_label)) => {
                 if poll_count == 1 || poll_count % 5 == 0 {
                     info!(
@@ -274,9 +270,7 @@ pub async fn run_monitor(
             }
             Err(e) => error!("Monitor HTTP scan error: {e:#}"),
         }
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        let wait_ms = cfg.poll_interval_ms.saturating_sub(elapsed_ms).max(200);
-        sleep(Duration::from_millis(wait_ms)).await;
+        sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
     }
 }
 
@@ -285,7 +279,6 @@ async fn run_ws_monitor(
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
     tx: &mpsc::Sender<ArbitrageSignal>,
-    cap_rx: &watch::Receiver<f64>,
 ) -> Result<()> {
     let provider = ProviderBuilder::new()
         .on_ws(WsConnect::new(ws_url))
@@ -302,8 +295,7 @@ async fn run_ws_monitor(
     let mut blocks_seen: u64 = 0;
     while let Ok(header) = sub.recv().await {
         blocks_seen += 1;
-        let cap_inr = *cap_rx.borrow();
-        match scan_watchlist(&provider, header.number, cfg, watchlist, tx, cap_inr).await {
+        match scan_watchlist(&provider, header.number, cfg, watchlist, tx).await {
             Ok((best_spread_bps, best_label)) => {
                 if blocks_seen == 1 || blocks_seen % 5 == 0 {
                     info!(
@@ -363,7 +355,6 @@ async fn scan_watchlist<T, P>(
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
     tx: &mpsc::Sender<ArbitrageSignal>,
-    current_capital_inr: f64,
 ) -> Result<(f64, String)>
 where
     T: Transport + Clone,
@@ -385,21 +376,10 @@ where
         .and_then(|s| Address::from_str(s).ok())
         .or(aero_cl_quoter);
 
-    let scale = if cfg.initial_capital_inr > 0.0 {
-        (current_capital_inr / cfg.initial_capital_inr).max(1.0)
-    } else {
-        1.0
-    };
-    let effective_loans: Vec<u128> = cfg
-        .loan_sizes_wei
-        .iter()
-        .map(|&base| (((base as f64) * scale) as u128).min(MAX_COMPOUNDED_LOAN_WEI))
-        .collect();
-
     let mut routes = Vec::new();
     for pair in watchlist {
         let p2 = vec![pair.base_token, pair.quote_token, pair.base_token];
-        for &loan_wei in &effective_loans {
+        for &loan_wei in &cfg.loan_sizes_wei {
             let v2a = QuoterLeg::v2(pair.router_a);
             let v2b = QuoterLeg::v2(pair.router_b);
 
