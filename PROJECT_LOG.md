@@ -199,3 +199,7 @@
 - Every recorded profit immediately updates `wallet_balance_inr` and scales `monitor`'s candidate flash loan sizes by `wallet_balance_inr / initial_capital_inr` (capped at `5.0 WETH`).
 - Verified `cargo test --workspace --offline` (`2` passed, `0` failed) and `cargo build --release --workspace --offline` (`20.58s`, exit code `0`).
 
+
+### Step 30: High-Frequency Low-Slippage Loan Ladder (0.01–0.25 WETH)
+- Updated `LOAN_SIZES_WEI` in `.env` and `.env.example` to `0.01, 0.025, 0.05, 0.075, 0.10, 0.25 WETH` (`10000000000000000,25000000000000000,50000000000000000,75000000000000000,100000000000000000,250000000000000000`) based on `trades_vda.csv` showing 61 of 66 wins came from `0.01–0.10 WETH`.
+- Kept `6` loan sizes so `Multicall3` batching stays at the same 2-second cadence with 100% free public RPC and continuous capital compounding active.
