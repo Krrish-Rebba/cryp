@@ -171,6 +171,11 @@
 - Restored `.env` to `39b959f` parameters: 10 Base tokens, `LOAN_SIZES_WEI=0.01,0.1,0.5 WETH`, `MIN_NET_PROFIT_INR=1.0`, `POLL_INTERVAL_MS=2000`.
 - Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`22.86s`, exit code `0`).
 
+### Step 25: Low-Latency 4-Pair Focus & INR 0.50 Steady Cash-Flow Tuning
+- Updated `crates/simulator/src/lib.rs` to skip the redundant `eth_estimateGas` RPC round-trip in `DRY_RUN=true` mode (`PAPER_FALLBACK_GAS_UNITS = 350_000`).
+- Updated `.env` and `.env.example`: focused `TARGET_TOKENS` on the 4 highest-velocity Base tokens (`USDC`, `cbBTC`, `VIRTUAL`, `AERO`), set `LOAN_SIZES_WEI=0.05,0.1,0.25,0.5 WETH`, `MIN_NET_PROFIT_INR=0.50`, and `MAX_DAILY_REVERTS=2`.
+- Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`17.24s`, exit code `0`).
+
 ### Step 24: Multi-Hop Triangular Routing, Per-Block Deduplication, Scaled Sizing & Chainlink ETH/INR
 - Generalized `contracts/src/FlashArbExecutor.sol` (`SOLC_EXIT:0`) with `executeArbitragePath` for N-hop / 3-hop triangular swaps across `UniswapV2`, `UniswapV3`, `AerodromeV2`, and `AerodromeCL`.
 - Updated `crates/shared/src/types.rs` (`DexKind`, `SwapLegSpec`, `legs`, `path_tokens`, `eth_inr_rate`) and `crates/shared/src/config.rs` (`CHAINLINK_ETH_USD`, `USD_INR_RATE`).

@@ -122,12 +122,12 @@ pub async fn run_simulator(
             min_onchain_profit,
         );
 
-        let estimated_gas_units = match call.estimate_gas().await {
-            Ok(g) => g,
-            Err(e) => {
-                if cfg.dry_run {
-                    PAPER_FALLBACK_GAS_UNITS
-                } else {
+        let estimated_gas_units = if cfg.dry_run {
+            PAPER_FALLBACK_GAS_UNITS
+        } else {
+            match call.estimate_gas().await {
+                Ok(g) => g,
+                Err(e) => {
                     warn!(
                         block = signal.block_number,
                         dir = signal.direction_label,
