@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
-const MULTICALL_CHUNK_SIZE: usize = 80;
+const MULTICALL_CHUNK_SIZE: usize = 40;
 const MAX_CONCURRENT_MULTICALLS: usize = 4;
 
 sol! {
@@ -336,7 +336,7 @@ where
         async move {
             let _permit = sem_ref.acquire().await.ok();
             let res = mc_ref.aggregate3(chunk).call().await.map(|r| r.returnData);
-            sleep(Duration::from_millis(120)).await;
+            sleep(Duration::from_millis(160)).await;
             res
         }
     });

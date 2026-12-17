@@ -174,3 +174,7 @@
 - Scaled `LOAN_SIZES_WEI` in `.env` and `.env.example` to `0.01`, `0.05`, `0.25`, `0.50 WETH`.
 - Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`24.49s`, exit code `0`).
 
+### Step 25: 40-Call Multicall3 Chunk Tuning for 0.25–0.50 WETH Quotes
+- Lowered `MULTICALL_CHUNK_SIZE` to `40` and pacing to `160ms` in `crates/monitor/src/lib.rs` so `0.25–0.50 WETH` `QuoterV2` tick-crossing simulations stay under the `600M` RPC `eth_call` gas cap.
+- Rebuilt `cargo build --release --workspace --offline` (`22.36s`, exit code `0`).
+
