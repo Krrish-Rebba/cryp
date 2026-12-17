@@ -161,3 +161,8 @@
 - Increased `MULTICALL_CHUNK_SIZE` from `80` to `250` in `crates/monitor/src/lib.rs` to keep RPC requests well below `https://mainnet.base.org`'s `25/second` rate limit.
 - Rebuilt `cargo build --release --workspace --offline` (`56.53s`, exit code `0`).
 
+### Step 23: Multicall3 80-Call Chunk + Semaphore(4) Pacing
+- Observed `-32003: out of gas: gas required exceeds: 600000000` at `MULTICALL_CHUNK_SIZE = 250`.
+- Updated `crates/monitor/src/lib.rs` to `MULTICALL_CHUNK_SIZE = 80` with `Semaphore(4)` and `120ms` pacing per chunk (avoiding both the 600M `eth_call` gas cap and the 25/s RPC rate limit).
+- Rebuilt `cargo build --release --workspace --offline` (`59.89s`, exit code `0`).
+

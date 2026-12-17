@@ -11,12 +11,14 @@ use futures::future::join_all;
 use shared::config::SystemConfig;
 use shared::types::{ArbitrageSignal, WatchedPair};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
-const MULTICALL_CHUNK_SIZE: usize = 250;
+const MULTICALL_CHUNK_SIZE: usize = 80;
+const MAX_CONCURRENT_MULTICALLS: usize = 4;
 
 sol! {
     #[sol(rpc)]
@@ -285,14 +287,15 @@ where
         .collect();
 
     let mc = IMulticall3::new(multicall_addr, provider);
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MULTICALLS));
     let futs = chunks.into_iter().map(|chunk| {
         let mc_ref = &mc;
+        let sem_ref = Arc::clone(&sem);
         async move {
-            mc_ref
-                .aggregate3(chunk)
-                .call()
-                .await
-                .map(|r| r.returnData)
+            let _permit = sem_ref.acquire().await.ok();
+            let res = mc_ref.aggregate3(chunk).call().await.map(|r| r.returnData);
+            sleep(Duration::from_millis(120)).await;
+            res
         }
     });
 
