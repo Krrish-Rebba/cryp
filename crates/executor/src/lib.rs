@@ -83,10 +83,12 @@ pub async fn run_executor(
                 trade.eth_inr_rate,
                 true,
             )?;
+            let wallet_balance_inr = cfg.initial_capital_inr + updated.cumulative_true_net_profit_inr;
             info!(
                 id = %shadow_id,
                 net_inr = format!("{:.2}", trade.true_net_profit_inr),
                 cumulative_net_inr = format!("{:.2}", updated.cumulative_true_net_profit_inr),
+                wallet_balance_inr = format!("{:.2}", wallet_balance_inr),
                 tax_reserve_inr = format!("{:.2}", updated.cumulative_tax_reserve_inr),
                 milestone_inr = cfg.scale_out_target_inr,
                 "Shadow/paper trade recorded"

@@ -188,3 +188,9 @@
 - Updated `run_monitor` in `crates/monitor/src/lib.rs` to sleep `poll_interval_ms.saturating_sub(elapsed)` (`>= 200ms` floor) for tight 2-second block cadence.
 - Verified `cargo test --workspace --offline` (`2` passed, `0` failed) and `cargo build --release --workspace --offline` (`23.35s`, exit code `0`).
 
+### Step 28: Virtual Bankroll Tracking (`INITIAL_CAPITAL_INR=500`) & 2.0–3.0 WETH Flash Loan Scaling
+- Added `initial_capital_inr` (`INITIAL_CAPITAL_INR=500.0`) to `crates/shared/src/config.rs`, `.env`, and `.env.example`.
+- Updated `crates/executor/src/lib.rs` to log `wallet_balance_inr = initial_capital_inr + cumulative_true_net_profit_inr` on every recorded trade.
+- Expanded `LOAN_SIZES_WEI` in `.env` and `.env.example` to `0.10, 0.25, 0.50, 1.00, 2.00, 3.00 WETH` (0% Balancer flash loan fee, 100% free public RPC).
+- Verified `cargo test --workspace --offline` (`2` passed, `0` failed) and `cargo build --release --workspace --offline` (`22.14s`, exit code `0`).
+
