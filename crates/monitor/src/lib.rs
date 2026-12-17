@@ -254,6 +254,7 @@ pub async fn run_monitor(
     let mut poll_count: u64 = 0;
     loop {
         poll_count += 1;
+        let started = std::time::Instant::now();
         let block_num = provider.get_block_number().await.unwrap_or_default();
         match scan_watchlist(&provider, block_num, &cfg, &watchlist, &tx).await {
             Ok((best_spread_bps, best_label)) => {
@@ -270,7 +271,9 @@ pub async fn run_monitor(
             }
             Err(e) => error!("Monitor HTTP scan error: {e:#}"),
         }
-        sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let wait_ms = cfg.poll_interval_ms.saturating_sub(elapsed_ms).max(200);
+        sleep(Duration::from_millis(wait_ms)).await;
     }
 }
 

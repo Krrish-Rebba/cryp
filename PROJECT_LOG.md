@@ -183,3 +183,8 @@
 - Set `MULTICALL_CHUNK_SIZE = 55` and `120ms` pacing in `crates/monitor/src/lib.rs`.
 - Rebuilt `cargo build --release --workspace --offline` (`20.83s`, exit code `0`).
 
+### Step 27: 3-Pair Focus, Scaled Loan Sizes (0.1–1.0 WETH) & 2s Cadence Pacing
+- Focused `TARGET_TOKENS` in `.env` and `.env.example` on the 3 proven profit pairs (`USDC`, `cbBTC`, `VIRTUAL`) and scaled `LOAN_SIZES_WEI` to `0.10, 0.25, 0.50, 1.00 WETH` (100% free public RPC, no paid APIs).
+- Updated `run_monitor` in `crates/monitor/src/lib.rs` to sleep `poll_interval_ms.saturating_sub(elapsed)` (`>= 200ms` floor) for tight 2-second block cadence.
+- Verified `cargo test --workspace --offline` (`2` passed, `0` failed) and `cargo build --release --workspace --offline` (`23.35s`, exit code `0`).
+
