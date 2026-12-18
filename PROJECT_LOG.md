@@ -181,6 +181,10 @@
 - Updated `.env` with `RPC_URL=https://mainnet.base.org` and `WS_URL=wss://base-mainnet.g.alchemy.com/v2/<key>`.
 - Rebuilt `cargo build --release --workspace --offline` (`54.13s`, exit code `0`).
 
+### Step 27: Non-Blocking WebSocket Receiver (watch channel)
+- Decoupled `sub.recv()` in `crates/monitor/src/lib.rs` into a dedicated `tokio::spawn` task feeding a `tokio::sync::watch` channel so `scan_watchlist` never stalls `alloy_pubsub`.
+- Rebuilt `cargo build --release --workspace --offline` (`18.82s`, exit code `0`).
+
 ### Step 24: Multi-Hop Triangular Routing, Per-Block Deduplication, Scaled Sizing & Chainlink ETH/INR
 - Generalized `contracts/src/FlashArbExecutor.sol` (`SOLC_EXIT:0`) with `executeArbitragePath` for N-hop / 3-hop triangular swaps across `UniswapV2`, `UniswapV3`, `AerodromeV2`, and `AerodromeCL`.
 - Updated `crates/shared/src/types.rs` (`DexKind`, `SwapLegSpec`, `legs`, `path_tokens`, `eth_inr_rate`) and `crates/shared/src/config.rs` (`CHAINLINK_ETH_USD`, `USD_INR_RATE`).

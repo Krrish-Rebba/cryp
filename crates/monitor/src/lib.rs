@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
@@ -296,18 +296,29 @@ async fn run_ws_monitor(
 
     info!(ws = %ws_url, rpc = %cfg.rpc_url, pairs = watchlist.len(), "Monitor subscribed to live L2 blocks");
 
+    let (blk_tx, mut blk_rx) = watch::channel::<u64>(0);
+    let recv_handle = tokio::spawn(async move {
+        while let Ok(header) = sub.recv().await {
+            let _ = blk_tx.send(header.number);
+        }
+    });
+
     let mut blocks_seen: u64 = 0;
-    while let Ok(header) = sub.recv().await {
+    while blk_rx.changed().await.is_ok() {
+        let block_num = *blk_rx.borrow_and_update();
+        if block_num == 0 {
+            continue;
+        }
         blocks_seen += 1;
-        // Scan every 2nd block (~4s) so public HTTP RPC stays well below 25 req/s
+        // Scan every 2nd notification (~4s) so public HTTP RPC stays well below 25 req/s
         if blocks_seen > 1 && blocks_seen % 2 != 0 {
             continue;
         }
-        match scan_watchlist(&http_provider, header.number, cfg, watchlist, tx).await {
+        match scan_watchlist(&http_provider, block_num, cfg, watchlist, tx).await {
             Ok((best_spread_bps, best_label)) => {
                 if blocks_seen == 1 || blocks_seen % 5 == 0 {
                     info!(
-                        block = header.number,
+                        block = block_num,
                         blocks_seen,
                         best_pair = %best_label,
                         best_spread_bps = format!("{best_spread_bps:.2}"),
@@ -315,9 +326,10 @@ async fn run_ws_monitor(
                     );
                 }
             }
-            Err(e) => error!(block = header.number, "Monitor block scan error: {e:#}"),
+            Err(e) => error!(block = block_num, "Monitor block scan error: {e:#}"),
         }
     }
+    recv_handle.abort();
 
     Ok(())
 }
