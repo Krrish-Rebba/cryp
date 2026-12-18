@@ -285,17 +285,25 @@ async fn run_ws_monitor(
         .await
         .context("Failed to connect monitor WebSocket")?;
 
+    // Route Multicall3 eth_call batches over HTTP RPC_URL to preserve WS free-tier CU limits
+    let http_url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
+    let http_provider = ProviderBuilder::new().on_http(http_url);
+
     let mut sub = provider
         .subscribe_blocks()
         .await
         .context("Failed to subscribe to newHeads")?;
 
-    info!(ws = %ws_url, pairs = watchlist.len(), "Monitor subscribed to live L2 blocks");
+    info!(ws = %ws_url, rpc = %cfg.rpc_url, pairs = watchlist.len(), "Monitor subscribed to live L2 blocks");
 
     let mut blocks_seen: u64 = 0;
     while let Ok(header) = sub.recv().await {
         blocks_seen += 1;
-        match scan_watchlist(&provider, header.number, cfg, watchlist, tx).await {
+        // Scan every 2nd block (~4s) so public HTTP RPC stays well below 25 req/s
+        if blocks_seen > 1 && blocks_seen % 2 != 0 {
+            continue;
+        }
+        match scan_watchlist(&http_provider, header.number, cfg, watchlist, tx).await {
             Ok((best_spread_bps, best_label)) => {
                 if blocks_seen == 1 || blocks_seen % 5 == 0 {
                     info!(

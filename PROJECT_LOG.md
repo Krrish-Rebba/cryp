@@ -176,6 +176,11 @@
 - Updated `.env` and `.env.example`: focused `TARGET_TOKENS` on the 4 highest-velocity Base tokens (`USDC`, `cbBTC`, `VIRTUAL`, `AERO`), set `LOAN_SIZES_WEI=0.05,0.1,0.25,0.5 WETH`, `MIN_NET_PROFIT_INR=0.50`, and `MAX_DAILY_REVERTS=2`.
 - Verified `cargo test --workspace --offline` (2 passed, 0 failed) and `cargo build --release --workspace --offline` (`17.24s`, exit code `0`).
 
+### Step 26: Hybrid Free-Tier WS/HTTP Split (Stay Under Alchemy 30M CU/Month & 15 req/s)
+- Updated `run_ws_monitor` in `crates/monitor/src/lib.rs` to use `WS_URL` strictly for `subscribe_blocks()` (`newHeads`) triggers and route all `Multicall3` `eth_call` batches through `RPC_URL` (`https://mainnet.base.org`), scanning every 2nd block (~4s).
+- Updated `.env` with `RPC_URL=https://mainnet.base.org` and `WS_URL=wss://base-mainnet.g.alchemy.com/v2/<key>`.
+- Rebuilt `cargo build --release --workspace --offline` (`54.13s`, exit code `0`).
+
 ### Step 24: Multi-Hop Triangular Routing, Per-Block Deduplication, Scaled Sizing & Chainlink ETH/INR
 - Generalized `contracts/src/FlashArbExecutor.sol` (`SOLC_EXIT:0`) with `executeArbitragePath` for N-hop / 3-hop triangular swaps across `UniswapV2`, `UniswapV3`, `AerodromeV2`, and `AerodromeCL`.
 - Updated `crates/shared/src/types.rs` (`DexKind`, `SwapLegSpec`, `legs`, `path_tokens`, `eth_inr_rate`) and `crates/shared/src/config.rs` (`CHAINLINK_ETH_USD`, `USD_INR_RATE`).
