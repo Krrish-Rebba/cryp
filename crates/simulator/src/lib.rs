@@ -165,6 +165,16 @@ pub async fn run_simulator(
         );
 
         if !eval.meets_target {
+            if eval.true_net_profit_inr > 0.0 {
+                info!(
+                    block = signal.block_number,
+                    symbol = %signal.pair.symbol,
+                    dir = signal.direction_label,
+                    net_inr = format!("{:.2}", eval.true_net_profit_inr),
+                    min_inr = cfg.min_net_profit_inr,
+                    "Simulator skipped positive trade below MIN_NET_PROFIT_INR"
+                );
+            }
             continue;
         }
 

@@ -244,3 +244,9 @@
 - Restored `0.05 WETH` as the Stage 1 probe size (`LOAN_SIZES_WEI=0.05,0.10,0.25 WETH` in `.env` and `.env.example`), where AMM slippage is minimal (`-1.5` to `-2.5 bps` baseline instead of `-4` to `-6.2 bps`).
 - Whenever any venue pair crosses `-0.8 bps` in the in-memory matrix, Stage 2 runs exact chained `QuoterV2` verification across `0.025–0.50 WETH` plus triangular (`WETH -> USDC -> cbBTC/VIRTUAL/AERO -> WETH`) and Balancer V2 `USDC` flash loans (`250, 1000 USDC`).
 - Verified `cargo test --workspace --offline` (`2 passed, 0 failed`) and `cargo build --release --workspace --offline` (`20.95s`, exit code `0`, zero crate warnings).
+
+### Step 35: Added `cbETH` & `USDbC` Pairs, `INR 0.25` Profit Floor & Near-Miss Logging
+- Verified Base Mainnet `cbETH` (`0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22`) and `USDbC` (`0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA`) and added both to `TARGET_TOKENS` in `.env` and `.env.example` (expanding the 1-roundtrip matrix to 6 tight-spread pairs).
+- Lowered `MIN_NET_PROFIT_INR` from `0.50` to `0.25` in `.env` and `.env.example` to capture quiet-window `₹0.25–₹0.49` trades.
+- Added near-miss logging in `crates/simulator/src/lib.rs` when a positive post-tax trade falls below `MIN_NET_PROFIT_INR`.
+- Verified `cargo test --workspace --offline` (`2 passed, 0 failed`) and `cargo build --release --workspace --offline` (`17.67s`, exit code `0`).
