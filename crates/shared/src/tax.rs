@@ -40,35 +40,8 @@ pub fn evaluate_inr_profitability(
     eth_inr_rate: f64,
     min_net_profit_inr: f64,
 ) -> InrTaxEvaluation {
-    evaluate_inr_profitability_for_asset(
-        loan_amount_wei,
-        final_amount_wei,
-        18,
-        eth_inr_rate,
-        flash_loan_fee_bps,
-        dex_fees_included_in_quote,
-        dex_fee_bps,
-        gas_cost_wei,
-        eth_inr_rate,
-        min_net_profit_inr,
-    )
-}
-
-pub fn evaluate_inr_profitability_for_asset(
-    loan_amount_units: u128,
-    final_amount_units: u128,
-    loan_decimals: u8,
-    loan_asset_inr_rate: f64,
-    flash_loan_fee_bps: u128,
-    dex_fees_included_in_quote: bool,
-    dex_fee_bps: u128,
-    gas_cost_wei: u128,
-    eth_inr_rate: f64,
-    min_net_profit_inr: f64,
-) -> InrTaxEvaluation {
-    let scale = 10_f64.powi(loan_decimals as i32);
-    let acquisition_cost_inr = (loan_amount_units as f64 / scale) * loan_asset_inr_rate;
-    let output_value_inr = (final_amount_units as f64 / scale) * loan_asset_inr_rate;
+    let acquisition_cost_inr = wei_to_eth(loan_amount_wei) * eth_inr_rate;
+    let output_value_inr = wei_to_eth(final_amount_wei) * eth_inr_rate;
 
     // When getAmountsOut is used, DEX swap fees are already deducted from output_value_inr.
     // We still record dex_fees_inr for break-even / target spread visibility.

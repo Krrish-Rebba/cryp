@@ -250,3 +250,8 @@
 - Lowered `MIN_NET_PROFIT_INR` from `0.50` to `0.25` in `.env` and `.env.example` to capture quiet-window `₹0.25–₹0.49` trades.
 - Added near-miss logging in `crates/simulator/src/lib.rs` when a positive post-tax trade falls below `MIN_NET_PROFIT_INR`.
 - Verified `cargo test --workspace --offline` (`2 passed, 0 failed`) and `cargo build --release --workspace --offline` (`17.67s`, exit code `0`).
+
+### Step 36: Reverted Codebase & `.env` to Commit `22399a7`
+- Reverted `Cargo.toml`, `.env.example`, `contracts/`, `crates/`, and `bot/` back to commit `22399a7` (the exact 10-pair Multicall3 + Aerodrome CL configuration from `block=70787145..70787252`).
+- Updated `.env` to match `22399a7` (`RPC_URL=https://mainnet.base.org`, `WS_URL=`, 10 Base tokens, `LOAN_SIZES_WEI=0.005,0.01,0.05 WETH`, `MIN_NET_PROFIT_INR=1.0`, `DRY_RUN=true`).
+- Verified `cargo test --workspace --offline` (`2 passed, 0 failed`).
