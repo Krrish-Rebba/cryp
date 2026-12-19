@@ -84,6 +84,7 @@ struct QuoterLeg {
 }
 
 impl QuoterLeg {
+    #[allow(dead_code)]
     fn v2(router: Address) -> Self {
         Self {
             spec: SwapLegSpec {
@@ -110,6 +111,7 @@ impl QuoterLeg {
         }
     }
 
+    #[allow(dead_code)]
     fn aero_v2(router: Address, factory: Address) -> Self {
         Self {
             spec: SwapLegSpec {
@@ -243,10 +245,11 @@ pub async fn run_monitor(
     );
 
     let mut poll_count: u64 = 0;
+    let mut cached_mid_amounts: HashMap<Address, U256> = HashMap::new();
     loop {
         poll_count += 1;
         let block_num = provider.get_block_number().await.unwrap_or_default();
-        match scan_watchlist(&provider, block_num, &cfg, &watchlist, &tx).await {
+        match scan_watchlist(&provider, block_num, &cfg, &watchlist, &tx, &mut cached_mid_amounts, poll_count).await {
             Ok((best_spread_bps, best_label)) => {
                 if poll_count == 1 || poll_count % 5 == 0 {
                     info!(
@@ -295,6 +298,7 @@ async fn run_ws_monitor(
     });
 
     let mut blocks_seen: u64 = 0;
+    let mut cached_mid_amounts: HashMap<Address, U256> = HashMap::new();
     while blk_rx.changed().await.is_ok() {
         let block_num = *blk_rx.borrow_and_update();
         if block_num == 0 {
@@ -304,7 +308,7 @@ async fn run_ws_monitor(
         if blocks_seen > 1 && blocks_seen % cfg.scan_every_n_blocks != 0 {
             continue;
         }
-        match scan_watchlist(&http_provider, block_num, cfg, watchlist, tx).await {
+        match scan_watchlist(&http_provider, block_num, cfg, watchlist, tx, &mut cached_mid_amounts, blocks_seen).await {
             Ok((best_spread_bps, best_label)) => {
                 if blocks_seen == 1 || blocks_seen % 10 == 0 {
                     info!(
@@ -338,6 +342,7 @@ where
         .map(|c| c.to_vec())
         .collect();
 
+    let multi_chunk = chunks.len() > 1;
     let mc = IMulticall3::new(multicall_addr, provider);
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MULTICALLS));
     let futs = chunks.into_iter().map(|chunk| {
@@ -346,7 +351,9 @@ where
         async move {
             let _permit = sem_ref.acquire().await.ok();
             let res = mc_ref.aggregate3(chunk).call().await.map(|r| r.returnData);
-            sleep(Duration::from_millis(40)).await;
+            if multi_chunk {
+                sleep(Duration::from_millis(40)).await;
+            }
             res
         }
     });
@@ -448,12 +455,21 @@ where
         .collect())
 }
 
+#[derive(Clone)]
+struct VenueInfo {
+    name: String,
+    leg: QuoterLeg,
+    dir_prefix: &'static str,
+}
+
 async fn scan_watchlist<T, P>(
     provider: &P,
     block_number: u64,
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
     tx: &mpsc::Sender<ArbitrageSignal>,
+    cached_mid_amounts: &mut HashMap<Address, U256>,
+    scan_seq: u64,
 ) -> Result<(f64, String)>
 where
     T: Transport + Clone,
@@ -472,8 +488,6 @@ where
         .as_deref()
         .and_then(|s| Address::from_str(s).ok())
         .or(pan_v3_quoter);
-    let aero_router = cfg.aerodrome_router.as_deref().and_then(|s| Address::from_str(s).ok());
-    let aero_factory = cfg.aerodrome_factory.as_deref().and_then(|s| Address::from_str(s).ok());
     let aero_cl_quoter = cfg.aero_cl_quoter.as_deref().and_then(|s| Address::from_str(s).ok());
     let aero_cl_router = cfg
         .aero_cl_router
@@ -481,89 +495,90 @@ where
         .and_then(|s| Address::from_str(s).ok())
         .or(aero_cl_quoter);
 
-    let mut routes = Vec::new();
-    for pair in watchlist {
-        let p2 = vec![pair.base_token, pair.quote_token, pair.base_token];
-        for &loan_wei in &cfg.loan_sizes_wei {
-            if let (Some(q), Some(r)) = (v3_quoter, v3_router) {
-                for fee in [100_u32, 500_u32] {
-                    let v3 = QuoterLeg::v3(q, r, fee);
-                    if let (Some(clq), Some(clr)) = (aero_cl_quoter, aero_cl_router) {
-                        for ts in [1_i32, 50_i32, 100_i32] {
-                            let acl = QuoterLeg::aero_cl(clq, clr, ts);
-                            routes.push(CandidateRoute {
-                                pair: pair.clone(),
-                                legs: vec![acl, v3],
-                                path_tokens: p2.clone(),
-                                loan_decimals: 18,
-                                label: format!("{} AeroCL({ts})->V3({fee})", pair.symbol),
-                                dir_label: "AeroCL->V3",
-                                loan_wei,
-                            });
-                            routes.push(CandidateRoute {
-                                pair: pair.clone(),
-                                legs: vec![v3, acl],
-                                path_tokens: p2.clone(),
-                                loan_decimals: 18,
-                                label: format!("{} V3({fee})->AeroCL({ts})", pair.symbol),
-                                dir_label: "V3->AeroCL",
-                                loan_wei,
-                            });
-                        }
+    let mut venues: Vec<VenueInfo> = Vec::new();
+    if let (Some(q), Some(r)) = (v3_quoter, v3_router) {
+        venues.push(VenueInfo { name: "V3(100)".into(), leg: QuoterLeg::v3(q, r, 100), dir_prefix: "V3" });
+        venues.push(VenueInfo { name: "V3(500)".into(), leg: QuoterLeg::v3(q, r, 500), dir_prefix: "V3" });
+    }
+    if let (Some(clq), Some(clr)) = (aero_cl_quoter, aero_cl_router) {
+        venues.push(VenueInfo { name: "AeroCL(1)".into(), leg: QuoterLeg::aero_cl(clq, clr, 1), dir_prefix: "AeroCL" });
+        venues.push(VenueInfo { name: "AeroCL(50)".into(), leg: QuoterLeg::aero_cl(clq, clr, 50), dir_prefix: "AeroCL" });
+        venues.push(VenueInfo { name: "AeroCL(100)".into(), leg: QuoterLeg::aero_cl(clq, clr, 100), dir_prefix: "AeroCL" });
+    }
+    if let (Some(pq), Some(pr)) = (pan_v3_quoter, pan_v3_router) {
+        venues.push(VenueInfo { name: "PanV3(100)".into(), leg: QuoterLeg::v3(pq, pr, 100), dir_prefix: "PanV3" });
+        venues.push(VenueInfo { name: "PanV3(500)".into(), leg: QuoterLeg::v3(pq, pr, 500), dir_prefix: "PanV3" });
+    }
+
+    if venues.len() < 2 || watchlist.is_empty() {
+        return Ok((0.0, String::from("none")));
+    }
+
+    // Use the tightest configured probe size (e.g. 0.05 WETH) for 1-roundtrip spot screening
+    let probe_loan_wei = cfg
+        .loan_sizes_wei
+        .iter()
+        .copied()
+        .min()
+        .unwrap_or(50_000_000_000_000_000);
+    let probe_u256 = U256::from(probe_loan_wei);
+
+    // Stage 1: 1-roundtrip Multicall3 matrix (buy WETH->TOK and sell TOK->WETH at cached mid_in)
+    let mut matrix_calls: Vec<IMulticall3::Call3> = Vec::new();
+    let mut buy_meta: Vec<(usize, usize)> = Vec::new(); // (pair_idx, venue_idx)
+    let mut sell_meta: Vec<(usize, usize)> = Vec::new();
+
+    for (p_idx, pair) in watchlist.iter().enumerate() {
+        let mid_opt = cached_mid_amounts.get(&pair.quote_token).copied();
+        for (v_idx, v) in venues.iter().enumerate() {
+            let (target_b, data_b) = v.leg.encode_quote(pair.base_token, pair.quote_token, probe_u256);
+            buy_meta.push((p_idx, v_idx));
+            matrix_calls.push(IMulticall3::Call3 {
+                target: target_b,
+                allowFailure: true,
+                callData: data_b,
+            });
+            if let Some(mid_in) = mid_opt {
+                let (target_s, data_s) = v.leg.encode_quote(pair.quote_token, pair.base_token, mid_in);
+                sell_meta.push((p_idx, v_idx));
+                matrix_calls.push(IMulticall3::Call3 {
+                    target: target_s,
+                    allowFailure: true,
+                    callData: data_s,
+                });
+            }
+        }
+    }
+
+    let matrix_res = execute_multicall_chunks(provider, multicall_addr, matrix_calls).await?;
+    let mut buy_outs: Vec<Vec<u128>> = vec![vec![0; venues.len()]; watchlist.len()];
+    let mut sell_outs: Vec<Vec<u128>> = vec![vec![0; venues.len()]; watchlist.len()];
+    let mut used_mid: Vec<u128> = watchlist
+        .iter()
+        .map(|p| cached_mid_amounts.get(&p.quote_token).and_then(|u| (*u).try_into().ok()).unwrap_or(0))
+        .collect();
+
+    let mut buy_cursor = 0usize;
+    let mut sell_cursor = 0usize;
+    for (p_idx, pair) in watchlist.iter().enumerate() {
+        let has_mid = cached_mid_amounts.contains_key(&pair.quote_token);
+        for v_idx in 0..venues.len() {
+            let b_idx = buy_cursor + sell_cursor;
+            buy_cursor += 1;
+            if let Some(res) = matrix_res.get(b_idx) {
+                if res.success {
+                    if let Some(out) = venues[v_idx].leg.decode_amount_out(&res.returnData) {
+                        buy_outs[p_idx][v_idx] = out.try_into().unwrap_or(0);
                     }
                 }
             }
-
-            // PancakeSwap V3 <-> Uniswap V3 & Aerodrome CL (low-fee 1/5 bps pools)
-            if let (Some(pq), Some(pr)) = (pan_v3_quoter, pan_v3_router) {
-                for pfee in [100_u32, 500_u32] {
-                    let pv3 = QuoterLeg::v3(pq, pr, pfee);
-                    if let (Some(uq), Some(ur)) = (v3_quoter, v3_router) {
-                        for ufee in [100_u32, 500_u32] {
-                            let uv3 = QuoterLeg::v3(uq, ur, ufee);
-                            routes.push(CandidateRoute {
-                                pair: pair.clone(),
-                                legs: vec![pv3, uv3],
-                                path_tokens: p2.clone(),
-                                loan_decimals: 18,
-                                label: format!("{} PanV3({pfee})->V3({ufee})", pair.symbol),
-                                dir_label: "PanV3->V3",
-                                loan_wei,
-                            });
-                            routes.push(CandidateRoute {
-                                pair: pair.clone(),
-                                legs: vec![uv3, pv3],
-                                path_tokens: p2.clone(),
-                                loan_decimals: 18,
-                                label: format!("{} V3({ufee})->PanV3({pfee})", pair.symbol),
-                                dir_label: "V3->PanV3",
-                                loan_wei,
-                            });
-                        }
-                    }
-                    if pfee == 100 {
-                        if let (Some(clq), Some(clr)) = (aero_cl_quoter, aero_cl_router) {
-                            for ts in [1_i32, 100_i32] {
-                                let acl = QuoterLeg::aero_cl(clq, clr, ts);
-                                routes.push(CandidateRoute {
-                                    pair: pair.clone(),
-                                    legs: vec![pv3, acl],
-                                    path_tokens: p2.clone(),
-                                    loan_decimals: 18,
-                                    label: format!("{} PanV3({pfee})->AeroCL({ts})", pair.symbol),
-                                    dir_label: "PanV3->AeroCL",
-                                    loan_wei,
-                                });
-                                routes.push(CandidateRoute {
-                                    pair: pair.clone(),
-                                    legs: vec![acl, pv3],
-                                    path_tokens: p2.clone(),
-                                    loan_decimals: 18,
-                                    label: format!("{} AeroCL({ts})->PanV3({pfee})", pair.symbol),
-                                    dir_label: "AeroCL->PanV3",
-                                    loan_wei,
-                                });
-                            }
+            if has_mid {
+                let s_idx = buy_cursor + sell_cursor;
+                sell_cursor += 1;
+                if let Some(res) = matrix_res.get(s_idx) {
+                    if res.success {
+                        if let Some(out) = venues[v_idx].leg.decode_amount_out(&res.returnData) {
+                            sell_outs[p_idx][v_idx] = out.try_into().unwrap_or(0);
                         }
                     }
                 }
@@ -571,223 +586,211 @@ where
         }
     }
 
-    // Address-based lookups for 3-hop triangular routes and Balancer V2 USDC flash-loan routes
-    let usdc_addr = Address::from_str("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913").ok();
-    let cbbtc_addr = Address::from_str("0xcbB7C0000ab88b473b1f5afd9ef808440eed33bf").ok();
-    let virtual_addr = Address::from_str("0x0b3e328455c4059EEb9e3f84b5543F74E24e7E1b").ok();
-    let aero_addr = Address::from_str("0x940181a94A35A4569E4529A3CDfB74e38FD98631").ok();
-
-    let find_pair = |addr: Option<Address>| {
-        addr.and_then(|a| watchlist.iter().find(|p| p.quote_token == a))
-    };
-
-    if let Some(usdc_pair) = find_pair(usdc_addr) {
-        let weth = usdc_pair.base_token;
-        let usdc = usdc_pair.quote_token;
-
-        // 3-hop triangular routes: WETH -> USDC -> TOKEN -> WETH (and reverse)
-        if let (Some(q), Some(r), Some(clq), Some(clr)) =
-            (v3_quoter, v3_router, aero_cl_quoter, aero_cl_router)
-        {
-            let v3_100 = QuoterLeg::v3(q, r, 100);
-            let v3_500 = QuoterLeg::v3(q, r, 500);
-            let v3_3000 = QuoterLeg::v3(q, r, 3000);
-            let acl_1 = QuoterLeg::aero_cl(clq, clr, 1);
-            let acl_100 = QuoterLeg::aero_cl(clq, clr, 100);
-
-            for (name, mid_pair) in [
-                ("cbBTC", find_pair(cbbtc_addr)),
-                ("VIRTUAL", find_pair(virtual_addr)),
-                ("AERO", find_pair(aero_addr)),
-            ] {
-                let Some(tp) = mid_pair else { continue };
-                let tok = tp.quote_token;
-                for &loan_wei in &cfg.loan_sizes_wei {
-                    routes.push(CandidateRoute {
-                        pair: usdc_pair.clone(),
-                        legs: vec![acl_100, v3_500, v3_100],
-                        path_tokens: vec![weth, usdc, tok, weth],
-                        loan_decimals: 18,
-                        label: format!("TRI WETH->USDC->{name}->WETH"),
-                        dir_label: "TRI_A",
-                        loan_wei,
+    // Update cached_mid_amounts with max buy_out for next block; if any pair lacked mid_in (Block 1), fetch sell quotes now
+    let mut block1_sell_calls: Vec<IMulticall3::Call3> = Vec::new();
+    let mut block1_sell_meta: Vec<(usize, usize)> = Vec::new();
+    for (p_idx, pair) in watchlist.iter().enumerate() {
+        let max_buy = buy_outs[p_idx].iter().copied().max().unwrap_or(0);
+        if max_buy > 0 {
+            let max_u256 = U256::from(max_buy);
+            cached_mid_amounts.insert(pair.quote_token, max_u256);
+            if used_mid[p_idx] == 0 {
+                used_mid[p_idx] = max_buy;
+                for (v_idx, v) in venues.iter().enumerate() {
+                    let (target_s, data_s) = v.leg.encode_quote(pair.quote_token, pair.base_token, max_u256);
+                    block1_sell_meta.push((p_idx, v_idx));
+                    block1_sell_calls.push(IMulticall3::Call3 {
+                        target: target_s,
+                        allowFailure: true,
+                        callData: data_s,
                     });
-                    routes.push(CandidateRoute {
-                        pair: tp.clone(),
-                        legs: vec![acl_1, v3_500, v3_100],
-                        path_tokens: vec![weth, tok, usdc, weth],
-                        loan_decimals: 18,
-                        label: format!("TRI WETH->{name}->USDC->WETH"),
-                        dir_label: "TRI_B",
-                        loan_wei,
-                    });
-                    if name == "AERO" || name == "VIRTUAL" {
+                }
+            }
+        }
+    }
+    if !block1_sell_calls.is_empty() {
+        if let Ok(b1_res) = execute_multicall_chunks(provider, multicall_addr, block1_sell_calls).await {
+            for (pos, res) in b1_res.into_iter().enumerate() {
+                if res.success {
+                    let (p_idx, v_idx) = block1_sell_meta[pos];
+                    if let Some(out) = venues[v_idx].leg.decode_amount_out(&res.returnData) {
+                        sell_outs[p_idx][v_idx] = out.try_into().unwrap_or(0);
+                    }
+                }
+            }
+        }
+    }
+
+    // Screen all venue_A -> venue_B combinations in RAM in microseconds
+    let mut best_spread_bps: f64 = f64::NEG_INFINITY;
+    let mut best_label = String::from("none");
+    let mut hot_pairs: Vec<(f64, usize, usize, usize)> = Vec::new(); // (spread_bps, p_idx, va, vb)
+
+    for (p_idx, pair) in watchlist.iter().enumerate() {
+        let mid_in = used_mid[p_idx];
+        if mid_in == 0 {
+            continue;
+        }
+        let mid_f = mid_in as f64;
+        for va in 0..venues.len() {
+            let buy_a = buy_outs[p_idx][va];
+            if buy_a == 0 {
+                continue;
+            }
+            for vb in 0..venues.len() {
+                if va == vb || venues[va].dir_prefix == venues[vb].dir_prefix {
+                    continue;
+                }
+                let sell_b = sell_outs[p_idx][vb];
+                if sell_b == 0 {
+                    continue;
+                }
+                let implied_final = (sell_b as f64) * ((buy_a as f64) / mid_f);
+                let spread_bps = ((implied_final - probe_loan_wei as f64) / probe_loan_wei as f64) * 10_000.0;
+                if spread_bps > best_spread_bps {
+                    best_spread_bps = spread_bps;
+                    best_label = format!("{} {}->{}", pair.symbol, venues[va].name, venues[vb].name);
+                }
+                if spread_bps > -0.8 {
+                    hot_pairs.push((spread_bps, p_idx, va, vb));
+                }
+            }
+        }
+    }
+
+    // Stage 2: Exact chained QuoterV2 verification & multi-size optimization ONLY on hot pairs (plus periodic triangular/USDC sweep)
+    let run_tri_usdc = !hot_pairs.is_empty() || scan_seq % 10 == 0;
+    if hot_pairs.is_empty() && !run_tri_usdc {
+        return Ok((
+            if best_spread_bps.is_finite() { best_spread_bps } else { 0.0 },
+            best_label,
+        ));
+    }
+
+    hot_pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    hot_pairs.truncate(6);
+
+    let mut routes: Vec<CandidateRoute> = Vec::new();
+    let verify_sizes: [u128; 5] = [
+        25_000_000_000_000_000,
+        50_000_000_000_000_000,
+        100_000_000_000_000_000,
+        250_000_000_000_000_000,
+        500_000_000_000_000_000,
+    ];
+    for &(_, p_idx, va, vb) in &hot_pairs {
+        let pair = &watchlist[p_idx];
+        let p2 = vec![pair.base_token, pair.quote_token, pair.base_token];
+        let dir_label: &'static str = match (venues[va].dir_prefix, venues[vb].dir_prefix) {
+            ("AeroCL", "V3") => "AeroCL->V3",
+            ("V3", "AeroCL") => "V3->AeroCL",
+            ("PanV3", "V3") => "PanV3->V3",
+            ("V3", "PanV3") => "V3->PanV3",
+            ("PanV3", "AeroCL") => "PanV3->AeroCL",
+            ("AeroCL", "PanV3") => "AeroCL->PanV3",
+            _ => "CrossDEX",
+        };
+        for &loan_wei in &verify_sizes {
+            routes.push(CandidateRoute {
+                pair: pair.clone(),
+                legs: vec![venues[va].leg, venues[vb].leg],
+                path_tokens: p2.clone(),
+                loan_decimals: 18,
+                label: format!("{} {}->{}", pair.symbol, venues[va].name, venues[vb].name),
+                dir_label,
+                loan_wei,
+            });
+        }
+    }
+
+    if run_tri_usdc {
+        let usdc_addr = Address::from_str("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913").ok();
+        let cbbtc_addr = Address::from_str("0xcbB7C0000ab88b473b1f5afd9ef808440eed33bf").ok();
+        let virtual_addr = Address::from_str("0x0b3e328455c4059EEb9e3f84b5543F74E24e7E1b").ok();
+        let aero_addr = Address::from_str("0x940181a94A35A4569E4529A3CDfB74e38FD98631").ok();
+        let find_pair = |addr: Option<Address>| addr.and_then(|a| watchlist.iter().find(|p| p.quote_token == a));
+
+        if let Some(usdc_pair) = find_pair(usdc_addr) {
+            let weth = usdc_pair.base_token;
+            let usdc = usdc_pair.quote_token;
+            if let (Some(q), Some(r), Some(clq), Some(clr)) = (v3_quoter, v3_router, aero_cl_quoter, aero_cl_router) {
+                let v3_100 = QuoterLeg::v3(q, r, 100);
+                let v3_500 = QuoterLeg::v3(q, r, 500);
+                let acl_1 = QuoterLeg::aero_cl(clq, clr, 1);
+                let acl_100 = QuoterLeg::aero_cl(clq, clr, 100);
+                for (name, mid_pair) in [
+                    ("cbBTC", find_pair(cbbtc_addr)),
+                    ("VIRTUAL", find_pair(virtual_addr)),
+                    ("AERO", find_pair(aero_addr)),
+                ] {
+                    let Some(tp) = mid_pair else { continue };
+                    let tok = tp.quote_token;
+                    for &loan_wei in &[50_000_000_000_000_000_u128, 100_000_000_000_000_000] {
                         routes.push(CandidateRoute {
                             pair: usdc_pair.clone(),
-                            legs: vec![v3_100, acl_100, v3_3000],
+                            legs: vec![acl_100, v3_500, v3_100],
                             path_tokens: vec![weth, usdc, tok, weth],
                             loan_decimals: 18,
-                            label: format!("TRI2 WETH->USDC->{name}->WETH"),
+                            label: format!("TRI WETH->USDC->{name}->WETH"),
                             dir_label: "TRI_A",
                             loan_wei,
+                        });
+                        routes.push(CandidateRoute {
+                            pair: tp.clone(),
+                            legs: vec![acl_1, v3_500, v3_100],
+                            path_tokens: vec![weth, tok, usdc, weth],
+                            loan_decimals: 18,
+                            label: format!("TRI WETH->{name}->USDC->WETH"),
+                            dir_label: "TRI_B",
+                            loan_wei,
+                        });
+                    }
+                    let pu = vec![usdc, tok, usdc];
+                    for &loan_usdc in &[250_000_000_u128, 1_000_000_000] {
+                        routes.push(CandidateRoute {
+                            pair: tp.clone(),
+                            legs: vec![v3_500, acl_100],
+                            path_tokens: pu.clone(),
+                            loan_decimals: 6,
+                            label: format!("USDC/{name} V3(500)->AeroCL(100)"),
+                            dir_label: "USDC_V3->AeroCL",
+                            loan_wei: loan_usdc,
+                        });
+                        routes.push(CandidateRoute {
+                            pair: tp.clone(),
+                            legs: vec![acl_100, v3_500],
+                            path_tokens: pu.clone(),
+                            loan_decimals: 6,
+                            label: format!("USDC/{name} AeroCL(100)->V3(500)"),
+                            dir_label: "USDC_AeroCL->V3",
+                            loan_wei: loan_usdc,
                         });
                     }
                 }
             }
         }
-
-        // Balancer V2 0%-fee USDC flash-loan 2-hop routes (USDC -> TOKEN -> USDC)
-        let usdc_loan_sizes: [u128; 2] = [250_000_000, 1_000_000_000];
-        for (name, mid_pair) in [
-            ("cbBTC", find_pair(cbbtc_addr)),
-            ("VIRTUAL", find_pair(virtual_addr)),
-            ("AERO", find_pair(aero_addr)),
-        ] {
-            let Some(tp) = mid_pair else { continue };
-            let tok = tp.quote_token;
-            let pu = vec![usdc, tok, usdc];
-            for &loan_usdc in &usdc_loan_sizes {
-                if let (Some(q), Some(r), Some(clq), Some(clr)) =
-                    (v3_quoter, v3_router, aero_cl_quoter, aero_cl_router)
-                {
-                    for fee in [100_u32, 500_u32] {
-                        let v3 = QuoterLeg::v3(q, r, fee);
-                        for ts in [1_i32, 100_i32] {
-                            let acl = QuoterLeg::aero_cl(clq, clr, ts);
-                            routes.push(CandidateRoute {
-                                pair: tp.clone(),
-                                legs: vec![v3, acl],
-                                path_tokens: pu.clone(),
-                                loan_decimals: 6,
-                                label: format!("USDC/{name} V3({fee})->AeroCL({ts})"),
-                                dir_label: "USDC_V3->AeroCL",
-                                loan_wei: loan_usdc,
-                            });
-                            routes.push(CandidateRoute {
-                                pair: tp.clone(),
-                                legs: vec![acl, v3],
-                                path_tokens: pu.clone(),
-                                loan_decimals: 6,
-                                label: format!("USDC/{name} AeroCL({ts})->V3({fee})"),
-                                dir_label: "USDC_AeroCL->V3",
-                                loan_wei: loan_usdc,
-                            });
-                        }
-                    }
-                }
-                if let (Some(pq), Some(pr), Some(uq), Some(ur)) =
-                    (pan_v3_quoter, pan_v3_router, v3_quoter, v3_router)
-                {
-                    let pv3 = QuoterLeg::v3(pq, pr, 500);
-                    let uv3 = QuoterLeg::v3(uq, ur, 500);
-                    routes.push(CandidateRoute {
-                        pair: tp.clone(),
-                        legs: vec![pv3, uv3],
-                        path_tokens: pu.clone(),
-                        loan_decimals: 6,
-                        label: format!("USDC/{name} PanV3(500)->V3(500)"),
-                        dir_label: "USDC_PanV3->V3",
-                        loan_wei: loan_usdc,
-                    });
-                    routes.push(CandidateRoute {
-                        pair: tp.clone(),
-                        legs: vec![uv3, pv3],
-                        path_tokens: pu.clone(),
-                        loan_decimals: 6,
-                        label: format!("USDC/{name} V3(500)->PanV3(500)"),
-                        dir_label: "USDC_V3->PanV3",
-                        loan_wei: loan_usdc,
-                    });
-                }
-            }
-        }
     }
 
-    if routes.is_empty() {
-        return Ok((0.0, String::from("none")));
-    }
-
-    let mut stage1_results = evaluate_routes_multicall(provider, multicall_addr, &routes).await?;
-    if stage1_results.is_empty() {
-        return Ok((0.0, String::from("none")));
-    }
-
-    // Stage 2: Dynamic loan-size refinement (probe 0.6x, 0.8x, 1.25x, 1.6x, 2.0x) on top winning/near-winning routes
-    let mut refine_candidates: Vec<(f64, usize)> = stage1_results
-        .iter()
-        .filter_map(|&(rt_idx, final_wei)| {
-            let rt = &routes[rt_idx];
-            let spread_bps = ((final_wei as f64 - rt.loan_wei as f64) / rt.loan_wei as f64) * 10_000.0;
-            if spread_bps > -0.5 {
-                Some((spread_bps, rt_idx))
-            } else {
-                None
-            }
-        })
-        .collect();
-    refine_candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    refine_candidates.truncate(3);
-
-    let mut fine_routes = Vec::new();
-    for (_, rt_idx) in refine_candidates {
-        let base_rt = &routes[rt_idx];
-        for (num, den) in [(3_u128, 5_u128), (4, 5), (5, 4), (8, 5), (2, 1)] {
-            let scaled = (base_rt.loan_wei.saturating_mul(num)) / den;
-            if scaled == 0 || scaled == base_rt.loan_wei {
-                continue;
-            }
-            fine_routes.push(CandidateRoute {
-                pair: base_rt.pair.clone(),
-                legs: base_rt.legs.clone(),
-                path_tokens: base_rt.path_tokens.clone(),
-                loan_decimals: base_rt.loan_decimals,
-                label: base_rt.label.clone(),
-                dir_label: base_rt.dir_label,
-                loan_wei: scaled,
-            });
-        }
-    }
-
-    if !fine_routes.is_empty() {
-        if let Ok(fine_res) = evaluate_routes_multicall(provider, multicall_addr, &fine_routes).await {
-            let base_offset = routes.len();
-            routes.extend(fine_routes);
-            for (idx, out) in fine_res {
-                stage1_results.push((base_offset + idx, out));
-            }
-        }
-    }
-
-    let mut best_spread_bps: f64 = f64::NEG_INFINITY;
-    let mut best_label = String::from("none");
-    // Deduplicate to only the single highest post-tax INR signal per (loan_token, quote_token)
+    let stage2_results = evaluate_routes_multicall(provider, multicall_addr, &routes).await?;
     let mut best_per_pair: HashMap<(Address, Address), (f64, ArbitrageSignal)> = HashMap::new();
 
-    for (rt_idx, final_wei) in stage1_results {
+    for (rt_idx, final_wei) in stage2_results {
         let rt = &routes[rt_idx];
         let spread_bps = ((final_wei as f64 - rt.loan_wei as f64) / rt.loan_wei as f64) * 10_000.0;
-
         if spread_bps > best_spread_bps {
             best_spread_bps = spread_bps;
             best_label = rt.label.clone();
         }
-
         if final_wei > rt.loan_wei {
             let gain = final_wei - rt.loan_wei;
             let scale = 10_f64.powi(rt.loan_decimals as i32);
-            let asset_inr = if rt.loan_decimals == 6 {
-                cfg.usd_inr_rate
-            } else {
-                cfg.eth_inr_rate
-            };
+            let asset_inr = if rt.loan_decimals == 6 { cfg.usd_inr_rate } else { cfg.eth_inr_rate };
             let est_post_tax_inr = (gain as f64 / scale) * asset_inr * 0.688;
-            let loan_token = rt.path_tokens[0];
-            let key = (loan_token, rt.pair.quote_token);
+            let key = (rt.path_tokens[0], rt.pair.quote_token);
             let replace = best_per_pair
                 .get(&key)
                 .map(|(best_inr, _)| est_post_tax_inr > *best_inr)
                 .unwrap_or(true);
-
             if replace {
                 let signal = ArbitrageSignal {
                     block_number,
@@ -811,11 +814,7 @@ where
     }
 
     Ok((
-        if best_spread_bps.is_finite() {
-            best_spread_bps
-        } else {
-            0.0
-        },
+        if best_spread_bps.is_finite() { best_spread_bps } else { 0.0 },
         best_label,
     ))
 }

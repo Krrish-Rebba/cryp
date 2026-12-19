@@ -238,3 +238,9 @@
 - Identified from live run logs that expanding to ~1,230 routes slowed each `Multicall3` scan from ~1.5s to ~6.5s (skipping ~300 blocks per 10 scans).
 - Pruned uncompetitive 30-bps V2/V3(3000)/AerodromeV2 routes on the 4 CL-dominated pairs in `crates/monitor/src/lib.rs`, reduced Stage 1 coarse probes to 2 sizes (`0.10` & `0.50 WETH`, `250` & `1000 USDC`) while letting Stage 2 dynamic sizing refine winning spreads, and tuned `MULTICALL_CHUNK_SIZE = 60`, `MAX_CONCURRENT_MULTICALLS = 6`, `40ms` pacing (~264 routes total).
 - Verified `cargo test --workspace --offline` (`2 passed, 0 failed`) and `cargo build --release --workspace --offline` (`21.80s`, exit code `0`).
+
+### Step 34: 1-Roundtrip Venue Matrix & 0.05 WETH Sweet-Spot Restructure
+- Refactored `scan_watchlist` in `crates/monitor/src/lib.rs` into a 1-roundtrip venue matrix (`56` calls in a single `Multicall3` HTTP batch per block, `0ms` sleep when single-chunk), cutting normal-block scan latency by ~4x–5x.
+- Restored `0.05 WETH` as the Stage 1 probe size (`LOAN_SIZES_WEI=0.05,0.10,0.25 WETH` in `.env` and `.env.example`), where AMM slippage is minimal (`-1.5` to `-2.5 bps` baseline instead of `-4` to `-6.2 bps`).
+- Whenever any venue pair crosses `-0.8 bps` in the in-memory matrix, Stage 2 runs exact chained `QuoterV2` verification across `0.025–0.50 WETH` plus triangular (`WETH -> USDC -> cbBTC/VIRTUAL/AERO -> WETH`) and Balancer V2 `USDC` flash loans (`250, 1000 USDC`).
+- Verified `cargo test --workspace --offline` (`2 passed, 0 failed`) and `cargo build --release --workspace --offline` (`20.95s`, exit code `0`, zero crate warnings).
