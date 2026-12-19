@@ -18,8 +18,8 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
-const MULTICALL_CHUNK_SIZE: usize = 55;
-const MAX_CONCURRENT_MULTICALLS: usize = 4;
+const MULTICALL_CHUNK_SIZE: usize = 60;
+const MAX_CONCURRENT_MULTICALLS: usize = 6;
 
 sol! {
     #[sol(rpc)]
@@ -346,7 +346,7 @@ where
         async move {
             let _permit = sem_ref.acquire().await.ok();
             let res = mc_ref.aggregate3(chunk).call().await.map(|r| r.returnData);
-            sleep(Duration::from_millis(120)).await;
+            sleep(Duration::from_millis(40)).await;
             res
         }
     });
@@ -485,74 +485,9 @@ where
     for pair in watchlist {
         let p2 = vec![pair.base_token, pair.quote_token, pair.base_token];
         for &loan_wei in &cfg.loan_sizes_wei {
-            let v2a = QuoterLeg::v2(pair.router_a);
-            let v2b = QuoterLeg::v2(pair.router_b);
-
-            routes.push(CandidateRoute {
-                pair: pair.clone(),
-                legs: vec![v2a, v2b],
-                path_tokens: p2.clone(),
-                loan_decimals: 18,
-                label: format!("{} V2A->V2B", pair.symbol),
-                dir_label: "V2A->V2B",
-                loan_wei,
-            });
-            routes.push(CandidateRoute {
-                pair: pair.clone(),
-                legs: vec![v2b, v2a],
-                path_tokens: p2.clone(),
-                loan_decimals: 18,
-                label: format!("{} V2B->V2A", pair.symbol),
-                dir_label: "V2B->V2A",
-                loan_wei,
-            });
-
             if let (Some(q), Some(r)) = (v3_quoter, v3_router) {
-                for fee in [100_u32, 500_u32, 3000_u32] {
+                for fee in [100_u32, 500_u32] {
                     let v3 = QuoterLeg::v3(q, r, fee);
-                    for (v2, v2_name) in [(v2a, "V2A"), (v2b, "V2B")] {
-                        routes.push(CandidateRoute {
-                            pair: pair.clone(),
-                            legs: vec![v3, v2],
-                            path_tokens: p2.clone(),
-                            loan_decimals: 18,
-                            label: format!("{} V3({fee})->{v2_name}", pair.symbol),
-                            dir_label: "V3->V2",
-                            loan_wei,
-                        });
-                        routes.push(CandidateRoute {
-                            pair: pair.clone(),
-                            legs: vec![v2, v3],
-                            path_tokens: p2.clone(),
-                            loan_decimals: 18,
-                            label: format!("{} {v2_name}->V3({fee})", pair.symbol),
-                            dir_label: "V2->V3",
-                            loan_wei,
-                        });
-                    }
-
-                    if let (Some(ar), Some(af)) = (aero_router, aero_factory) {
-                        let aero = QuoterLeg::aero_v2(ar, af);
-                        routes.push(CandidateRoute {
-                            pair: pair.clone(),
-                            legs: vec![aero, v3],
-                            path_tokens: p2.clone(),
-                            loan_decimals: 18,
-                            label: format!("{} Aero->V3({fee})", pair.symbol),
-                            dir_label: "Aero->V3",
-                            loan_wei,
-                        });
-                        routes.push(CandidateRoute {
-                            pair: pair.clone(),
-                            legs: vec![v3, aero],
-                            path_tokens: p2.clone(),
-                            loan_decimals: 18,
-                            label: format!("{} V3({fee})->Aero", pair.symbol),
-                            dir_label: "V3->Aero",
-                            loan_wei,
-                        });
-                    }
-
                     if let (Some(clq), Some(clr)) = (aero_cl_quoter, aero_cl_router) {
                         for ts in [1_i32, 50_i32, 100_i32] {
                             let acl = QuoterLeg::aero_cl(clq, clr, ts);
@@ -606,27 +541,29 @@ where
                             });
                         }
                     }
-                    if let (Some(clq), Some(clr)) = (aero_cl_quoter, aero_cl_router) {
-                        for ts in [1_i32, 50_i32, 100_i32] {
-                            let acl = QuoterLeg::aero_cl(clq, clr, ts);
-                            routes.push(CandidateRoute {
-                                pair: pair.clone(),
-                                legs: vec![pv3, acl],
-                                path_tokens: p2.clone(),
-                                loan_decimals: 18,
-                                label: format!("{} PanV3({pfee})->AeroCL({ts})", pair.symbol),
-                                dir_label: "PanV3->AeroCL",
-                                loan_wei,
-                            });
-                            routes.push(CandidateRoute {
-                                pair: pair.clone(),
-                                legs: vec![acl, pv3],
-                                path_tokens: p2.clone(),
-                                loan_decimals: 18,
-                                label: format!("{} AeroCL({ts})->PanV3({pfee})", pair.symbol),
-                                dir_label: "AeroCL->PanV3",
-                                loan_wei,
-                            });
+                    if pfee == 100 {
+                        if let (Some(clq), Some(clr)) = (aero_cl_quoter, aero_cl_router) {
+                            for ts in [1_i32, 100_i32] {
+                                let acl = QuoterLeg::aero_cl(clq, clr, ts);
+                                routes.push(CandidateRoute {
+                                    pair: pair.clone(),
+                                    legs: vec![pv3, acl],
+                                    path_tokens: p2.clone(),
+                                    loan_decimals: 18,
+                                    label: format!("{} PanV3({pfee})->AeroCL({ts})", pair.symbol),
+                                    dir_label: "PanV3->AeroCL",
+                                    loan_wei,
+                                });
+                                routes.push(CandidateRoute {
+                                    pair: pair.clone(),
+                                    legs: vec![acl, pv3],
+                                    path_tokens: p2.clone(),
+                                    loan_decimals: 18,
+                                    label: format!("{} AeroCL({ts})->PanV3({pfee})", pair.symbol),
+                                    dir_label: "AeroCL->PanV3",
+                                    loan_wei,
+                                });
+                            }
                         }
                     }
                 }
@@ -700,7 +637,7 @@ where
         }
 
         // Balancer V2 0%-fee USDC flash-loan 2-hop routes (USDC -> TOKEN -> USDC)
-        let usdc_loan_sizes: [u128; 4] = [100_000_000, 250_000_000, 500_000_000, 1_000_000_000];
+        let usdc_loan_sizes: [u128; 2] = [250_000_000, 1_000_000_000];
         for (name, mid_pair) in [
             ("cbBTC", find_pair(cbbtc_addr)),
             ("VIRTUAL", find_pair(virtual_addr)),

@@ -233,3 +233,8 @@
 - **Executor Nonce/Gas Caching & Dual-RPC Fallback (`crates/executor/src/lib.rs`):** Cached wallet `nonce` in memory, attached `.gas_price(...)` and `.nonce(...)` to skip redundant pre-send RPC calls, and added `FALLBACK_RPC_URL` (`https://base-rpc.publicnode.com`) broadcast retry.
 - **Tax-Efficiency Filter (`crates/simulator/src/lib.rs`, `crates/shared/src/tax.rs`):** Added `evaluate_inr_profitability_for_asset` (supporting both 18-decimal WETH and 6-decimal USDC flash loans) plus optional `MIN_SPREAD_BPS` and `MIN_NET_INR_PER_10K_TURNOVER` filters (default `0.0` in paper mode).
 - Verified `cargo test --workspace --offline` (`2 passed, 0 failed`).
+
+### Step 33: Latency Optimization (Pruned 30-bps V2/V3(3000) Routes & 2-Probe Coarse Scan)
+- Identified from live run logs that expanding to ~1,230 routes slowed each `Multicall3` scan from ~1.5s to ~6.5s (skipping ~300 blocks per 10 scans).
+- Pruned uncompetitive 30-bps V2/V3(3000)/AerodromeV2 routes on the 4 CL-dominated pairs in `crates/monitor/src/lib.rs`, reduced Stage 1 coarse probes to 2 sizes (`0.10` & `0.50 WETH`, `250` & `1000 USDC`) while letting Stage 2 dynamic sizing refine winning spreads, and tuned `MULTICALL_CHUNK_SIZE = 60`, `MAX_CONCURRENT_MULTICALLS = 6`, `40ms` pacing (~264 routes total).
+- Verified `cargo test --workspace --offline` (`2 passed, 0 failed`) and `cargo build --release --workspace --offline` (`21.80s`, exit code `0`).
