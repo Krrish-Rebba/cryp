@@ -1,6 +1,6 @@
 use alloy::network::EthereumWallet;
 use alloy::primitives::{aliases::I24, Address, U256};
-use alloy::providers::ProviderBuilder;
+use alloy::providers::{Provider, ProviderBuilder};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use anyhow::{Context, Result};
@@ -39,16 +39,32 @@ pub async fn run_executor(
     mut rx: mpsc::Receiver<SimulatedTrade>,
 ) -> Result<()> {
     let signer: PrivateKeySigner = cfg.private_key.parse().context("Invalid PRIVATE_KEY")?;
+    let signer_addr = signer.address();
     let wallet = EthereumWallet::from(signer);
     let url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
     let provider = ProviderBuilder::new()
         .with_recommended_fillers()
-        .wallet(wallet)
+        .wallet(wallet.clone())
         .on_http(url);
+
+    let fallback_provider = cfg
+        .fallback_rpc_url
+        .as_deref()
+        .and_then(|s| s.parse().ok())
+        .map(|u| {
+            ProviderBuilder::new()
+                .with_recommended_fillers()
+                .wallet(wallet)
+                .on_http(u)
+        });
 
     let executor_addr = Address::from_str(&cfg.contract_address).context("Invalid CONTRACT_ADDRESS")?;
     let executor = IFlashArbExecutor::new(executor_addr, &provider);
+    let fallback_executor = fallback_provider
+        .as_ref()
+        .map(|p| IFlashArbExecutor::new(executor_addr, p));
     let max_gas_wei = (cfg.max_gas_gwei as u128) * 1_000_000_000;
+    let mut cached_nonce: Option<u64> = None;
 
     while let Some(trade) = rx.recv().await {
         let summary = ledger.summary()?;
@@ -108,18 +124,60 @@ pub async fn run_executor(
             })
             .collect();
 
+        let nonce = match cached_nonce {
+            Some(n) => n,
+            None => provider
+                .get_transaction_count(signer_addr)
+                .await
+                .context("Failed to fetch wallet nonce")?,
+        };
+
+        let loan_asset = trade
+            .signal
+            .path_tokens
+            .first()
+            .copied()
+            .unwrap_or(trade.signal.pair.base_token);
+
         let call = executor
             .executeArbitragePath(
-                trade.signal.pair.base_token,
+                loan_asset,
                 U256::from(trade.signal.candidate_loan_wei),
-                sol_legs,
+                sol_legs.clone(),
                 trade.signal.path_tokens.clone(),
                 trade.min_onchain_profit_wei,
             )
-            .gas(gas_limit);
+            .gas(gas_limit)
+            .gas_price(trade.gas_price_wei)
+            .nonce(nonce);
 
-        match call.send().await {
+        let send_result = match call.send().await {
+            Ok(pending) => Ok(pending),
+            Err(primary_err) => {
+                if let Some(fb_exec) = &fallback_executor {
+                    warn!("Primary RPC send failed ({primary_err}); retrying on FALLBACK_RPC_URL");
+                    fb_exec
+                        .executeArbitragePath(
+                            loan_asset,
+                            U256::from(trade.signal.candidate_loan_wei),
+                            sol_legs,
+                            trade.signal.path_tokens.clone(),
+                            trade.min_onchain_profit_wei,
+                        )
+                        .gas(gas_limit)
+                        .gas_price(trade.gas_price_wei)
+                        .nonce(nonce)
+                        .send()
+                        .await
+                } else {
+                    Err(primary_err)
+                }
+            }
+        };
+
+        match send_result {
             Ok(pending) => {
+                cached_nonce = Some(nonce + 1);
                 let tx_hash = format!("{:#x}", pending.tx_hash());
                 match pending.get_receipt().await {
                     Ok(receipt) if receipt.status() => {
@@ -145,12 +203,14 @@ pub async fn run_executor(
                         }
                     }
                     Ok(_) | Err(_) => {
+                        cached_nonce = None;
                         let reverts = ledger.record_revert()?;
                         warn!(tx_hash = %tx_hash, daily_reverts = reverts, "Transaction reverted or receipt failed");
                     }
                 }
             }
             Err(e) => {
+                cached_nonce = None;
                 let reverts = ledger.record_revert()?;
                 warn!(daily_reverts = reverts, "Failed to submit transaction: {e}");
             }

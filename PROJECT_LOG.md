@@ -225,3 +225,11 @@
 
 ### Step 31: Lowered Net Profit Floor to INR 0.25 for Steady Quiet-Window Cash Flow
 - Updated `MIN_NET_PROFIT_INR` from `1.0` to `0.25` in `.env` and `.env.example` so small `0.01–0.05 WETH` trades (`₹0.25–₹0.99` net after 30% VDA tax + 4% cess + `~₹0.02` L2 gas) execute during low-volatility windows instead of being filtered out.
+
+### Step 32: Free-Forever Monetization & Latency Upgrade
+- **Triangular Route Fix & Expansion (`crates/monitor/src/lib.rs`):** Replaced stale `"CFG_5"` symbol lookup with address-based lookups (`USDC`, `cbBTC`, `VIRTUAL`, `AERO`), fixing `WETH <-> USDC <-> cbBTC` and adding `WETH <-> USDC <-> AERO` and `WETH <-> USDC <-> VIRTUAL` 3-hop cycles.
+- **PancakeSwap V3 & Balancer V2 `USDC` Flash Loans:** Added Base Mainnet PancakeSwap V3 (`QuoterV2` `0xbC203d7f83677c7ed3F7acEc959963E7F4ECC5C2`, `SmartRouter` `0x678Aa4bF4E210cf2166753e054d5b7c31cc7fa86`) cross-DEX routes (`1/5 bps`) and Balancer V2 0%-fee `USDC` flash-loan 2-hop routes (`100–1000 USDC`, `loan_decimals: 6`) across `cbBTC`, `VIRTUAL`, and `AERO`.
+- **Every-Block Scanning & 2-Stage Dynamic Sizing:** Added `SCAN_EVERY_N_BLOCKS=1` (every 2s Base block while keeping Alchemy WS strictly on `newHeads` so CU usage stays ~500k/month, <2% of 30M free tier) and Stage 2 dynamic loan-size refinement (`0.6x`, `0.8x`, `1.25x`, `1.6x`, `2.0x`) via a single batched `Multicall3` pass on winning/near-winning routes, deduplicating by estimated post-tax INR net.
+- **Executor Nonce/Gas Caching & Dual-RPC Fallback (`crates/executor/src/lib.rs`):** Cached wallet `nonce` in memory, attached `.gas_price(...)` and `.nonce(...)` to skip redundant pre-send RPC calls, and added `FALLBACK_RPC_URL` (`https://base-rpc.publicnode.com`) broadcast retry.
+- **Tax-Efficiency Filter (`crates/simulator/src/lib.rs`, `crates/shared/src/tax.rs`):** Added `evaluate_inr_profitability_for_asset` (supporting both 18-decimal WETH and 6-decimal USDC flash loans) plus optional `MIN_SPREAD_BPS` and `MIN_NET_INR_PER_10K_TURNOVER` filters (default `0.0` in paper mode).
+- Verified `cargo test --workspace --offline` (`2 passed, 0 failed`).

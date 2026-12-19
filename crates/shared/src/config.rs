@@ -4,6 +4,7 @@ use std::env;
 #[derive(Debug, Clone)]
 pub struct SystemConfig {
     pub rpc_url: String,
+    pub fallback_rpc_url: Option<String>,
     pub ws_url: Option<String>,
     pub private_key: String,
     pub contract_address: String,
@@ -11,11 +12,14 @@ pub struct SystemConfig {
     pub multicall3: String,
     pub uniswap_v3_quoter: Option<String>,
     pub uniswap_v3_router: Option<String>,
+    pub pancake_v3_quoter: Option<String>,
+    pub pancake_v3_router: Option<String>,
     pub aerodrome_router: Option<String>,
     pub aerodrome_factory: Option<String>,
     pub aero_cl_quoter: Option<String>,
     pub aero_cl_router: Option<String>,
     pub enable_factory_scan: bool,
+    pub scan_every_n_blocks: u64,
     pub router_a: String,
     pub router_b: String,
     pub factory_a: String,
@@ -30,6 +34,8 @@ pub struct SystemConfig {
     pub usd_inr_rate: f64,
     pub chainlink_eth_usd: Option<String>,
     pub min_net_profit_inr: f64,
+    pub min_spread_bps: f64,
+    pub min_net_inr_per_10k_turnover: f64,
     pub max_gas_gwei: u64,
     pub max_daily_reverts: u32,
     pub scale_out_target_inr: f64,
@@ -61,6 +67,11 @@ impl SystemConfig {
                 .context("Invalid LOAN_AMOUNT_WEI")?],
         };
 
+        let fallback_rpc_url = env::var("FALLBACK_RPC_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let ws_url = env::var("WS_URL")
             .ok()
             .map(|s| s.trim().to_string())
@@ -72,6 +83,16 @@ impl SystemConfig {
             .filter(|s| !s.is_empty());
 
         let uniswap_v3_router = env::var("UNISWAP_V3_ROUTER")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let pancake_v3_quoter = env::var("PANCAKE_V3_QUOTER")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let pancake_v3_router = env::var("PANCAKE_V3_ROUTER")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -103,6 +124,7 @@ impl SystemConfig {
 
         Ok(Self {
             rpc_url: required_env("RPC_URL")?,
+            fallback_rpc_url,
             ws_url,
             private_key: required_env("PRIVATE_KEY")?,
             contract_address: required_env("CONTRACT_ADDRESS")?,
@@ -116,11 +138,17 @@ impl SystemConfig {
             ),
             uniswap_v3_quoter,
             uniswap_v3_router,
+            pancake_v3_quoter,
+            pancake_v3_router,
             aerodrome_router,
             aerodrome_factory,
             aero_cl_quoter,
             aero_cl_router,
             enable_factory_scan: env_or("ENABLE_FACTORY_SCAN", "false").eq_ignore_ascii_case("true"),
+            scan_every_n_blocks: env_or("SCAN_EVERY_N_BLOCKS", "1")
+                .parse::<u64>()
+                .unwrap_or(1)
+                .max(1),
             router_a: required_env("ROUTER_A")?,
             router_b: required_env("ROUTER_B")?,
             factory_a: env_or(
@@ -153,6 +181,12 @@ impl SystemConfig {
             min_net_profit_inr: env_or("MIN_NET_PROFIT_INR", "85.0")
                 .parse()
                 .context("Invalid MIN_NET_PROFIT_INR")?,
+            min_spread_bps: env_or("MIN_SPREAD_BPS", "0.0")
+                .parse()
+                .context("Invalid MIN_SPREAD_BPS")?,
+            min_net_inr_per_10k_turnover: env_or("MIN_NET_INR_PER_10K_TURNOVER", "0.0")
+                .parse()
+                .context("Invalid MIN_NET_INR_PER_10K_TURNOVER")?,
             max_gas_gwei: env_or("MAX_GAS_GWEI", "2")
                 .parse()
                 .context("Invalid MAX_GAS_GWEI")?,

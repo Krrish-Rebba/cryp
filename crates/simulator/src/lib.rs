@@ -5,7 +5,7 @@ use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use anyhow::{Context, Result};
 use shared::config::SystemConfig;
-use shared::tax::evaluate_inr_profitability;
+use shared::tax::evaluate_inr_profitability_for_asset;
 use shared::types::{ArbitrageSignal, SimulatedTrade, SwapLegSpec};
 use std::str::FromStr;
 use tokio::sync::mpsc;
@@ -108,14 +108,26 @@ pub async fn run_simulator(
         }
         let eth_inr_rate = cached_eth_inr.1;
 
+        let loan_asset = signal
+            .path_tokens
+            .first()
+            .copied()
+            .unwrap_or(signal.pair.base_token);
+        let loan_asset_inr_rate = if signal.loan_decimals == 6 {
+            cfg.usd_inr_rate
+        } else {
+            eth_inr_rate
+        };
+        let scale = 10_f64.powi(signal.loan_decimals as i32);
+
         let flash_fee_wei = (signal.candidate_loan_wei * cfg.flash_loan_fee_bps) / 10_000;
         let min_profit_wei_approx =
-            ((cfg.min_net_profit_inr / eth_inr_rate) * 1e18_f64) as u128;
+            ((cfg.min_net_profit_inr / loan_asset_inr_rate) * scale) as u128;
         let min_onchain_profit = U256::from(flash_fee_wei + min_profit_wei_approx);
 
         let sol_legs = to_sol_legs(&signal.legs);
         let call = executor.executeArbitragePath(
-            signal.pair.base_token,
+            loan_asset,
             U256::from(signal.candidate_loan_wei),
             sol_legs,
             signal.path_tokens.clone(),
@@ -139,9 +151,11 @@ pub async fn run_simulator(
         };
 
         let gas_cost_wei = estimated_gas_units as u128 * gas_price_wei;
-        let eval = evaluate_inr_profitability(
+        let eval = evaluate_inr_profitability_for_asset(
             signal.candidate_loan_wei,
             signal.expected_final_wei,
+            signal.loan_decimals,
+            loan_asset_inr_rate,
             cfg.flash_loan_fee_bps,
             true,
             cfg.dex_fee_bps,
@@ -151,6 +165,23 @@ pub async fn run_simulator(
         );
 
         if !eval.meets_target {
+            continue;
+        }
+
+        let spread_bps = ((signal.expected_final_wei as f64 - signal.candidate_loan_wei as f64)
+            / signal.candidate_loan_wei as f64)
+            * 10_000.0;
+        if cfg.min_spread_bps > 0.0 && spread_bps < cfg.min_spread_bps {
+            continue;
+        }
+        let net_per_10k_turnover = if eval.acquisition_cost_inr > 0.0 {
+            (eval.true_net_profit_inr / eval.acquisition_cost_inr) * 10_000.0
+        } else {
+            0.0
+        };
+        if cfg.min_net_inr_per_10k_turnover > 0.0
+            && net_per_10k_turnover < cfg.min_net_inr_per_10k_turnover
+        {
             continue;
         }
 

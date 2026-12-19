@@ -34,6 +34,7 @@ pub struct ArbitrageSignal {
     pub pair: WatchedPair,
     pub legs: Vec<SwapLegSpec>,
     pub path_tokens: Vec<Address>,
+    pub loan_decimals: u8,
     pub direction_label: &'static str,
     pub candidate_loan_wei: u128,
     pub expected_final_wei: u128,
