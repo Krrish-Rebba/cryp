@@ -33,12 +33,24 @@ struct LatencyTelemetryAggregator {
     consume_to_scan_start_us: Vec<u64>,
     rpc_quote_us: Vec<u64>,
     rate_limit_sleep_us: Vec<u64>,
+    semaphore_wait_us: Vec<u64>,
+    leg1_batch_wall_us: Vec<u64>,
+    leg2_batch_wall_us: Vec<u64>,
+    total_scan_wall_us: Vec<u64>,
+    rpc_request_start_interval_us: Vec<u64>,
+    rpc_request_count: u64,
     route_compute_us: Vec<u64>,
     prefilter_us: Vec<u64>,
     signal_queue_wait_us: Vec<u64>,
     sim_us: Vec<u64>,
     total_header_to_sim_us: Vec<u64>,
+    leg1_calls_total: u64,
+    leg1_calls_ok: u64,
+    leg2_calls_total: u64,
+    leg2_calls_ok: u64,
+    usable_routes: u64,
     raw_candidates: u64,
+    prefiltered_candidates: u64,
     filtered_out: u64,
     stale_signals: u64,
     simulated_total: u64,
@@ -50,6 +62,9 @@ struct LatencyTelemetryAggregator {
     out_of_order_headers: u64,
     overflow_dropped_headers: u64,
     overflow_dropped_blocks: HashSet<u64>,
+    recovery_enqueued_blocks: HashSet<u64>,
+    recovery_queue_dropped: u64,
+    recovery_backlog: usize,
     recovery_attempted_blocks: HashSet<u64>,
     recovery_succeeded_blocks: HashSet<u64>,
     recovery_failed_blocks: HashSet<u64>,
@@ -72,9 +87,21 @@ impl LatencyTelemetryAggregator {
                 consume_to_scan_start_us,
                 rpc_quote_us,
                 rate_limit_sleep_us,
+                semaphore_wait_us,
+                leg1_batch_wall_us,
+                leg2_batch_wall_us,
+                total_scan_wall_us,
+                rpc_request_count,
+                rpc_request_start_interval_us,
                 route_compute_us,
                 prefilter_us,
+                leg1_calls_total,
+                leg1_calls_ok,
+                leg2_calls_total,
+                leg2_calls_ok,
+                usable_routes,
                 raw_candidates,
+                prefiltered_candidates,
                 ..
             } => {
                 if is_recovery {
@@ -92,17 +119,36 @@ impl LatencyTelemetryAggregator {
                         self.latest_state_scans_ok += 1;
                     }
                 }
+                self.rpc_request_count += rpc_request_count;
+                self.leg1_calls_total += leg1_calls_total as u64;
+                self.leg1_calls_ok += leg1_calls_ok as u64;
+                self.leg2_calls_total += leg2_calls_total as u64;
+                self.leg2_calls_ok += leg2_calls_ok as u64;
+                self.usable_routes += usable_routes as u64;
                 self.raw_candidates += raw_candidates as u64;
+                self.prefiltered_candidates += prefiltered_candidates as u64;
                 if let Some(ws_us) = ws_rx_to_consume_us {
                     Self::push_capped(&mut self.ws_rx_to_consume_us, ws_us);
                 }
                 Self::push_capped(&mut self.consume_to_scan_start_us, consume_to_scan_start_us);
                 Self::push_capped(&mut self.rpc_quote_us, rpc_quote_us);
                 Self::push_capped(&mut self.rate_limit_sleep_us, rate_limit_sleep_us);
+                Self::push_capped(&mut self.semaphore_wait_us, semaphore_wait_us);
+                Self::push_capped(&mut self.leg1_batch_wall_us, leg1_batch_wall_us);
+                Self::push_capped(&mut self.leg2_batch_wall_us, leg2_batch_wall_us);
+                Self::push_capped(&mut self.total_scan_wall_us, total_scan_wall_us);
+                for iv in rpc_request_start_interval_us {
+                    Self::push_capped(&mut self.rpc_request_start_interval_us, iv);
+                }
                 Self::push_capped(&mut self.route_compute_us, route_compute_us);
                 Self::push_capped(&mut self.prefilter_us, prefilter_us);
-                let total = self.blocks_scanned_realtime + self.blocks_scanned_recovery;
-                total == 1 || total % 20 == 0
+                if is_recovery {
+                    // Wait for the immediately following RecoveryOutcome event before logging snapshot
+                    false
+                } else {
+                    let total = self.blocks_scanned_realtime + self.blocks_scanned_recovery;
+                    total == 1 || total % 20 == 0
+                }
             }
             PipelineTelemetryEvent::HeadersCoalesced { skipped_count, .. } => {
                 self.coalesced_headers += skipped_count;
@@ -161,6 +207,21 @@ impl LatencyTelemetryAggregator {
                     self.recovery_failed_blocks.insert(block_number);
                     self.permanently_unrecovered_blocks.insert(block_number);
                 }
+                let total = self.blocks_scanned_realtime + self.blocks_scanned_recovery;
+                total > 0 && total % 20 == 0
+            }
+            PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                enqueued_block,
+                dropped_block,
+                backlog,
+            } => {
+                if let Some(blk) = enqueued_block {
+                    self.recovery_enqueued_blocks.insert(blk);
+                }
+                if dropped_block.is_some() {
+                    self.recovery_queue_dropped += 1;
+                }
+                self.recovery_backlog = backlog;
                 false
             }
             PipelineTelemetryEvent::RpcBatchResult {
@@ -337,16 +398,26 @@ async fn main() -> Result<()> {
                     unique_exact_blocks_ok = agg.unique_exact_blocks_ok.len(),
                     scan_failures = agg.block_scan_failures,
                     gaps = agg.block_gaps,
+                    recovery_enqueued_blocks = agg.recovery_enqueued_blocks.len(),
+                    recovery_queue_dropped = agg.recovery_queue_dropped,
+                    recovery_backlog = agg.recovery_backlog,
                     recovery_attempted_blocks = agg.recovery_attempted_blocks.len(),
                     recovery_succeeded_blocks = agg.recovery_succeeded_blocks.len(),
                     recovery_failed_blocks = agg.recovery_failed_blocks.len(),
                     permanently_unrecovered_blocks = agg.permanently_unrecovered_blocks.len(),
                     dups = agg.duplicate_headers,
                     ooo = agg.out_of_order_headers,
+                    rpc_req_count = agg.rpc_request_count,
                     rpc_errors = agg.rpc_errors,
                     rpc_429_errors = agg.rpc_429_errors,
                     rpc_retries = agg.rpc_retries,
+                    leg1_calls_total = agg.leg1_calls_total,
+                    leg1_calls_ok = agg.leg1_calls_ok,
+                    leg2_calls_total = agg.leg2_calls_total,
+                    leg2_calls_ok = agg.leg2_calls_ok,
+                    usable_routes = agg.usable_routes,
                     raw = agg.raw_candidates,
+                    prefiltered = agg.prefiltered_candidates,
                     filtered_out = agg.filtered_out,
                     stale = agg.stale_signals,
                     sim_total = agg.simulated_total,
@@ -362,6 +433,11 @@ async fn main() -> Result<()> {
                     cpu_prefilter = %LatencyTelemetryAggregator::fmt_stats(&agg.prefilter_us),
                     rpc_quote = %LatencyTelemetryAggregator::fmt_stats(&agg.rpc_quote_us),
                     rate_sleep = %LatencyTelemetryAggregator::fmt_stats(&agg.rate_limit_sleep_us),
+                    sem_wait = %LatencyTelemetryAggregator::fmt_stats(&agg.semaphore_wait_us),
+                    leg1_wall = %LatencyTelemetryAggregator::fmt_stats(&agg.leg1_batch_wall_us),
+                    leg2_wall = %LatencyTelemetryAggregator::fmt_stats(&agg.leg2_batch_wall_us),
+                    scan_wall = %LatencyTelemetryAggregator::fmt_stats(&agg.total_scan_wall_us),
+                    req_interval = %LatencyTelemetryAggregator::fmt_stats(&agg.rpc_request_start_interval_us),
                     sig_q_wait = %LatencyTelemetryAggregator::fmt_stats(&agg.signal_queue_wait_us),
                     sim = %LatencyTelemetryAggregator::fmt_stats(&agg.sim_us),
                     total_ws = %LatencyTelemetryAggregator::fmt_stats(&agg.total_header_to_sim_us),
@@ -465,8 +541,19 @@ mod tests {
             consume_to_scan_start_us: 10,
             rpc_quote_us: 25_000,
             rate_limit_sleep_us: 120_000,
+            semaphore_wait_us: 200,
+            leg1_batch_wall_us: 15_000,
+            leg2_batch_wall_us: 10_000,
+            total_scan_wall_us: 26_000,
+            rpc_request_count: 2,
+            rpc_request_start_interval_us: vec![120_000],
             route_compute_us: 450,
             prefilter_us: 5,
+            leg1_calls_total: 10,
+            leg1_calls_ok: 8,
+            leg2_calls_total: 8,
+            leg2_calls_ok: 6,
+            usable_routes: 6,
             raw_candidates: 2,
             prefiltered_candidates: 1,
             best_spread_bps: -1.5,
@@ -686,5 +773,96 @@ mod tests {
         assert_eq!(agg.rpc_errors, 2);
         assert_eq!(agg.rpc_429_errors, 1);
         assert_eq!(agg.rpc_retries, 1);
+    }
+
+    #[test]
+    fn test_snapshot_ordering_quote_coverage_and_recovery_backlog() {
+        let mut agg = LatencyTelemetryAggregator::default();
+        // 19 realtime blocks
+        for blk in 1..=19 {
+            let _ = agg.record(PipelineTelemetryEvent::BlockScanned {
+                block_number: blk,
+                pairs: 10,
+                is_recovery: false,
+                scan_mode: ScanMode::ExactBlock,
+                ws_rx_to_consume_us: Some(100),
+                consume_to_scan_start_us: 10,
+                rpc_quote_us: 1000,
+                rate_limit_sleep_us: 120,
+                semaphore_wait_us: 5,
+                leg1_batch_wall_us: 600,
+                leg2_batch_wall_us: 400,
+                total_scan_wall_us: 1200,
+                rpc_request_count: 2,
+                rpc_request_start_interval_us: vec![120_000],
+                route_compute_us: 500,
+                prefilter_us: 2,
+                leg1_calls_total: 20,
+                leg1_calls_ok: 18,
+                leg2_calls_total: 18,
+                leg2_calls_ok: 15,
+                usable_routes: 15,
+                raw_candidates: 0,
+                prefiltered_candidates: 0,
+                best_spread_bps: -2.0,
+            });
+        }
+        // Duplicate scan for block 19 must not inflate unique_exact_blocks_ok
+        // 20th scan is a recovery block: BlockScanned(is_recovery=true) must NOT trigger snapshot before RecoveryOutcome!
+        let trigger_on_scan = agg.record(PipelineTelemetryEvent::BlockScanned {
+            block_number: 18,
+            pairs: 10,
+            is_recovery: true,
+            scan_mode: ScanMode::ExactBlock,
+            ws_rx_to_consume_us: None,
+            consume_to_scan_start_us: 0,
+            rpc_quote_us: 1000,
+            rate_limit_sleep_us: 120,
+            semaphore_wait_us: 5,
+            leg1_batch_wall_us: 600,
+            leg2_batch_wall_us: 400,
+            total_scan_wall_us: 1200,
+            rpc_request_count: 2,
+            rpc_request_start_interval_us: vec![],
+            route_compute_us: 500,
+            prefilter_us: 2,
+            leg1_calls_total: 20,
+            leg1_calls_ok: 10,
+            leg2_calls_total: 10,
+            leg2_calls_ok: 4,
+            usable_routes: 4,
+            raw_candidates: 0,
+            prefiltered_candidates: 0,
+            best_spread_bps: -3.0,
+        });
+        assert!(!trigger_on_scan);
+
+        let trigger_on_outcome = agg.record(PipelineTelemetryEvent::RecoveryOutcome {
+            block_number: 18,
+            succeeded: true,
+        });
+        assert!(trigger_on_outcome);
+        assert_eq!(agg.blocks_scanned_recovery, 1);
+        assert_eq!(agg.recovery_succeeded_blocks.len(), 1);
+        assert_eq!(agg.unique_exact_blocks_ok.len(), 19); // block 18 already scanned, no duplicate count
+        assert_eq!(agg.leg1_calls_total, 20 * 20);
+        assert_eq!(agg.leg1_calls_ok, 19 * 18 + 10);
+        assert_eq!(agg.leg2_calls_total, 19 * 18 + 10);
+        assert_eq!(agg.leg2_calls_ok, 19 * 15 + 4);
+        assert_eq!(agg.usable_routes, 19 * 15 + 4);
+
+        agg.record(PipelineTelemetryEvent::RecoveryBacklogUpdated {
+            enqueued_block: Some(900),
+            dropped_block: None,
+            backlog: 1,
+        });
+        agg.record(PipelineTelemetryEvent::RecoveryBacklogUpdated {
+            enqueued_block: None,
+            dropped_block: Some(901),
+            backlog: 1,
+        });
+        assert_eq!(agg.recovery_enqueued_blocks, HashSet::from([900]));
+        assert_eq!(agg.recovery_queue_dropped, 1);
+        assert_eq!(agg.recovery_backlog, 1);
     }
 }

@@ -561,3 +561,17 @@
   - **Latencies (`n=200`):** `cpu_route` (`p50=1.07 p95=1.56 p99=1.81 max=2.05ms`), `cpu_prefilter` (`n=204 p50=0.00 p95=0.00 p99=0.00 max=0.01ms`), `rpc_quote` (`p50=1164.15 p90=1319.36 p95=1403.61 p99=1551.03 max=2310.68ms`), `rate_sleep` (`p50=270.37 p90=272.65 p95=273.27 p99=276.15 max=289.01ms`), `sig_q_wait/sim/total_ws = n=0 (UNAVAILABLE)`.
   - **Candidates, Simulation & Stale Signals:** `raw=4`, `filtered_out=4`, `stale=0`, `sim_total=0`, `sim_ok=0`, `sim_fail=0`.
   - **Telemetry Channel:** `telem_attempted=1604`, `telem_delivered=1604`, `telem_dropped=0`.
+
+
+### Step 65: Phase 0.6.3 — Asynchronous Recovery Worker, Leg 1 Deduplication, Pacing Decoupling, and Quote-Coverage Telemetry
+- **Asynchronous Bounded Recovery (`crates/monitor/src/lib.rs`, `crates/shared/src/types.rs`, `bot/src/main.rs`):**
+  - Moved `recover_missed_blocks_with` off the WebSocket ingestion loop into a dedicated bounded background worker (`RECOVERY_QUEUE_CAPACITY = 256`) with pending/scanned deduplication (`rec_pending`, `rec_scanned`) and `RecoveryBacklogUpdated` telemetry (`recovery_enqueued_blocks`, `recovery_queue_dropped`, `recovery_backlog`).
+  - Preserved `ScanMode::ExactBlock` pinning (`BlockId::number(...)`) for both real-time and recovery scans.
+- **Leg 1 Call Deduplication (`crates/monitor/src/lib.rs`):**
+  - Added `deduplicate_leg1_calls` keyed by complete `(target: Address, call_data: Bytes)` call identity, preserving `route_to_leg1_idx` mapping from every original route to its deduplicated result.
+- **Decoupled Request-Start Pacing & Concurrency (`crates/monitor/src/lib.rs`):**
+  - Replaced post-RPC sleep under semaphore permit with `RequestStartPacer` (`sleep_until` outside `Semaphore`) so concurrency permits only bound in-flight RPC calls while request starts remain spaced by `>= MULTICALL_PACE_MS`.
+- **Quote-Coverage, Wall-Time Profiling & Snapshot Ordering (`crates/shared/src/types.rs`, `crates/monitor/src/lib.rs`, `bot/src/main.rs`):**
+  - Added `leg1_calls_total`, `leg1_calls_ok`, `leg2_calls_total`, `leg2_calls_ok`, `usable_routes`, `prefiltered_candidates`, `semaphore_wait_us`, `leg1_batch_wall_us`, `leg2_batch_wall_us`, `total_scan_wall_us`, `rpc_request_count`, and `rpc_request_start_interval_us`.
+  - Fixed telemetry snapshot ordering so recovery-triggered snapshots fire on `RecoveryOutcome` rather than mid-flight on `BlockScanned { is_recovery: true }`.
+- **Verification:** `cargo test --workspace --locked --offline` (`35 passed, 0 failed`: 7 in `main.rs`, 15 in `mev_evidence.rs`, 9 in `monitor`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --locked --offline` (`33.59s`, exit code `0`). `DRY_RUN=true`, ₹0 deployed capital.

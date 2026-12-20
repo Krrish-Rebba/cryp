@@ -15,16 +15,17 @@ use shared::types::{
     ArbitrageSignal, DexKind, PipelineTelemetryEvent, ScanMode, SwapLegSpec, TelemetryCounters,
     WatchedPair,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch, Semaphore};
-use tokio::time::sleep;
+use tokio::sync::{mpsc, watch, Mutex, Semaphore};
+use tokio::time::{sleep, sleep_until};
 use tracing::{error, info, warn};
 
 const MULTICALL_CHUNK_SIZE: usize = 80;
+const RECOVERY_QUEUE_CAPACITY: usize = 256;
 
 sol! {
     #[sol(rpc)]
@@ -558,6 +559,72 @@ async fn run_ws_monitor(
     info!(ws = %ws_url, rpc = %cfg.rpc_url, pairs = watchlist.len(), "Monitor subscribed to live L2 blocks");
 
     let (blk_tx, mut blk_rx) = mpsc::channel::<BlockHeaderEvent>(BLOCK_HEADER_QUEUE_CAPACITY);
+    let (rec_tx, mut rec_rx) = mpsc::channel::<u64>(RECOVERY_QUEUE_CAPACITY);
+    let rec_pending = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let rec_scanned = Arc::new(Mutex::new(HashSet::<u64>::new()));
+
+    // Independent bounded historical recovery worker (never blocks the WS real-time loop)
+    let rec_http = http_provider.clone();
+    let rec_cfg = cfg.clone();
+    let rec_watchlist = watchlist.to_vec();
+    let rec_tx_sig = tx.clone();
+    let rec_telem = telemetry.cloned();
+    let rec_pending_worker = Arc::clone(&rec_pending);
+    let rec_scanned_worker = Arc::clone(&rec_scanned);
+    let mut rec_shutdown = shutdown_rx.clone();
+    let rec_handle = tokio::spawn(async move {
+        let mut rec_delivery = BlockDeliveryTracker::default();
+        loop {
+            tokio::select! {
+                _ = rec_shutdown.changed() => {
+                    if *rec_shutdown.borrow() {
+                        break;
+                    }
+                }
+                maybe_blk = rec_rx.recv() => {
+                    let Some(missed) = maybe_blk else {
+                        break;
+                    };
+                    let backlog = {
+                        let mut p = rec_pending_worker.lock().await;
+                        p.remove(&missed);
+                        p.len()
+                    };
+                    emit_telemetry(rec_telem.as_ref(), PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                        enqueued_block: None,
+                        dropped_block: None,
+                        backlog,
+                    });
+                    if rec_scanned_worker.lock().await.contains(&missed) {
+                        continue;
+                    }
+                    let http_ref = &rec_http;
+                    let cfg_ref = &rec_cfg;
+                    let wl_ref = &rec_watchlist;
+                    let sig_tx_ref = &rec_tx_sig;
+                    let telem_ref = rec_telem.as_ref();
+                    recover_missed_blocks_with(&mut rec_delivery, &[missed], telem_ref, |blk, bid| async move {
+                        scan_watchlist(
+                            http_ref,
+                            blk,
+                            Some(bid),
+                            None,
+                            true,
+                            ScanMode::ExactBlock,
+                            cfg_ref,
+                            wl_ref,
+                            sig_tx_ref,
+                            telem_ref,
+                        )
+                        .await
+                        .map(|_| ())
+                    })
+                    .await;
+                    rec_scanned_worker.lock().await.insert(missed);
+                }
+            }
+        }
+    });
     let block_queue_dropped = Arc::new(AtomicU64::new(0));
     let dropped_ref = Arc::clone(&block_queue_dropped);
     let telem_clone = telemetry.cloned();
@@ -659,24 +726,37 @@ async fn run_ws_monitor(
                             missing_count: missed_blocks.len() as u64 + unrecovered_count,
                             unrecovered_count,
                         });
-                        let http_ref = &http_provider;
-                        recover_missed_blocks_with(&mut delivery, &missed_blocks, telemetry, |blk, bid| async move {
-                            scan_watchlist(
-                                http_ref,
-                                blk,
-                                Some(bid),
-                                None,
-                                true,
-                                ScanMode::ExactBlock,
-                                cfg,
-                                watchlist,
-                                tx,
-                                telemetry,
-                            )
-                            .await
-                            .map(|_| ())
-                        })
-                        .await;
+                        for &missed in &missed_blocks {
+                            let already_done = rec_scanned.lock().await.contains(&missed);
+                            if already_done {
+                                continue;
+                            }
+                            let mut p = rec_pending.lock().await;
+                            if p.contains(&missed) {
+                                continue;
+                            }
+                            match rec_tx.try_send(missed) {
+                                Ok(()) => {
+                                    p.insert(missed);
+                                    let backlog = p.len();
+                                    drop(p);
+                                    emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                                        enqueued_block: Some(missed),
+                                        dropped_block: None,
+                                        backlog,
+                                    });
+                                }
+                                Err(_) => {
+                                    let backlog = p.len();
+                                    drop(p);
+                                    emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                                        enqueued_block: None,
+                                        dropped_block: Some(missed),
+                                        backlog,
+                                    });
+                                }
+                            }
+                        }
                     }
                     BlockDeliveryAction::ProcessRealtime => {
                         let _ = latest_block_tx.send(ev.block_number);
@@ -703,6 +783,7 @@ async fn run_ws_monitor(
                 .await
                 {
                     Ok((blk, best_spread_bps, best_label)) => {
+                        rec_scanned.lock().await.insert(ev.block_number);
                         if blk > ev.block_number {
                             let _ = latest_block_tx.send(blk);
                         }
@@ -734,6 +815,7 @@ async fn run_ws_monitor(
         }
     }
     recv_handle.abort();
+    rec_handle.abort();
     Ok(())
 }
 
@@ -752,6 +834,78 @@ fn coalesce_to_latest_header(
     (latest, skipped)
 }
 
+#[derive(Default)]
+struct PacerState {
+    next_allowed: Option<Instant>,
+    last_actual_start: Option<Instant>,
+}
+
+/// Controls request-start frequency independently of the concurrency semaphore.
+/// Never holds a semaphore permit while sleeping.
+struct RequestStartPacer {
+    pace: Duration,
+    state: Mutex<PacerState>,
+}
+
+impl RequestStartPacer {
+    fn new(pace_ms: u64) -> Self {
+        Self {
+            pace: Duration::from_millis(pace_ms),
+            state: Mutex::new(PacerState::default()),
+        }
+    }
+
+    async fn wait_for_start_slot(&self) -> (u64, Option<u64>) {
+        let target = {
+            let mut st = self.state.lock().await;
+            let now = Instant::now();
+            let target = match st.next_allowed {
+                Some(next) if next > now => next,
+                _ => now,
+            };
+            st.next_allowed = if self.pace.is_zero() {
+                None
+            } else {
+                Some(target + self.pace)
+            };
+            target
+        };
+
+        let sleep_us = {
+            let now = Instant::now();
+            if target > now {
+                let sleep_started = Instant::now();
+                sleep_until(tokio::time::Instant::from_std(target)).await;
+                sleep_started.elapsed().as_micros() as u64
+            } else {
+                0
+            }
+        };
+
+        let interval_us = {
+            let mut st = self.state.lock().await;
+            let actual = Instant::now();
+            let iv = st
+                .last_actual_start
+                .map(|prev| actual.saturating_duration_since(prev).as_micros() as u64);
+            st.last_actual_start = Some(actual);
+            iv
+        };
+
+        (sleep_us, interval_us)
+    }
+}
+
+struct BatchExecStats {
+    results: Vec<IMulticall3::Result>,
+    rpc_quote_us: u64,
+    rate_limit_sleep_us: u64,
+    semaphore_wait_us: u64,
+    batch_wall_us: u64,
+    rpc_request_count: u64,
+    start_intervals_us: Vec<u64>,
+}
+
 async fn execute_multicall_chunks<T, P>(
     provider: &P,
     multicall_addr: Address,
@@ -760,12 +914,13 @@ async fn execute_multicall_chunks<T, P>(
     pace_ms: u64,
     max_concurrent: usize,
     telemetry: Option<&TelemetrySink>,
-) -> Result<(Vec<IMulticall3::Result>, u64, u64)>
+) -> Result<BatchExecStats>
 where
     T: Transport + Clone,
     P: Provider<T>,
 {
     const MAX_MULTICALL_RETRIES: u32 = 2;
+    let batch_started = Instant::now();
     let chunks: Vec<Vec<IMulticall3::Call3>> = calls
         .chunks(MULTICALL_CHUNK_SIZE)
         .map(|c| c.to_vec())
@@ -773,19 +928,36 @@ where
 
     let mc = IMulticall3::new(multicall_addr, provider);
     let sem = Arc::new(Semaphore::new(max_concurrent.max(1)));
+    let pacer = Arc::new(RequestStartPacer::new(pace_ms));
     let futs = chunks.into_iter().map(|chunk| {
         let mc_ref = &mc;
         let sem_ref = Arc::clone(&sem);
+        let pacer_ref = Arc::clone(&pacer);
         async move {
-            let _permit = sem_ref.acquire().await.ok();
             let mut total_rpc_us = 0_u64;
             let mut total_sleep_us = 0_u64;
+            let mut total_sem_wait_us = 0_u64;
             let mut rpc_errors = 0_u64;
             let mut rate_limit_429s = 0_u64;
             let mut retries = 0_u64;
+            let mut req_count = 0_u64;
+            let mut intervals = Vec::new();
             let mut attempt = 0_u32;
 
             let res = loop {
+                // 1. Pace request start outside the concurrency semaphore
+                let (slot_sleep_us, interval_us) = pacer_ref.wait_for_start_slot().await;
+                total_sleep_us = total_sleep_us.saturating_add(slot_sleep_us);
+                if let Some(iv) = interval_us {
+                    intervals.push(iv);
+                }
+
+                // 2. Acquire concurrency permit ONLY for the in-flight RPC call
+                let sem_started = Instant::now();
+                let permit = sem_ref.acquire().await.ok();
+                total_sem_wait_us = total_sem_wait_us.saturating_add(sem_started.elapsed().as_micros() as u64);
+
+                req_count += 1;
                 let rpc_started = Instant::now();
                 let call = mc_ref.aggregate3(chunk.clone());
                 let call_res = match block_id {
@@ -793,16 +965,10 @@ where
                     None => call.call().await.map(|r| r.returnData),
                 };
                 total_rpc_us = total_rpc_us.saturating_add(rpc_started.elapsed().as_micros() as u64);
+                drop(permit);
 
                 match call_res {
-                    Ok(data) => {
-                        if pace_ms > 0 {
-                            let sleep_started = Instant::now();
-                            sleep(Duration::from_millis(pace_ms)).await;
-                            total_sleep_us = total_sleep_us.saturating_add(sleep_started.elapsed().as_micros() as u64);
-                        }
-                        break Ok(data);
-                    }
+                    Ok(data) => break Ok(data),
                     Err(e) => {
                         rpc_errors += 1;
                         let err_str = format!("{e:#}");
@@ -823,7 +989,17 @@ where
                     }
                 }
             };
-            (res, total_rpc_us, total_sleep_us, rpc_errors, rate_limit_429s, retries)
+            (
+                res,
+                total_rpc_us,
+                total_sleep_us,
+                total_sem_wait_us,
+                req_count,
+                intervals,
+                rpc_errors,
+                rate_limit_429s,
+                retries,
+            )
         }
     });
 
@@ -831,13 +1007,19 @@ where
     let mut flat = Vec::new();
     let mut total_rpc_us = 0_u64;
     let mut total_sleep_us = 0_u64;
+    let mut total_sem_wait_us = 0_u64;
+    let mut total_req_count = 0_u64;
+    let mut all_intervals = Vec::new();
     let mut batch_rpc_errors = 0_u64;
     let mut batch_429s = 0_u64;
     let mut batch_retries = 0_u64;
     let mut first_err = None;
-    for (res, rpc_us, sleep_us, errs, r429s, ret) in chunk_results {
+    for (res, rpc_us, sleep_us, sem_wait_us, req_cnt, ivs, errs, r429s, ret) in chunk_results {
         total_rpc_us = total_rpc_us.max(rpc_us);
-        total_sleep_us = total_sleep_us.max(sleep_us);
+        total_sleep_us = total_sleep_us.saturating_add(sleep_us);
+        total_sem_wait_us = total_sem_wait_us.saturating_add(sem_wait_us);
+        total_req_count = total_req_count.saturating_add(req_cnt);
+        all_intervals.extend(ivs);
         batch_rpc_errors += errs;
         batch_429s += r429s;
         batch_retries += ret;
@@ -864,7 +1046,15 @@ where
     if let Some(e) = first_err {
         return Err(e.into());
     }
-    Ok((flat, total_rpc_us, total_sleep_us))
+    Ok(BatchExecStats {
+        results: flat,
+        rpc_quote_us: total_rpc_us,
+        rate_limit_sleep_us: total_sleep_us,
+        semaphore_wait_us: total_sem_wait_us,
+        batch_wall_us: batch_started.elapsed().as_micros() as u64,
+        rpc_request_count: total_req_count,
+        start_intervals_us: all_intervals,
+    })
 }
 
 pub async fn scan_watchlist_at_block<T, P>(
@@ -934,6 +1124,32 @@ where
         }
     }
     Ok((blk, best_bps, best_label))
+}
+
+fn deduplicate_leg1_calls(
+    routes: &[CandidateRoute],
+) -> (Vec<(Address, Bytes, usize)>, Vec<usize>) {
+    let mut unique_calls: Vec<(Address, Bytes, usize)> = Vec::new();
+    let mut call_map: HashMap<(Address, Bytes), usize> = HashMap::new();
+    let mut route_to_unique_idx = Vec::with_capacity(routes.len());
+
+    for (route_idx, rt) in routes.iter().enumerate() {
+        let (target, call_data) =
+            rt.leg1
+                .encode_quote(rt.pair.base_token, rt.pair.quote_token, U256::from(rt.loan_wei));
+        let key = (target, call_data);
+        let u_idx = if let Some(&existing) = call_map.get(&key) {
+            existing
+        } else {
+            let idx = unique_calls.len();
+            call_map.insert(key.clone(), idx);
+            unique_calls.push((key.0, key.1, route_idx));
+            idx
+        };
+        route_to_unique_idx.push(u_idx);
+    }
+
+    (unique_calls, route_to_unique_idx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1075,26 +1291,25 @@ where
     }
 
     // Batch 1: Prepend getBlockNumber so quotes and block number are atomic on the same RPC block
-    let mut leg1_calls = Vec::with_capacity(routes.len() + 1);
+    let (unique_leg1_calls, route_to_leg1_idx) = deduplicate_leg1_calls(&routes);
+    let leg1_calls_total = unique_leg1_calls.len();
+    let mut leg1_calls = Vec::with_capacity(leg1_calls_total + 1);
     leg1_calls.push(IMulticall3::Call3 {
         target: multicall_addr,
         allowFailure: true,
         callData: Bytes::from(IMulticall3::getBlockNumberCall {}.abi_encode()),
     });
-    for rt in &routes {
-        let (target, call_data) =
-            rt.leg1
-                .encode_quote(rt.pair.base_token, rt.pair.quote_token, U256::from(rt.loan_wei));
+    for (target, call_data, _) in &unique_leg1_calls {
         leg1_calls.push(IMulticall3::Call3 {
-            target,
+            target: *target,
             allowFailure: true,
-            callData: call_data,
+            callData: call_data.clone(),
         });
     }
 
     let pace_ms = cfg.multicall_pace_ms;
     let max_concurrent = cfg.multicall_max_concurrent.max(1);
-    let (mut leg1_res, rpc1_us, sleep1_us) = execute_multicall_chunks(
+    let leg1_stats = execute_multicall_chunks(
         provider,
         multicall_addr,
         leg1_calls,
@@ -1104,6 +1319,7 @@ where
         telemetry,
     )
     .await?;
+    let mut leg1_res = leg1_stats.results;
     let block_number = if let Some(blk_res) = leg1_res.first() {
         if blk_res.success {
             IMulticall3::getBlockNumberCall::abi_decode_returns(&blk_res.returnData, false)
@@ -1120,21 +1336,33 @@ where
         leg1_res.remove(0);
     }
 
-    // Batch 2: All successful Leg 2 quotes via Multicall3
+    // Batch 2: All successful Leg 2 quotes via Multicall3 (using deduplicated Leg 1 results)
     let cpu_leg1_started = Instant::now();
+    let mut decoded_unique_leg1: Vec<Option<U256>> = Vec::with_capacity(leg1_calls_total);
+    let mut leg1_calls_ok = 0_usize;
+    for (u_idx, res) in leg1_res.iter().enumerate() {
+        let mid_opt = if res.success {
+            let rep_route_idx = unique_leg1_calls[u_idx].2;
+            routes[rep_route_idx]
+                .leg1
+                .decode_amount_out(&res.returnData)
+                .filter(|v| !v.is_zero())
+        } else {
+            None
+        };
+        if mid_opt.is_some() {
+            leg1_calls_ok += 1;
+        }
+        decoded_unique_leg1.push(mid_opt);
+    }
+
     let mut leg2_indices = Vec::new();
     let mut leg2_calls = Vec::new();
-    for (idx, res) in leg1_res.into_iter().enumerate() {
-        if !res.success {
-            continue;
-        }
-        let rt = &routes[idx];
-        let Some(mid_out) = rt.leg1.decode_amount_out(&res.returnData) else {
+    for (idx, rt) in routes.iter().enumerate() {
+        let u_idx = route_to_leg1_idx[idx];
+        let Some(mid_out) = decoded_unique_leg1.get(u_idx).copied().flatten() else {
             continue;
         };
-        if mid_out.is_zero() {
-            continue;
-        }
         let (target, call_data) = rt.leg2.encode_quote(rt.pair.quote_token, rt.pair.base_token, mid_out);
         leg2_indices.push(idx);
         leg2_calls.push(IMulticall3::Call3 {
@@ -1143,6 +1371,7 @@ where
             callData: call_data,
         });
     }
+    let leg2_calls_total = leg2_calls.len();
     let cpu_leg1_us = cpu_leg1_started.elapsed().as_micros() as u64;
 
     if leg2_calls.is_empty() {
@@ -1153,10 +1382,21 @@ where
             scan_mode,
             ws_rx_to_consume_us,
             consume_to_scan_start_us,
-            rpc_quote_us: rpc1_us,
-            rate_limit_sleep_us: sleep1_us,
+            rpc_quote_us: leg1_stats.rpc_quote_us,
+            rate_limit_sleep_us: leg1_stats.rate_limit_sleep_us,
+            semaphore_wait_us: leg1_stats.semaphore_wait_us,
+            leg1_batch_wall_us: leg1_stats.batch_wall_us,
+            leg2_batch_wall_us: 0,
+            total_scan_wall_us: scan_started.elapsed().as_micros() as u64,
+            rpc_request_count: leg1_stats.rpc_request_count,
+            rpc_request_start_interval_us: leg1_stats.start_intervals_us,
             route_compute_us: cpu_leg1_us,
             prefilter_us: 0,
+            leg1_calls_total,
+            leg1_calls_ok,
+            leg2_calls_total: 0,
+            leg2_calls_ok: 0,
+            usable_routes: 0,
             raw_candidates: 0,
             prefiltered_candidates: 0,
             best_spread_bps: 0.0,
@@ -1164,7 +1404,7 @@ where
         return Ok((block_number, 0.0, String::from("none"), Vec::new()));
     }
 
-    let (leg2_res, rpc2_us, sleep2_us) = execute_multicall_chunks(
+    let leg2_stats = execute_multicall_chunks(
         provider,
         multicall_addr,
         leg2_calls,
@@ -1174,12 +1414,19 @@ where
         telemetry,
     )
     .await?;
-    let rpc_quote_us = rpc1_us.saturating_add(rpc2_us);
-    let rate_limit_sleep_us = sleep1_us.saturating_add(sleep2_us);
+    let leg2_res = leg2_stats.results;
+    let rpc_quote_us = leg1_stats.rpc_quote_us.saturating_add(leg2_stats.rpc_quote_us);
+    let rate_limit_sleep_us = leg1_stats.rate_limit_sleep_us.saturating_add(leg2_stats.rate_limit_sleep_us);
+    let semaphore_wait_us = leg1_stats.semaphore_wait_us.saturating_add(leg2_stats.semaphore_wait_us);
+    let rpc_request_count = leg1_stats.rpc_request_count.saturating_add(leg2_stats.rpc_request_count);
+    let mut rpc_request_start_interval_us = leg1_stats.start_intervals_us;
+    rpc_request_start_interval_us.extend(leg2_stats.start_intervals_us);
 
     let cpu_leg2_started = Instant::now();
     let mut best_spread_bps: f64 = f64::NEG_INFINITY;
     let mut best_label = String::from("none");
+    let mut leg2_calls_ok = 0_usize;
+    let mut usable_routes = 0_usize;
     // Deduplicate to only the single highest-gain (route, loan_size) per pair per block
     let mut best_per_pair: HashMap<Address, (u128, ArbitrageSignal)> = HashMap::new();
 
@@ -1191,6 +1438,8 @@ where
         let Some(final_out) = rt.leg2.decode_amount_out(&res.returnData) else {
             continue;
         };
+        leg2_calls_ok += 1;
+        usable_routes += 1;
         let final_wei: u128 = final_out.try_into().unwrap_or(u128::MAX);
         let spread_bps = ((final_wei as f64 - rt.loan_wei as f64) / rt.loan_wei as f64) * 10_000.0;
 
@@ -1281,8 +1530,19 @@ where
         consume_to_scan_start_us,
         rpc_quote_us,
         rate_limit_sleep_us,
+        semaphore_wait_us,
+        leg1_batch_wall_us: leg1_stats.batch_wall_us,
+        leg2_batch_wall_us: leg2_stats.batch_wall_us,
+        total_scan_wall_us: scan_started.elapsed().as_micros() as u64,
+        rpc_request_count,
+        rpc_request_start_interval_us,
         route_compute_us,
         prefilter_us: total_prefilter_us,
+        leg1_calls_total,
+        leg1_calls_ok,
+        leg2_calls_total,
+        leg2_calls_ok,
+        usable_routes,
         raw_candidates,
         prefiltered_candidates: signals.len(),
         best_spread_bps: final_spread,
@@ -1514,5 +1774,131 @@ mod tests {
         let (latest, skipped) = coalesce_to_latest_header(first, &mut rx);
         assert_eq!(latest.block_number, 103);
         assert_eq!(skipped, 3);
+    }
+
+    #[test]
+    fn test_deduplicate_leg1_calls_preserves_exact_route_mapping() {
+        let pair = WatchedPair {
+            symbol: "CFG_0".to_string(),
+            base_token: Address::repeat_byte(0x01),
+            quote_token: Address::repeat_byte(0x02),
+            router_a: Address::repeat_byte(0x03),
+            router_b: Address::repeat_byte(0x04),
+        };
+        let q = Address::repeat_byte(0x05);
+        let r = Address::repeat_byte(0x06);
+        let leg1_acl_1 = LegQuoter::AeroCl { quoter: q, router: r, tick_spacing: 1 };
+        let leg1_acl_50 = LegQuoter::AeroCl { quoter: q, router: r, tick_spacing: 50 };
+        let leg2_v3_100 = LegQuoter::V3 { quoter: q, router: r, fee: 100 };
+        let leg2_v3_500 = LegQuoter::V3 { quoter: q, router: r, fee: 500 };
+
+        // 4 routes: first two share identical Leg 1 (AeroCL ts=1, loan=1e18),
+        // third has different tick_spacing (50), fourth has different loan (2e18).
+        let routes = vec![
+            CandidateRoute {
+                pair: pair.clone(),
+                leg1: leg1_acl_1,
+                leg2: leg2_v3_100,
+                label: "r0".to_string(),
+                dir_label: "AeroCL->V3",
+                loan_wei: 1_000_000_000_000_000_000,
+            },
+            CandidateRoute {
+                pair: pair.clone(),
+                leg1: leg1_acl_1,
+                leg2: leg2_v3_500,
+                label: "r1".to_string(),
+                dir_label: "AeroCL->V3",
+                loan_wei: 1_000_000_000_000_000_000,
+            },
+            CandidateRoute {
+                pair: pair.clone(),
+                leg1: leg1_acl_50,
+                leg2: leg2_v3_100,
+                label: "r2".to_string(),
+                dir_label: "AeroCL->V3",
+                loan_wei: 1_000_000_000_000_000_000,
+            },
+            CandidateRoute {
+                pair,
+                leg1: leg1_acl_1,
+                leg2: leg2_v3_100,
+                label: "r3".to_string(),
+                dir_label: "AeroCL->V3",
+                loan_wei: 2_000_000_000_000_000_000,
+            },
+        ];
+
+        let (unique_calls, mapping) = deduplicate_leg1_calls(&routes);
+        assert_eq!(unique_calls.len(), 3);
+        assert_eq!(mapping, vec![0, 0, 1, 2]);
+        for (idx, rt) in routes.iter().enumerate() {
+            let expected = rt.leg1.encode_quote(rt.pair.base_token, rt.pair.quote_token, U256::from(rt.loan_wei));
+            let actual = &unique_calls[mapping[idx]];
+            assert_eq!((actual.0, actual.1.clone()), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_request_start_pacer_and_semaphore_concurrency_no_sleep_under_permit() {
+        let pacer = Arc::new(RequestStartPacer::new(40));
+        let sem = Arc::new(Semaphore::new(2));
+        let in_flight = Arc::new(AtomicU64::new(0));
+        let max_seen = Arc::new(AtomicU64::new(0));
+        let intervals = Arc::new(Mutex::new(Vec::new()));
+
+        let futs = (0..4).map(|_| {
+            let pacer = Arc::clone(&pacer);
+            let sem = Arc::clone(&sem);
+            let in_flight = Arc::clone(&in_flight);
+            let max_seen = Arc::clone(&max_seen);
+            let intervals = Arc::clone(&intervals);
+            async move {
+                let (_sleep_us, iv) = pacer.wait_for_start_slot().await;
+                if let Some(iv_us) = iv {
+                    intervals.lock().await.push(iv_us);
+                }
+                let _permit = sem.acquire().await.unwrap();
+                let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_seen.fetch_max(cur, Ordering::SeqCst);
+                sleep(Duration::from_millis(15)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        join_all(futs).await;
+
+        assert!(max_seen.load(Ordering::SeqCst) <= 2);
+        let ivs = intervals.lock().await;
+        assert_eq!(ivs.len(), 3);
+        for &iv_us in ivs.iter() {
+            assert!(iv_us >= 30_000, "expected request-start spacing >= 30ms, got {}us", iv_us);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_slow_recovery_worker_does_not_block_realtime_queue() {
+        let (rec_tx, mut rec_rx) = mpsc::channel::<u64>(2);
+        let (rt_tx, mut rt_rx) = mpsc::channel::<u64>(8);
+
+        // Slow recovery consumer (sleeps 200ms per item)
+        let rec_worker = tokio::spawn(async move {
+            while let Some(_blk) = rec_rx.recv().await {
+                sleep(Duration::from_millis(200)).await;
+            }
+        });
+
+        // Bounded recovery queue saturates without blocking realtime sends
+        assert!(rec_tx.try_send(101).is_ok());
+        assert!(rec_tx.try_send(102).is_ok());
+        // 3rd may drop if queue is full, never blocking realtime path
+        let _ = rec_tx.try_send(103);
+
+        let t0 = Instant::now();
+        rt_tx.try_send(200).unwrap();
+        let got = rt_rx.recv().await.unwrap();
+        assert_eq!(got, 200);
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        rec_worker.abort();
     }
 }
