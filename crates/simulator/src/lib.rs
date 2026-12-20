@@ -159,17 +159,23 @@ pub async fn run_simulator(
                 match feed.latestRoundData().call().await {
                     Ok(round) => {
                         let raw: i128 = round.answer.try_into().unwrap_or(0);
-                        if raw > 0 {
+                        let updated_at: u64 = round.updatedAt.try_into().unwrap_or(0);
+                        let now_secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let is_fresh = updated_at > 0 && now_secs.saturating_sub(updated_at) <= 3600;
+                        if raw > 0 && is_fresh {
                             let eth_usd = (raw as f64) / 1e8_f64;
                             cached_eth_inr = (signal.block_number, eth_usd * cfg.usd_inr_rate);
-                        } else if cached_eth_inr.0 == 0 {
-                            warn!("Chainlink ETH/USD returned non-positive price; skipping");
+                        } else {
+                            warn!(raw, updated_at, now_secs, "Chainlink ETH/USD stale or invalid; skipping");
                             continue;
                         }
                     }
                     Err(e) => {
-                        if cached_eth_inr.0 == 0 {
-                            warn!("Initial Chainlink ETH/USD read failed (refusing stale static fallback): {e}");
+                        if cached_eth_inr.0 == 0 || signal.block_number >= cached_eth_inr.0 + 500 {
+                            warn!("Chainlink ETH/USD read failed and cache expired/missing: {e}");
                             continue;
                         }
                     }

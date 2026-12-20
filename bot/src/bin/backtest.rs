@@ -285,10 +285,16 @@ async fn main() -> Result<()> {
     println!("Expected Net INR      : {est_expected_net_inr:.2} (after failed-tx gas)");
     println!("Block Priority Fees   : median={med_tip:.4} gwei, p90={p90_tip:.4} gwei");
     println!("Infra Cost INR        : {infra_cost_inr:.2}");
+    println!("--- Win-Rate Sensitivity ---");
+    for wr in [0.01_f64, 0.05, 0.20] {
+        let ev_wr = wr * (total_net_inr * scale) - (1.0 - wr) * est_gas_inr;
+        let status = if ev_wr < infra_cost_inr { "STOP" } else { "POSITIVE" };
+        println!("  win_rate={:>4.0}%       : Expected Net = {ev_wr:>10.2} INR  [{status}]", wr * 100.0);
+    }
     if est_expected_net_inr < infra_cost_inr {
-        println!("VERDICT               : STOP — Expected Net INR ({est_expected_net_inr:.2}) < Infra Cost ({infra_cost_inr:.2})");
+        println!("VERDICT (wr={win_rate:.2})   : STOP — Expected Net INR ({est_expected_net_inr:.2}) < Infra Cost ({infra_cost_inr:.2})");
     } else {
-        println!("VERDICT               : POSITIVE — Expected Net INR ({est_expected_net_inr:.2}) >= Infra Cost ({infra_cost_inr:.2})");
+        println!("VERDICT (wr={win_rate:.2})   : POSITIVE — Expected Net INR ({est_expected_net_inr:.2}) >= Infra Cost ({infra_cost_inr:.2})");
     }
 
     Ok(())

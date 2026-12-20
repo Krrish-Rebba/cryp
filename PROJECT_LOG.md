@@ -285,6 +285,14 @@
   - Renamed `passes_v3_roundtrip_check` to `passes_v3_liquidity_check` and removed stray `bot/Cargo.lock`.
 - **Verification:** `cargo test --workspace --locked --offline` (`6 passed, 0 failed`) and `cargo build --release --workspace --offline` (`30.56s`, exit code `0`).
 
+### Step 44: End-to-End Deploy/Whitelist Script, Chainlink Freshness, Backtest Sensitivity & CI
+- **Deploy & Router Whitelist (`contracts/script/DeployFlashArbExecutor.s.sol`, `scripts/run_paper_test.ps1`):**
+  - Created Foundry deployment script `DeployFlashArbExecutor` and updated `scripts/run_paper_test.ps1` to compile `FlashArbExecutor.sol`, deploy to Anvil fork, call `setApprovedRouter(router, true)` for all 5 Base DEX routers, and update `CONTRACT_ADDRESS` so `DRY_RUN=true` runs real `eth_estimateGas` revert checks.
+- **Chainlink Freshness (`crates/simulator/src/lib.rs`):** Added `updatedAt` staleness check (`<= 3600s`) and `500`-block cache expiration on `CHAINLINK_ETH_USD` failures.
+- **Backtest Win-Rate Sensitivity (`bot/src/bin/backtest.rs`):** Printed Expected Net INR & `STOP`/`POSITIVE` verdicts side-by-side at `1%`, `5%`, and `20%` win rates.
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** Added automated `cargo test --workspace --locked` and `forge test --force -vv` on every push and PR to `main`.
+- **Verification:** `cargo test --workspace --locked --offline` (`6 passed, 0 failed`) and `cargo build --release --workspace --offline` (`23.69s`, exit code `0`).
+
 ### Step 33: Latency Optimization (Pruned 30-bps V2/V3(3000) Routes & 2-Probe Coarse Scan)
 - Identified from live run logs that expanding to ~1,230 routes slowed each `Multicall3` scan from ~1.5s to ~6.5s (skipping ~300 blocks per 10 scans).
 - Pruned uncompetitive 30-bps V2/V3(3000)/AerodromeV2 routes on the 4 CL-dominated pairs in `crates/monitor/src/lib.rs`, reduced Stage 1 coarse probes to 2 sizes (`0.10` & `0.50 WETH`, `250` & `1000 USDC`) while letting Stage 2 dynamic sizing refine winning spreads, and tuned `MULTICALL_CHUNK_SIZE = 60`, `MAX_CONCURRENT_MULTICALLS = 6`, `40ms` pacing (~264 routes total).
@@ -357,3 +365,11 @@
   - Scaled sampled backtest results by `step`, applied `--win-rate` (default `0.05`) with failed-tx gas deduction, and defaulted `--infra-cost-inr` to `4000.0`.
   - Renamed `passes_v3_roundtrip_check` to `passes_v3_liquidity_check` and removed stray `bot/Cargo.lock`.
 - **Verification:** `cargo test --workspace --locked --offline` (`6 passed, 0 failed`) and `cargo build --release --workspace --offline` (`30.56s`, exit code `0`).
+
+### Step 44: End-to-End Deploy/Whitelist Script, Chainlink Freshness, Backtest Sensitivity & CI
+- **Deploy & Router Whitelist (`contracts/script/DeployFlashArbExecutor.s.sol`, `scripts/run_paper_test.ps1`):**
+  - Created Foundry deployment script `DeployFlashArbExecutor` and updated `scripts/run_paper_test.ps1` to compile `FlashArbExecutor.sol`, deploy to Anvil fork, call `setApprovedRouter(router, true)` for all 5 Base DEX routers, and update `CONTRACT_ADDRESS` so `DRY_RUN=true` runs real `eth_estimateGas` revert checks.
+- **Chainlink Freshness (`crates/simulator/src/lib.rs`):** Added `updatedAt` staleness check (`<= 3600s`) and `500`-block cache expiration on `CHAINLINK_ETH_USD` failures.
+- **Backtest Win-Rate Sensitivity (`bot/src/bin/backtest.rs`):** Printed Expected Net INR & `STOP`/`POSITIVE` verdicts side-by-side at `1%`, `5%`, and `20%` win rates.
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** Added automated `cargo test --workspace --locked` and `forge test --force -vv` on every push and PR to `main`.
+- **Verification:** `cargo test --workspace --locked --offline` (`6 passed, 0 failed`) and `cargo build --release --workspace --offline` (`23.69s`, exit code `0`).
