@@ -46,21 +46,23 @@ async fn main() -> Result<()> {
 
     let (sig_tx, sig_rx) = mpsc::channel::<ArbitrageSignal>(128);
     let (sim_tx, sim_rx) = mpsc::channel::<SimulatedTrade>(64);
-    let (p_success_tx, p_success_rx) = tokio::sync::watch::channel(ledger.live_fill_rate());
+    let (p_success_tx, p_success_rx) = tokio::sync::watch::channel(ledger.live_fill_rate(cfg.prior_win_rate));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (latest_block_tx, latest_block_rx) = tokio::sync::watch::channel(0_u64);
 
     // Worker 2: Monitor
     let mon_cfg = cfg.clone();
     let mon_handle = tokio::spawn(async move {
-        if let Err(e) = monitor::run_monitor(mon_cfg, watchlist, sig_tx, shutdown_rx).await {
+        if let Err(e) = monitor::run_monitor(mon_cfg, watchlist, sig_tx, shutdown_rx, latest_block_tx).await {
             error!("Monitor worker exited: {e:#}");
         }
     });
 
     // Worker 3: Simulator
     let sim_cfg = cfg.clone();
+    let sim_blk_rx = latest_block_rx.clone();
     let sim_handle = tokio::spawn(async move {
-        if let Err(e) = simulator::run_simulator(sim_cfg, sig_rx, sim_tx, p_success_rx).await {
+        if let Err(e) = simulator::run_simulator(sim_cfg, sig_rx, sim_tx, p_success_rx, sim_blk_rx).await {
             error!("Simulator worker exited: {e:#}");
         }
     });
@@ -68,7 +70,7 @@ async fn main() -> Result<()> {
     // Worker 4: Executor
     let exec_cfg = cfg.clone();
     let exec_handle = tokio::spawn(async move {
-        if let Err(e) = executor::run_executor(exec_cfg, ledger, sim_rx, p_success_tx, shutdown_tx).await {
+        if let Err(e) = executor::run_executor(exec_cfg, ledger, sim_rx, p_success_tx, shutdown_tx, latest_block_rx).await {
             error!("Executor worker exited: {e:#}");
         }
     });

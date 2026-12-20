@@ -212,13 +212,13 @@ impl VirtualLedger {
         })
     }
 
-    pub fn live_fill_rate(&self) -> f64 {
+    pub fn live_fill_rate(&self, prior_win_rate: f64) -> f64 {
         let Ok(s) = self.summary() else {
-            return 0.70;
+            return prior_win_rate;
         };
         let total = s.live_wins + s.live_reverts;
         if total < 10 {
-            0.70
+            prior_win_rate
         } else {
             (s.live_wins as f64) / (total as f64)
         }

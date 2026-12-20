@@ -87,6 +87,7 @@ pub async fn run_simulator(
     mut rx: mpsc::Receiver<ArbitrageSignal>,
     tx: mpsc::Sender<SimulatedTrade>,
     p_success_rx: watch::Receiver<f64>,
+    latest_block_rx: watch::Receiver<u64>,
 ) -> Result<()> {
     let signer: PrivateKeySigner = cfg.private_key.parse().context("Invalid PRIVATE_KEY")?;
     let wallet = EthereumWallet::from(signer);
@@ -127,6 +128,17 @@ pub async fn run_simulator(
     let mut cached_eth_inr: (u64, f64) = (0, cfg.eth_inr_rate);
 
     while let Some(signal) = rx.recv().await {
+        let latest_blk = *latest_block_rx.borrow();
+        if latest_blk > signal.block_number.saturating_add(cfg.max_signal_age_blocks) {
+            warn!(
+                signal_block = signal.block_number,
+                latest_block = latest_blk,
+                max_age = cfg.max_signal_age_blocks,
+                "Simulator dropped stale signal"
+            );
+            continue;
+        }
+
         let gas_price_wei = if cached_block_gas.0 == signal.block_number && cached_block_gas.1 > 0 {
             cached_block_gas.1
         } else {
@@ -144,11 +156,22 @@ pub async fn run_simulator(
 
         if let Some(feed) = &chainlink_feed {
             if cached_eth_inr.0 == 0 || signal.block_number >= cached_eth_inr.0 + 50 {
-                if let Ok(round) = feed.latestRoundData().call().await {
-                    let raw: i128 = round.answer.try_into().unwrap_or(0);
-                    if raw > 0 {
-                        let eth_usd = (raw as f64) / 1e8_f64;
-                        cached_eth_inr = (signal.block_number, eth_usd * cfg.usd_inr_rate);
+                match feed.latestRoundData().call().await {
+                    Ok(round) => {
+                        let raw: i128 = round.answer.try_into().unwrap_or(0);
+                        if raw > 0 {
+                            let eth_usd = (raw as f64) / 1e8_f64;
+                            cached_eth_inr = (signal.block_number, eth_usd * cfg.usd_inr_rate);
+                        } else if cached_eth_inr.0 == 0 {
+                            warn!("Chainlink ETH/USD returned non-positive price; skipping");
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        if cached_eth_inr.0 == 0 {
+                            warn!("Initial Chainlink ETH/USD read failed (refusing stale static fallback): {e}");
+                            continue;
+                        }
                     }
                 }
             }
@@ -187,13 +210,20 @@ pub async fn run_simulator(
             PAPER_L2_GAS_UNITS
         };
 
-        // Read real Base OP-Stack L1 data fee from GasPriceOracle predeploy
-        let l1_data_fee_wei: u128 = oracle
-            .getL1Fee(calldata_bytes)
-            .call()
-            .await
-            .map(|r| r._0.try_into().unwrap_or(0))
-            .unwrap_or(0);
+        // Read real Base OP-Stack L1 data fee from GasPriceOracle predeploy; reject on failure (no silent 0)
+        let l1_data_fee_wei: u128 = match oracle.getL1Fee(calldata_bytes).call().await {
+            Ok(r) => match r._0.try_into() {
+                Ok(v) => v,
+                Err(_) => {
+                    warn!("GasPriceOracle getL1Fee overflowed u128; skipping trade");
+                    continue;
+                }
+            },
+            Err(e) => {
+                warn!(block = signal.block_number, "GasPriceOracle getL1Fee failed (no silent zero): {e}");
+                continue;
+            }
+        };
 
         let expected_gain_wei = signal.expected_final_wei.saturating_sub(signal.candidate_loan_wei);
         let priority_fee_wei = compute_priority_fee_wei(expected_gain_wei, estimated_gas_units, max_gas_wei);

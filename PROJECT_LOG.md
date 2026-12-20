@@ -274,6 +274,17 @@
 - Created `bot/src/bin/backtest.rs` and `scripts/run_backtest.ps1` (`--days`, `--samples`, `--infra-cost-inr`): probes RPC archive depth (`head-10`, `1d`, `7d`, `30d`), replays sampled blocks, inspects block transaction priority fees (median & p90 gwei), queries Base `GasPriceOracle.getL1Fee` at each historical block, applies `31.2%` VDA tax, and outputs `Net INR` vs. `Infra Cost INR`.
 - Verified `cargo test --workspace --offline` (`6 passed, 0 failed`) and `cargo build --release --workspace --offline` (`24.61s`, exit code `0`).
 
+### Step 43: Post-Audit Fixes (Solidity Test Braces, Signal-Age Cutoff, No Silent Zeros, Honest Backtest)
+- **Solidity Test Syntax Fix (`contracts/test/FlashArbExecutor.t.sol`):** Removed the 2 stray trailing `}` lines (lines 194–195).
+- **Stale-Signal Cutoff (`crates/shared/src/config.rs`, `crates/monitor/src/lib.rs`, `crates/simulator/src/lib.rs`, `crates/executor/src/lib.rs`, `bot/src/main.rs`):** Added `MAX_SIGNAL_AGE_BLOCKS=2` and wired `latest_block` via `tokio::sync::watch` so `simulator` and `executor` drop any signal older than 2 blocks before simulation/submission.
+- **No Silent Zeros & Realistic Win-Rate Prior (`crates/simulator/src/lib.rs`, `crates/shared/src/ledger.rs`):**
+  - `simulator` now rejects the trade if `GasPriceOracle.getL1Fee` fails or initial `CHAINLINK_ETH_USD` read fails (instead of falling back to `0` or a stale static rate).
+  - Replaced the `0.70` prior in `VirtualLedger::live_fill_rate` with `PRIOR_WIN_RATE=0.05`.
+- **Honest Backtest & Hygiene (`bot/src/bin/backtest.rs`, `scripts/run_backtest.ps1`, `crates/discovery/src/lib.rs`):**
+  - Scaled sampled backtest results by `step`, applied `--win-rate` (default `0.05`) with failed-tx gas deduction, and defaulted `--infra-cost-inr` to `4000.0`.
+  - Renamed `passes_v3_roundtrip_check` to `passes_v3_liquidity_check` and removed stray `bot/Cargo.lock`.
+- **Verification:** `cargo test --workspace --locked --offline` (`6 passed, 0 failed`) and `cargo build --release --workspace --offline` (`30.56s`, exit code `0`).
+
 ### Step 33: Latency Optimization (Pruned 30-bps V2/V3(3000) Routes & 2-Probe Coarse Scan)
 - Identified from live run logs that expanding to ~1,230 routes slowed each `Multicall3` scan from ~1.5s to ~6.5s (skipping ~300 blocks per 10 scans).
 - Pruned uncompetitive 30-bps V2/V3(3000)/AerodromeV2 routes on the 4 CL-dominated pairs in `crates/monitor/src/lib.rs`, reduced Stage 1 coarse probes to 2 sizes (`0.10` & `0.50 WETH`, `250` & `1000 USDC`) while letting Stage 2 dynamic sizing refine winning spreads, and tuned `MULTICALL_CHUNK_SIZE = 60`, `MAX_CONCURRENT_MULTICALLS = 6`, `40ms` pacing (~264 routes total).
@@ -335,3 +346,14 @@
 - Added `scan_watchlist_at_block` (`BlockId::number`) in `crates/monitor/src/lib.rs` to replay the exact production `Multicall3` quoting logic at historical blocks.
 - Created `bot/src/bin/backtest.rs` and `scripts/run_backtest.ps1` (`--days`, `--samples`, `--infra-cost-inr`): probes RPC archive depth (`head-10`, `1d`, `7d`, `30d`), replays sampled blocks, inspects block transaction priority fees (median & p90 gwei), queries Base `GasPriceOracle.getL1Fee` at each historical block, applies `31.2%` VDA tax, and outputs `Net INR` vs. `Infra Cost INR`.
 - Verified `cargo test --workspace --offline` (`6 passed, 0 failed`) and `cargo build --release --workspace --offline` (`24.61s`, exit code `0`).
+
+### Step 43: Post-Audit Fixes (Solidity Test Braces, Signal-Age Cutoff, No Silent Zeros, Honest Backtest)
+- **Solidity Test Syntax Fix (`contracts/test/FlashArbExecutor.t.sol`):** Removed the 2 stray trailing `}` lines (lines 194–195).
+- **Stale-Signal Cutoff (`crates/shared/src/config.rs`, `crates/monitor/src/lib.rs`, `crates/simulator/src/lib.rs`, `crates/executor/src/lib.rs`, `bot/src/main.rs`):** Added `MAX_SIGNAL_AGE_BLOCKS=2` and wired `latest_block` via `tokio::sync::watch` so `simulator` and `executor` drop any signal older than 2 blocks before simulation/submission.
+- **No Silent Zeros & Realistic Win-Rate Prior (`crates/simulator/src/lib.rs`, `crates/shared/src/ledger.rs`):**
+  - `simulator` now rejects the trade if `GasPriceOracle.getL1Fee` fails or initial `CHAINLINK_ETH_USD` read fails (instead of falling back to `0` or a stale static rate).
+  - Replaced the `0.70` prior in `VirtualLedger::live_fill_rate` with `PRIOR_WIN_RATE=0.05`.
+- **Honest Backtest & Hygiene (`bot/src/bin/backtest.rs`, `scripts/run_backtest.ps1`, `crates/discovery/src/lib.rs`):**
+  - Scaled sampled backtest results by `step`, applied `--win-rate` (default `0.05`) with failed-tx gas deduction, and defaulted `--infra-cost-inr` to `4000.0`.
+  - Renamed `passes_v3_roundtrip_check` to `passes_v3_liquidity_check` and removed stray `bot/Cargo.lock`.
+- **Verification:** `cargo test --workspace --locked --offline` (`6 passed, 0 failed`) and `cargo build --release --workspace --offline` (`30.56s`, exit code `0`).

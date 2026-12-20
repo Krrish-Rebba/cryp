@@ -178,7 +178,7 @@ async fn validate_cross_dex_pair<P: alloy::providers::Provider<alloy::transports
 
     let mut v3_ok = false;
     if let Some(q_addr) = v3_quoter_addr {
-        v3_ok = passes_v3_roundtrip_check(provider, q_addr, weth, token).await;
+        v3_ok = passes_v3_liquidity_check(provider, q_addr, weth, token).await;
     }
 
     if !ok_a && !ok_b && !v3_ok {
@@ -195,7 +195,7 @@ async fn validate_cross_dex_pair<P: alloy::providers::Provider<alloy::transports
     })
 }
 
-async fn passes_v3_roundtrip_check<P: alloy::providers::Provider<alloy::transports::http::Http<alloy::transports::http::Client>>>(
+async fn passes_v3_liquidity_check<P: alloy::providers::Provider<alloy::transports::http::Http<alloy::transports::http::Client>>>(
     provider: &P,
     quoter_addr: Address,
     weth: Address,
@@ -231,7 +231,7 @@ async fn passes_v3_roundtrip_check<P: alloy::providers::Provider<alloy::transpor
             .call()
             .await
         {
-            // Honeypot / extreme fee-on-transfer guard: roundtrip on same pool must return >= 95%
+            // Liquidity & price-impact check (note: QuoterV2 is arithmetic only; on-chain balanceOf delta guards fee-on-transfer)
             let min_return = (probe * alloy::primitives::U256::from(95)) / alloy::primitives::U256::from(100);
             if sell.amountOut >= min_return {
                 return true;

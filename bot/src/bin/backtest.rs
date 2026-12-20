@@ -83,7 +83,8 @@ async fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     let days = parse_arg_u64(&args, "--days", 30);
     let samples = parse_arg_u64(&args, "--samples", 120).max(1);
-    let infra_cost_inr = parse_arg_f64(&args, "--infra-cost-inr", 0.0);
+    let infra_cost_inr = parse_arg_f64(&args, "--infra-cost-inr", 4000.0);
+    let win_rate = parse_arg_f64(&args, "--win-rate", 0.05).clamp(0.0, 1.0);
 
     let cfg = SystemConfig::from_env()?;
     let url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
@@ -198,13 +199,13 @@ async fn main() -> Result<()> {
                         U256::ZERO,
                     );
                     let calldata: Bytes = call.calldata().clone();
-                    let l1_fee_wei: u128 = oracle
-                        .getL1Fee(calldata)
-                        .block(BlockId::number(b))
-                        .call()
-                        .await
-                        .map(|r| r._0.try_into().unwrap_or(0))
-                        .unwrap_or(0);
+                    let Ok(l1_res) = oracle.getL1Fee(calldata).block(BlockId::number(b)).call().await else {
+                        continue;
+                    };
+                    let l1_fee_wei: u128 = l1_res._0.try_into().unwrap_or(0);
+                    if l1_fee_wei == 0 {
+                        continue;
+                    }
 
                     let l2_gas_wei = (DEFAULT_L2_GAS_UNITS as u128).saturating_mul(base_fee_wei);
                     let total_gas_wei = l2_gas_wei.saturating_add(l1_fee_wei);
@@ -266,20 +267,28 @@ async fn main() -> Result<()> {
         priority_fees_gwei[(priority_fees_gwei.len() * 9) / 10]
     };
 
+    let scale = step as f64;
+    let est_total_opps = (opps_found as f64) * scale;
+    let est_gross_inr = total_gross_inr * scale;
+    let est_tax_inr = total_tax_inr * scale;
+    let est_gas_inr = total_gas_inr * scale;
+    let est_expected_net_inr =
+        win_rate * (total_net_inr * scale) - (1.0 - win_rate) * est_gas_inr;
+
     println!("\n=== BACKTEST SUMMARY ===");
-    println!("Window Replayed      : blocks {start_block}..{head} (step={step})");
-    println!("Blocks OK / Failed   : {blocks_ok} / {blocks_err}");
-    println!("Opportunities Found  : {opps_found}");
-    println!("Total Gross Gain INR : {total_gross_inr:.2}");
-    println!("Total VDA Tax (31.2%): {total_tax_inr:.2}");
-    println!("Total L2+L1 Gas INR  : {total_gas_inr:.2}");
-    println!("Total Net Profit INR : {total_net_inr:.2}");
-    println!("Block Priority Fees  : median={med_tip:.4} gwei, p90={p90_tip:.4} gwei");
-    println!("Infra Cost INR       : {infra_cost_inr:.2}");
-    if total_net_inr < infra_cost_inr {
-        println!("VERDICT              : STOP — Net INR ({total_net_inr:.2}) < Infra Cost ({infra_cost_inr:.2})");
+    println!("Window Replayed       : blocks {start_block}..{head} (step={step}, scale={scale:.0}x)");
+    println!("Blocks OK / Failed    : {blocks_ok} / {blocks_err}");
+    println!("Sampled Opps / Scaled : {opps_found} / {est_total_opps:.0} (assumed win_rate={win_rate:.2})");
+    println!("Scaled Gross Gain INR : {est_gross_inr:.2}");
+    println!("Scaled VDA Tax (31.2%): {est_tax_inr:.2}");
+    println!("Scaled L2+L1 Gas INR  : {est_gas_inr:.2}");
+    println!("Expected Net INR      : {est_expected_net_inr:.2} (after failed-tx gas)");
+    println!("Block Priority Fees   : median={med_tip:.4} gwei, p90={p90_tip:.4} gwei");
+    println!("Infra Cost INR        : {infra_cost_inr:.2}");
+    if est_expected_net_inr < infra_cost_inr {
+        println!("VERDICT               : STOP — Expected Net INR ({est_expected_net_inr:.2}) < Infra Cost ({infra_cost_inr:.2})");
     } else {
-        println!("VERDICT              : POSITIVE — Net INR ({total_net_inr:.2}) >= Infra Cost ({infra_cost_inr:.2})");
+        println!("VERDICT               : POSITIVE — Expected Net INR ({est_expected_net_inr:.2}) >= Infra Cost ({infra_cost_inr:.2})");
     }
 
     Ok(())

@@ -62,6 +62,7 @@ pub async fn run_executor(
     mut rx: mpsc::Receiver<SimulatedTrade>,
     p_success_tx: watch::Sender<f64>,
     shutdown_tx: watch::Sender<bool>,
+    latest_block_rx: watch::Receiver<u64>,
 ) -> Result<()> {
     let signer: PrivateKeySigner = cfg.private_key.parse().context("Invalid PRIVATE_KEY")?;
     let signer_addr = signer.address();
@@ -78,6 +79,17 @@ pub async fn run_executor(
     let mut cached_nonce: Option<u64> = None;
 
     while let Some(trade) = rx.recv().await {
+        let latest_blk = *latest_block_rx.borrow();
+        if latest_blk > trade.signal.block_number.saturating_add(cfg.max_signal_age_blocks) {
+            warn!(
+                signal_block = trade.signal.block_number,
+                latest_block = latest_blk,
+                max_age = cfg.max_signal_age_blocks,
+                "Executor dropped stale trade before submission"
+            );
+            continue;
+        }
+
         let summary = ledger.summary()?;
         if summary.daily_reverts >= cfg.max_daily_reverts {
             error!(
@@ -188,7 +200,7 @@ pub async fn run_executor(
                             trade.eth_inr_rate,
                             false,
                         )?;
-                        let _ = p_success_tx.send(ledger.live_fill_rate());
+                        let _ = p_success_tx.send(ledger.live_fill_rate(cfg.prior_win_rate));
 
                         info!(
                             tx_hash = %tx_hash,
@@ -220,7 +232,7 @@ pub async fn run_executor(
                             gas_inr,
                             trade.l1_data_fee_inr,
                         )?;
-                        let _ = p_success_tx.send(ledger.live_fill_rate());
+                        let _ = p_success_tx.send(ledger.live_fill_rate(cfg.prior_win_rate));
                         warn!(tx_hash = %tx_hash, gas_loss_inr = format!("{gas_inr:.2}"), daily_reverts = reverts, "Transaction reverted; gas loss recorded");
                         if reverts >= cfg.max_daily_reverts {
                             let _ = shutdown_tx.send(true);
@@ -238,7 +250,7 @@ pub async fn run_executor(
                             trade.gas_cost_inr,
                             trade.l1_data_fee_inr,
                         )?;
-                        let _ = p_success_tx.send(ledger.live_fill_rate());
+                        let _ = p_success_tx.send(ledger.live_fill_rate(cfg.prior_win_rate));
                         warn!(tx_hash = %tx_hash, daily_reverts = reverts, "Receipt fetch failed: {e}");
                     }
                 }

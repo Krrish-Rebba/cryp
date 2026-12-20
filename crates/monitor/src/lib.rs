@@ -206,6 +206,7 @@ pub async fn run_monitor(
     watchlist: Vec<WatchedPair>,
     tx: mpsc::Sender<ArbitrageSignal>,
     mut shutdown_rx: watch::Receiver<bool>,
+    latest_block_tx: watch::Sender<u64>,
 ) -> Result<()> {
     if let Some(ws_url) = &cfg.ws_url {
         let mut consecutive_short_disconnects: u32 = 0;
@@ -214,7 +215,7 @@ pub async fn run_monitor(
                 return Ok(());
             }
             let started = Instant::now();
-            match run_ws_monitor(ws_url, &cfg, &watchlist, &tx, &mut shutdown_rx).await {
+            match run_ws_monitor(ws_url, &cfg, &watchlist, &tx, &mut shutdown_rx, &latest_block_tx).await {
                 Ok(_) => warn!("Monitor WebSocket stream ended; reconnecting in {}ms", cfg.poll_interval_ms),
                 Err(e) => warn!("Monitor WebSocket disconnected ({e:#}); reconnecting in {}ms", cfg.poll_interval_ms),
             }
@@ -253,6 +254,9 @@ pub async fn run_monitor(
         let started = Instant::now();
         match scan_watchlist(&provider, 0, &cfg, &watchlist, &tx).await {
             Ok((blk, best_spread_bps, best_label)) => {
+                if blk > 0 {
+                    let _ = latest_block_tx.send(blk);
+                }
                 if poll_count == 1 || poll_count % 5 == 0 {
                     info!(
                         poll = poll_count,
@@ -279,6 +283,7 @@ async fn run_ws_monitor(
     watchlist: &[WatchedPair],
     tx: &mpsc::Sender<ArbitrageSignal>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    latest_block_tx: &watch::Sender<u64>,
 ) -> Result<()> {
     let provider = ProviderBuilder::new()
         .on_ws(WsConnect::new(ws_url))
@@ -318,9 +323,13 @@ async fn run_ws_monitor(
                 if block_num == 0 {
                     continue;
                 }
+                let _ = latest_block_tx.send(block_num);
                 blocks_seen += 1;
                 match scan_watchlist(&http_provider, block_num, cfg, watchlist, tx).await {
                     Ok((blk, best_spread_bps, best_label)) => {
+                        if blk > block_num {
+                            let _ = latest_block_tx.send(blk);
+                        }
                         if blocks_seen == 1 || blocks_seen % 5 == 0 {
                             info!(
                                 block = blk,

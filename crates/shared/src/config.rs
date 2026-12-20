@@ -36,6 +36,8 @@ pub struct SystemConfig {
     pub min_net_profit_inr: f64,
     pub max_gas_gwei: f64,
     pub max_daily_reverts: u32,
+    pub max_signal_age_blocks: u64,
+    pub prior_win_rate: f64,
     pub scale_out_target_inr: f64,
     pub tax_db_path: String,
     pub tax_csv_path: String,
@@ -180,6 +182,12 @@ impl SystemConfig {
             max_daily_reverts: env_or("MAX_DAILY_REVERTS", "3")
                 .parse()
                 .context("Invalid MAX_DAILY_REVERTS")?,
+            max_signal_age_blocks: env_or("MAX_SIGNAL_AGE_BLOCKS", "2")
+                .parse()
+                .context("Invalid MAX_SIGNAL_AGE_BLOCKS")?,
+            prior_win_rate: env_or("PRIOR_WIN_RATE", "0.05")
+                .parse()
+                .context("Invalid PRIOR_WIN_RATE")?,
             scale_out_target_inr: env_or("SCALE_OUT_TARGET_INR", "1500.0")
                 .parse()
                 .context("Invalid SCALE_OUT_TARGET_INR")?,
