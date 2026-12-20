@@ -176,6 +176,11 @@ pub async fn run_simulator(
                 }
                 Err(e) => {
                     warn!("Simulator failed to fetch gas price: {e}");
+                    emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimFailed {
+                        block_number: signal.block_number,
+                        symbol: signal.pair.symbol.clone(),
+                        reason: "GAS_PRICE_RPC_ERROR",
+                    });
                     continue;
                 }
             }
@@ -210,12 +215,22 @@ pub async fn run_simulator(
                             cached_eth_inr = (signal.block_number, eth_usd * cfg.usd_inr_rate);
                         } else {
                             warn!(raw, updated_at, ref_secs, "Chainlink ETH/USD stale or invalid; skipping");
+                            emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimFailed {
+                                block_number: signal.block_number,
+                                symbol: signal.pair.symbol.clone(),
+                                reason: "CHAINLINK_STALE_OR_INVALID",
+                            });
                             continue;
                         }
                     }
                     Err(e) => {
                         if cached_eth_inr.0 == 0 || signal.block_number >= cached_eth_inr.0 + 500 {
                             warn!("Chainlink ETH/USD read failed and cache expired/missing: {e}");
+                            emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimFailed {
+                                block_number: signal.block_number,
+                                symbol: signal.pair.symbol.clone(),
+                                reason: "CHAINLINK_RPC_ERROR",
+                            });
                             continue;
                         }
                     }
@@ -249,6 +264,11 @@ pub async fn run_simulator(
                         dir = signal.direction_label,
                         "Simulator eth_estimateGas reverted (rejected): {e}"
                     );
+                    emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimFailed {
+                        block_number: signal.block_number,
+                        symbol: signal.pair.symbol.clone(),
+                        reason: "ESTIMATE_GAS_REVERTED",
+                    });
                     continue;
                 }
             }
@@ -262,11 +282,21 @@ pub async fn run_simulator(
                 Ok(v) => v,
                 Err(_) => {
                     warn!("GasPriceOracle getL1Fee overflowed u128; skipping trade");
+                    emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimFailed {
+                        block_number: signal.block_number,
+                        symbol: signal.pair.symbol.clone(),
+                        reason: "L1_ORACLE_OVERFLOW",
+                    });
                     continue;
                 }
             },
             Err(e) => {
                 warn!(block = signal.block_number, "GasPriceOracle getL1Fee failed (no silent zero): {e}");
+                emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimFailed {
+                    block_number: signal.block_number,
+                    symbol: signal.pair.symbol.clone(),
+                    reason: "L1_ORACLE_RPC_ERROR",
+                });
                 continue;
             }
         };

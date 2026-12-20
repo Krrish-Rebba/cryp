@@ -2,6 +2,7 @@ use anyhow::Result;
 use shared::config::SystemConfig;
 use shared::ledger::VirtualLedger;
 use shared::types::{ArbitrageSignal, PipelineTelemetryEvent, SimulatedTrade, TelemetryCounters};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -21,6 +22,8 @@ struct PercentileStats {
 struct LatencyTelemetryAggregator {
     blocks_scanned_realtime: u64,
     blocks_scanned_recovery: u64,
+    unique_blocks_ok: HashSet<u64>,
+    block_scan_failures: u64,
     ws_rx_to_consume_us: Vec<u64>,
     consume_to_scan_start_us: Vec<u64>,
     rpc_quote_us: Vec<u64>,
@@ -35,6 +38,8 @@ struct LatencyTelemetryAggregator {
     stale_signals: u64,
     simulated_total: u64,
     simulated_approved: u64,
+    sim_failures: u64,
+    sim_failure_reasons: BTreeMap<&'static str, u64>,
     block_gaps: u64,
     unrecovered_blocks: u64,
     duplicate_headers: u64,
@@ -48,6 +53,7 @@ impl LatencyTelemetryAggregator {
     fn record(&mut self, ev: PipelineTelemetryEvent) -> bool {
         match ev {
             PipelineTelemetryEvent::BlockScanned {
+                block_number,
                 is_recovery,
                 ws_rx_to_consume_us,
                 consume_to_scan_start_us,
@@ -63,6 +69,7 @@ impl LatencyTelemetryAggregator {
                 } else {
                     self.blocks_scanned_realtime += 1;
                 }
+                self.unique_blocks_ok.insert(block_number);
                 self.raw_candidates += raw_candidates as u64;
                 if let Some(ws_us) = ws_rx_to_consume_us {
                     Self::push_capped(&mut self.ws_rx_to_consume_us, ws_us);
@@ -114,6 +121,15 @@ impl LatencyTelemetryAggregator {
             }
             PipelineTelemetryEvent::SignalStale { .. } => {
                 self.stale_signals += 1;
+                false
+            }
+            PipelineTelemetryEvent::SignalSimFailed { reason, .. } => {
+                self.sim_failures += 1;
+                *self.sim_failure_reasons.entry(reason).or_insert(0) += 1;
+                false
+            }
+            PipelineTelemetryEvent::BlockScanFailed { .. } => {
+                self.block_scan_failures += 1;
                 false
             }
             PipelineTelemetryEvent::SignalSimulated {
@@ -237,8 +253,11 @@ async fn main() -> Result<()> {
         while let Some(ev) = telem_rx.recv().await {
             if agg.record(ev) {
                 info!(
+                    ws_headers_rx = telem_counters.ws_headers_received.load(Ordering::Relaxed),
                     realtime_blocks = agg.blocks_scanned_realtime,
                     recovered_blocks = agg.blocks_scanned_recovery,
+                    unique_blocks_ok = agg.unique_blocks_ok.len(),
+                    scan_failures = agg.block_scan_failures,
                     gaps = agg.block_gaps,
                     unrecovered_blocks = agg.unrecovered_blocks,
                     dups = agg.duplicate_headers,
@@ -249,6 +268,8 @@ async fn main() -> Result<()> {
                     stale = agg.stale_signals,
                     sim_total = agg.simulated_total,
                     sim_ok = agg.simulated_approved,
+                    sim_fail = agg.sim_failures,
+                    sim_fail_reasons = ?agg.sim_failure_reasons,
                     sig_q_max = agg.max_signal_queue_depth,
                     sig_backpressure = agg.signal_backpressure_events,
                     telem_attempted = telem_counters.attempted.load(Ordering::Relaxed),
@@ -258,6 +279,7 @@ async fn main() -> Result<()> {
                     cpu_prefilter = %LatencyTelemetryAggregator::fmt_stats(&agg.prefilter_us),
                     rpc_quote = %LatencyTelemetryAggregator::fmt_stats(&agg.rpc_quote_us),
                     rate_sleep = %LatencyTelemetryAggregator::fmt_stats(&agg.rate_limit_sleep_us),
+                    sig_q_wait = %LatencyTelemetryAggregator::fmt_stats(&agg.signal_queue_wait_us),
                     sim = %LatencyTelemetryAggregator::fmt_stats(&agg.sim_us),
                     total_ws = %LatencyTelemetryAggregator::fmt_stats(&agg.total_header_to_sim_us),
                     "Pipeline integrity & stage latency telemetry"

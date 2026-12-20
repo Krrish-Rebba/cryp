@@ -555,6 +555,9 @@ async fn run_ws_monitor(
 
     let recv_handle = tokio::spawn(async move {
         while let Ok(header) = sub.recv().await {
+            if let Some(t) = &telem_clone {
+                t.1.ws_headers_received.fetch_add(1, Ordering::Relaxed);
+            }
             let ev = BlockHeaderEvent {
                 block_number: header.number,
                 provider_timestamp_secs: Some(header.timestamp),
@@ -690,7 +693,13 @@ async fn run_ws_monitor(
                             );
                         }
                     }
-                    Err(e) => error!(block = ev.block_number, "Monitor block scan error: {e:#}"),
+                    Err(e) => {
+                        error!(block = ev.block_number, "Monitor block scan error: {e:#}");
+                        emit_telemetry(telemetry, PipelineTelemetryEvent::BlockScanFailed {
+                            block_number: ev.block_number,
+                            is_recovery: false,
+                        });
+                    }
                 }
             }
         }

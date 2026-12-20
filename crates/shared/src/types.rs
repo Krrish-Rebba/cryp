@@ -91,6 +91,15 @@ pub enum PipelineTelemetryEvent {
         latest_block: u64,
         reason: &'static str,
     },
+    SignalSimFailed {
+        block_number: u64,
+        symbol: String,
+        reason: &'static str,
+    },
+    BlockScanFailed {
+        block_number: u64,
+        is_recovery: bool,
+    },
     SignalSimulated {
         block_number: u64,
         symbol: String,
@@ -109,6 +118,7 @@ pub struct TelemetryCounters {
     pub attempted: AtomicU64,
     pub delivered: AtomicU64,
     pub dropped: AtomicU64,
+    pub ws_headers_received: AtomicU64,
 }
 
 impl TelemetryCounters {
