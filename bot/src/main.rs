@@ -4,7 +4,7 @@ use shared::ledger::VirtualLedger;
 use shared::types::{
     ArbitrageSignal, PipelineTelemetryEvent, ScanMode, SimulatedTrade, TelemetryCounters,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -26,7 +26,8 @@ struct LatencyTelemetryAggregator {
     blocks_scanned_recovery: u64,
     exact_block_scans_ok: u64,
     latest_state_scans_ok: u64,
-    unique_exact_blocks_ok: HashSet<u64>,
+    unique_exact_blocks_ok: BTreeSet<u64>,
+    unique_exact_blocks_ok_total: u64,
     block_scan_failures: u64,
     coalesced_headers: u64,
     ws_rx_to_consume_us: Vec<u64>,
@@ -34,6 +35,8 @@ struct LatencyTelemetryAggregator {
     rpc_quote_us: Vec<u64>,
     rate_limit_sleep_us: Vec<u64>,
     semaphore_wait_us: Vec<u64>,
+    realtime_semaphore_wait_us: Vec<u64>,
+    recovery_semaphore_wait_us: Vec<u64>,
     leg1_batch_wall_us: Vec<u64>,
     leg2_batch_wall_us: Vec<u64>,
     total_scan_wall_us: Vec<u64>,
@@ -61,16 +64,16 @@ struct LatencyTelemetryAggregator {
     duplicate_headers: u64,
     out_of_order_headers: u64,
     overflow_dropped_headers: u64,
-    overflow_dropped_blocks: HashSet<u64>,
-    recovery_enqueued_blocks: HashSet<u64>,
-    recovery_queue_dropped_blocks: HashSet<u64>,
+    overflow_dropped_blocks: BTreeSet<u64>,
+    recovery_enqueued_blocks: BTreeSet<u64>,
+    recovery_queue_dropped_blocks: BTreeSet<u64>,
     recovery_queued: usize,
     recovery_in_flight: usize,
     recovery_backlog_total: usize,
-    recovery_attempted_blocks: HashSet<u64>,
-    recovery_succeeded_blocks: HashSet<u64>,
-    recovery_failed_blocks: HashSet<u64>,
-    permanently_unrecovered_blocks: HashSet<u64>,
+    recovery_attempted_blocks: BTreeSet<u64>,
+    recovery_succeeded_blocks: BTreeSet<u64>,
+    recovery_failed_blocks: BTreeSet<u64>,
+    permanently_unrecovered_blocks: BTreeSet<u64>,
     rpc_errors: u64,
     rpc_429_errors: u64,
     rpc_retries: u64,
@@ -116,7 +119,9 @@ impl LatencyTelemetryAggregator {
                 match scan_mode {
                     ScanMode::ExactBlock => {
                         self.exact_block_scans_ok += 1;
-                        self.unique_exact_blocks_ok.insert(block_number);
+                        if Self::insert_bounded(&mut self.unique_exact_blocks_ok, block_number) {
+                            self.unique_exact_blocks_ok_total += 1;
+                        }
                         self.recovery_queue_dropped_blocks.remove(&block_number);
                         self.permanently_unrecovered_blocks.remove(&block_number);
                     }
@@ -139,6 +144,11 @@ impl LatencyTelemetryAggregator {
                 Self::push_capped(&mut self.rpc_quote_us, rpc_quote_us);
                 Self::push_capped(&mut self.rate_limit_sleep_us, rate_limit_sleep_us);
                 Self::push_capped(&mut self.semaphore_wait_us, semaphore_wait_us);
+                if is_recovery {
+                    Self::push_capped(&mut self.recovery_semaphore_wait_us, semaphore_wait_us);
+                } else {
+                    Self::push_capped(&mut self.realtime_semaphore_wait_us, semaphore_wait_us);
+                }
                 Self::push_capped(&mut self.leg1_batch_wall_us, leg1_batch_wall_us);
                 Self::push_capped(&mut self.leg2_batch_wall_us, leg2_batch_wall_us);
                 Self::push_capped(&mut self.total_scan_wall_us, total_scan_wall_us);
@@ -174,7 +184,7 @@ impl LatencyTelemetryAggregator {
                             if !self.unique_exact_blocks_ok.contains(&blk)
                                 && !self.recovery_succeeded_blocks.contains(&blk)
                             {
-                                self.permanently_unrecovered_blocks.insert(blk);
+                                Self::insert_bounded(&mut self.permanently_unrecovered_blocks, blk);
                             }
                         }
                     }
@@ -182,15 +192,15 @@ impl LatencyTelemetryAggregator {
                     "OUT_OF_ORDER_HEADER" => self.out_of_order_headers += 1,
                     "QUEUE_OVERFLOW_DROPPED" => {
                         self.overflow_dropped_headers += missing_count;
-                        self.overflow_dropped_blocks.insert(block_number);
+                        Self::insert_bounded(&mut self.overflow_dropped_blocks, block_number);
                     }
                     "RECOVERY_FAILED" => {
-                        self.recovery_attempted_blocks.insert(block_number);
+                        Self::insert_bounded(&mut self.recovery_attempted_blocks, block_number);
                         if !self.recovery_succeeded_blocks.contains(&block_number)
                             && !self.unique_exact_blocks_ok.contains(&block_number)
                         {
-                            self.recovery_failed_blocks.insert(block_number);
-                            self.permanently_unrecovered_blocks.insert(block_number);
+                            Self::insert_bounded(&mut self.recovery_failed_blocks, block_number);
+                            Self::insert_bounded(&mut self.permanently_unrecovered_blocks, block_number);
                         }
                     }
                     _ => {}
@@ -201,17 +211,17 @@ impl LatencyTelemetryAggregator {
                 block_number,
                 succeeded,
             } => {
-                self.recovery_attempted_blocks.insert(block_number);
+                Self::insert_bounded(&mut self.recovery_attempted_blocks, block_number);
                 if succeeded {
-                    self.recovery_succeeded_blocks.insert(block_number);
+                    Self::insert_bounded(&mut self.recovery_succeeded_blocks, block_number);
                     self.recovery_failed_blocks.remove(&block_number);
                     self.recovery_queue_dropped_blocks.remove(&block_number);
                     self.permanently_unrecovered_blocks.remove(&block_number);
                 } else if !self.recovery_succeeded_blocks.contains(&block_number)
                     && !self.unique_exact_blocks_ok.contains(&block_number)
                 {
-                    self.recovery_failed_blocks.insert(block_number);
-                    self.permanently_unrecovered_blocks.insert(block_number);
+                    Self::insert_bounded(&mut self.recovery_failed_blocks, block_number);
+                    Self::insert_bounded(&mut self.permanently_unrecovered_blocks, block_number);
                 }
                 let total = self.blocks_scanned_realtime + self.blocks_scanned_recovery;
                 total > 0 && total % 20 == 0
@@ -224,14 +234,14 @@ impl LatencyTelemetryAggregator {
                 backlog_total,
             } => {
                 if let Some(blk) = enqueued_block {
-                    self.recovery_enqueued_blocks.insert(blk);
+                    Self::insert_bounded(&mut self.recovery_enqueued_blocks, blk);
                 }
                 if let Some(blk) = dropped_block {
-                    self.recovery_queue_dropped_blocks.insert(blk);
+                    Self::insert_bounded(&mut self.recovery_queue_dropped_blocks, blk);
                     if !self.unique_exact_blocks_ok.contains(&blk)
                         && !self.recovery_succeeded_blocks.contains(&blk)
                     {
-                        self.permanently_unrecovered_blocks.insert(blk);
+                        Self::insert_bounded(&mut self.permanently_unrecovered_blocks, blk);
                     }
                 }
                 self.recovery_queued = queued;
@@ -305,6 +315,22 @@ impl LatencyTelemetryAggregator {
                 false
             }
         }
+    }
+
+    fn insert_bounded(set: &mut BTreeSet<u64>, blk: u64) -> bool {
+        Self::insert_bounded_cap(set, blk, 20_000)
+    }
+
+    fn insert_bounded_cap(set: &mut BTreeSet<u64>, blk: u64, max_retain: usize) -> bool {
+        let inserted = set.insert(blk);
+        while set.len() > max_retain {
+            if let Some(&oldest) = set.iter().next() {
+                set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        inserted
     }
 
     fn push_capped(buf: &mut Vec<u64>, val: u64) {
@@ -417,6 +443,7 @@ async fn main() -> Result<()> {
                     exact_scans_ok = agg.exact_block_scans_ok,
                     latest_scans_ok = agg.latest_state_scans_ok,
                     unique_exact_blocks_ok = agg.unique_exact_blocks_ok.len(),
+                    unique_exact_blocks_ok_total = agg.unique_exact_blocks_ok_total,
                     scan_failures = agg.block_scan_failures,
                     gaps = agg.block_gaps,
                     recovery_enqueued_blocks = agg.recovery_enqueued_blocks.len(),
@@ -459,6 +486,8 @@ async fn main() -> Result<()> {
                     rpc_quote = %LatencyTelemetryAggregator::fmt_stats(&agg.rpc_quote_us),
                     rate_sleep = %LatencyTelemetryAggregator::fmt_stats(&agg.rate_limit_sleep_us),
                     sem_wait = %LatencyTelemetryAggregator::fmt_stats(&agg.semaphore_wait_us),
+                    rt_sem_wait = %LatencyTelemetryAggregator::fmt_stats(&agg.realtime_semaphore_wait_us),
+                    rec_sem_wait = %LatencyTelemetryAggregator::fmt_stats(&agg.recovery_semaphore_wait_us),
                     leg1_wall = %LatencyTelemetryAggregator::fmt_stats(&agg.leg1_batch_wall_us),
                     leg2_wall = %LatencyTelemetryAggregator::fmt_stats(&agg.leg2_batch_wall_us),
                     scan_wall = %LatencyTelemetryAggregator::fmt_stats(&agg.total_scan_wall_us),
@@ -697,7 +726,7 @@ mod tests {
         assert_eq!(agg.recovery_attempted_blocks.len(), 2);
         assert_eq!(agg.recovery_succeeded_blocks.len(), 1);
         assert_eq!(agg.recovery_failed_blocks.len(), 1);
-        assert_eq!(agg.permanently_unrecovered_blocks, HashSet::from([202]));
+        assert_eq!(agg.permanently_unrecovered_blocks, BTreeSet::from([202]));
     }
 
     #[test]
@@ -739,9 +768,9 @@ mod tests {
         partial.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 401, succeeded: true });
         partial.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 402, succeeded: false });
         assert_eq!(partial.coalesced_headers, 2);
-        assert_eq!(partial.recovery_succeeded_blocks, HashSet::from([401]));
-        assert_eq!(partial.recovery_failed_blocks, HashSet::from([402]));
-        assert_eq!(partial.permanently_unrecovered_blocks, HashSet::from([402]));
+        assert_eq!(partial.recovery_succeeded_blocks, BTreeSet::from([401]));
+        assert_eq!(partial.recovery_failed_blocks, BTreeSet::from([402]));
+        assert_eq!(partial.permanently_unrecovered_blocks, BTreeSet::from([402]));
     }
 
     #[test]
@@ -792,11 +821,11 @@ mod tests {
 
         assert_eq!(agg.overflow_dropped_headers, 2);
         assert_eq!(agg.coalesced_headers, 1);
-        assert_eq!(agg.recovery_attempted_blocks, HashSet::from([503, 504, 505]));
-        assert_eq!(agg.recovery_succeeded_blocks, HashSet::from([503, 504]));
-        assert_eq!(agg.recovery_failed_blocks, HashSet::from([505]));
+        assert_eq!(agg.recovery_attempted_blocks, BTreeSet::from([503, 504, 505]));
+        assert_eq!(agg.recovery_succeeded_blocks, BTreeSet::from([503, 504]));
+        assert_eq!(agg.recovery_failed_blocks, BTreeSet::from([505]));
         // Exact once: 501, 502 (beyond cap) + 505 (recovery failed); 503 & 504 excluded because recovered
-        assert_eq!(agg.permanently_unrecovered_blocks, HashSet::from([501, 502, 505]));
+        assert_eq!(agg.permanently_unrecovered_blocks, BTreeSet::from([501, 502, 505]));
         assert_eq!(agg.rpc_errors, 2);
         assert_eq!(agg.rpc_429_errors, 1);
         assert_eq!(agg.rpc_retries, 1);
@@ -892,8 +921,8 @@ mod tests {
             in_flight: 1,
             backlog_total: 2,
         });
-        assert_eq!(agg.recovery_enqueued_blocks, HashSet::from([900]));
-        assert_eq!(agg.recovery_queue_dropped_blocks, HashSet::from([901]));
+        assert_eq!(agg.recovery_enqueued_blocks, BTreeSet::from([900]));
+        assert_eq!(agg.recovery_queue_dropped_blocks, BTreeSet::from([901]));
         assert_eq!(agg.recovery_queued, 1);
         assert_eq!(agg.recovery_in_flight, 1);
         assert_eq!(agg.recovery_backlog_total, 2);
@@ -937,17 +966,17 @@ mod tests {
             in_flight: 1,
             backlog_total: 257,
         });
-        assert_eq!(agg.recovery_queue_dropped_blocks, HashSet::from([800, 801, 802]));
+        assert_eq!(agg.recovery_queue_dropped_blocks, BTreeSet::from([800, 801, 802]));
         assert_eq!(agg.recovery_failed_blocks.len(), 0);
-        assert_eq!(agg.permanently_unrecovered_blocks, HashSet::from([800, 801, 802]));
+        assert_eq!(agg.permanently_unrecovered_blocks, BTreeSet::from([800, 801, 802]));
 
         // 2. 800 subsequently recovered -> removed from dropped & permanently unrecovered
         agg.record(PipelineTelemetryEvent::RecoveryOutcome {
             block_number: 800,
             succeeded: true,
         });
-        assert_eq!(agg.recovery_queue_dropped_blocks, HashSet::from([801, 802]));
-        assert_eq!(agg.permanently_unrecovered_blocks, HashSet::from([801, 802]));
+        assert_eq!(agg.recovery_queue_dropped_blocks, BTreeSet::from([801, 802]));
+        assert_eq!(agg.permanently_unrecovered_blocks, BTreeSet::from([801, 802]));
 
         // 3. 801 subsequently exact-scanned -> removed from dropped & permanently unrecovered
         agg.record(PipelineTelemetryEvent::BlockScanned {
@@ -976,7 +1005,7 @@ mod tests {
             prefiltered_candidates: 0,
             best_spread_bps: -1.0,
         });
-        assert_eq!(agg.recovery_queue_dropped_blocks, HashSet::from([802]));
-        assert_eq!(agg.permanently_unrecovered_blocks, HashSet::from([802]));
+        assert_eq!(agg.recovery_queue_dropped_blocks, BTreeSet::from([802]));
+        assert_eq!(agg.permanently_unrecovered_blocks, BTreeSet::from([802]));
     }
 }

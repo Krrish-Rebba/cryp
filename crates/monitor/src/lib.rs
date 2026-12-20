@@ -1993,6 +1993,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_recovery_coordinator_realtime_while_in_flight() {
+        // Documents intended behavior: we do NOT cancel an already in-flight RPC when realtime
+        // finishes the same block; both are exact-block pinned, and finish_work cleanly clears
+        // in_flight while keeping the block in scanned without state corruption.
+        let coord = RecoveryCoordinator::new(16);
+        let (tx, mut rx) = mpsc::channel::<u64>(8);
+
+        assert!(coord.try_enqueue(777, &tx, None).await);
+        assert_eq!(rx.recv().await.unwrap(), 777);
+        assert!(coord.try_start_work(777, None).await);
+
+        // Realtime completes block 777 while recovery is already in flight
+        coord.mark_realtime_scanned(777).await;
+        {
+            let st = coord.state.lock().await;
+            assert!(st.in_flight.contains(&777));
+            assert!(st.scanned.contains(&777));
+        }
+
+        // In-flight recovery finishes (whether ok or err) -> in_flight cleared, scanned preserved
+        coord.finish_work(777, false, None).await;
+        let st = coord.state.lock().await;
+        assert!(!st.in_flight.contains(&777));
+        assert!(st.scanned.contains(&777));
+    }
+
+    #[tokio::test]
     async fn test_global_rpc_scheduler_shared_concurrency_and_pacing() {
         let scheduler = Arc::new(GlobalRpcScheduler::new(2, 40));
         let in_flight = Arc::new(AtomicU64::new(0));
