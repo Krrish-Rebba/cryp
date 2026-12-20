@@ -17,7 +17,7 @@ const AAVE_V3_DATA_PROVIDER_BASE: &str = "0x2d8A3C5677189723C4cB8873CfC9c8976FDF
 const BALANCER_V2_VAULT_BASE: &str = "0xBA12222222228d8Ba445958a75a0704d566BF2C8";
 const BASE_GAS_PRICE_ORACLE: &str = "0x420000000000000000000000000000000000000F";
 const LOG_CHUNK_BLOCKS: u64 = 100;
-const CURRENT_SCHEMA_VERSION: i32 = 3;
+const CURRENT_SCHEMA_VERSION: i32 = 4;
 
 sol! {
     #[sol(rpc)]
@@ -261,6 +261,26 @@ fn resolve_l1_fee_accounting(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoricalLookupFailure {
+    ConfirmedArchivePruned,
+    UnknownCause,
+}
+
+fn classify_historical_rpc_error(err_msg: &str) -> HistoricalLookupFailure {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("missing trie node")
+        || lower.contains("state has been pruned")
+        || lower.contains("historical state is not available")
+        || lower.contains("state not available")
+        || lower.contains("old data not available")
+    {
+        HistoricalLookupFailure::ConfirmedArchivePruned
+    } else {
+        HistoricalLookupFailure::UnknownCause
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AaveReserveParamResolution {
     historical_liquidation_bonus_bps: Option<i64>,
@@ -269,12 +289,14 @@ struct AaveReserveParamResolution {
     reserve_params_status: &'static str,
 }
 
-/// Resolves Aave V3 reserve parameters while strictly preserving the distinction between
-/// historical block state (`HISTORICAL_VERIFIED`), archive-pruned latest fallback
-/// (`PRUNED_LATEST_ONLY`), and complete unavailability (`UNAVAILABLE`).
+/// Resolves Aave V3 reserve parameters while strictly preserving the distinction between:
+/// - `HISTORICAL_VERIFIED`: historical block call succeeded
+/// - `PRUNED_LATEST_ONLY`: historical RPC error positively identified archive pruning, latest succeeded
+/// - `HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE`: historical RPC failed for unknown/transient cause, latest succeeded
+/// - `UNAVAILABLE`: neither historical nor latest lookup succeeded
 fn resolve_aave_reserve_params(
     blk_num: u64,
-    historical_result: Result<i64, ()>,
+    historical_result: Result<i64, HistoricalLookupFailure>,
     latest_fallback_result: Option<Result<i64, ()>>,
 ) -> AaveReserveParamResolution {
     match historical_result {
@@ -284,12 +306,26 @@ fn resolve_aave_reserve_params(
             reserve_params_block: Some(blk_num as i64),
             reserve_params_status: "HISTORICAL_VERIFIED",
         },
-        Err(()) => match latest_fallback_result {
+        Err(HistoricalLookupFailure::ConfirmedArchivePruned) => match latest_fallback_result {
             Some(Ok(b)) => AaveReserveParamResolution {
                 historical_liquidation_bonus_bps: None,
                 latest_fallback_bonus_bps: Some(b),
                 reserve_params_block: None,
                 reserve_params_status: "PRUNED_LATEST_ONLY",
+            },
+            _ => AaveReserveParamResolution {
+                historical_liquidation_bonus_bps: None,
+                latest_fallback_bonus_bps: None,
+                reserve_params_block: None,
+                reserve_params_status: "UNAVAILABLE",
+            },
+        },
+        Err(HistoricalLookupFailure::UnknownCause) => match latest_fallback_result {
+            Some(Ok(b)) => AaveReserveParamResolution {
+                historical_liquidation_bonus_bps: None,
+                latest_fallback_bonus_bps: Some(b),
+                reserve_params_block: None,
+                reserve_params_status: "HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE",
             },
             _ => AaveReserveParamResolution {
                 historical_liquidation_bonus_bps: None,
@@ -305,19 +341,25 @@ fn resolve_aave_reserve_params(
 ///
 /// Overall run `COMPLETE` reflects log/receipt/block/L1+L2-fee/oracle completeness;
 /// Aave historical parameter completeness is tracked separately here so archive-pruned
-/// fallback (`PRUNED_LATEST_ONLY`) is never misclassified as `HISTORICAL_VERIFIED` or as an
-/// unexplained generic `rpc_errors` failure.
+/// or failed historical lookups are never misclassified as `HISTORICAL_VERIFIED`.
 fn compute_aave_param_completeness(
     hist_verified: u64,
-    pruned_latest_only: u64,
+    lookup_failed_latest: u64,
+    confirmed_pruned_latest: u64,
     unavailable: u64,
 ) -> &'static str {
-    if hist_verified == 0 && pruned_latest_only == 0 && unavailable == 0 {
+    if hist_verified == 0
+        && lookup_failed_latest == 0
+        && confirmed_pruned_latest == 0
+        && unavailable == 0
+    {
         "NO_LIQUIDATIONS_OBSERVED"
     } else if unavailable > 0 {
         "INCOMPLETE_UNAVAILABLE"
-    } else if pruned_latest_only > 0 {
-        "PARTIAL_PRUNED_LATEST_ONLY"
+    } else if lookup_failed_latest > 0 {
+        "PARTIAL_HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE"
+    } else if confirmed_pruned_latest > 0 {
+        "PARTIAL_CONFIRMED_ARCHIVE_PRUNED"
     } else {
         "HISTORICALLY_COMPLETE"
     }
@@ -551,7 +593,7 @@ fn init_db(db_path: &str) -> Result<Connection> {
                     CASE WHEN reserve_params_source = 'HISTORICAL_BLOCK' THEN block_number ELSE NULL END,
                     CASE
                         WHEN reserve_params_source = 'HISTORICAL_BLOCK' THEN 'HISTORICAL_VERIFIED'
-                        WHEN reserve_params_source = 'LATEST_FALLBACK' THEN 'PRUNED_LATEST_ONLY'
+                        WHEN reserve_params_source = 'LATEST_FALLBACK' THEN 'HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE'
                         ELSE 'UNAVAILABLE'
                     END,
                     liquidator, receive_atoken
@@ -577,6 +619,7 @@ fn init_db(db_path: &str) -> Result<Connection> {
                     rpc_errors INTEGER NOT NULL DEFAULT 0,
                     skipped_txs INTEGER NOT NULL DEFAULT 0,
                     aave_pruned_fallback_count INTEGER NOT NULL DEFAULT 0,
+                    aave_lookup_failed_latest_count INTEGER NOT NULL DEFAULT 0,
                     aave_param_unavailable_count INTEGER NOT NULL DEFAULT 0,
                     aave_param_completeness TEXT NOT NULL DEFAULT 'NO_LIQUIDATIONS_OBSERVED'
                 );",
@@ -590,6 +633,7 @@ fn init_db(db_path: &str) -> Result<Connection> {
                 ("incomplete_fee_txs", "INTEGER NOT NULL DEFAULT 0"),
                 ("l1_oracle_errors", "INTEGER NOT NULL DEFAULT 0"),
                 ("aave_pruned_fallback_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("aave_lookup_failed_latest_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("aave_param_unavailable_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("aave_param_completeness", "TEXT NOT NULL DEFAULT 'NO_LIQUIDATIONS_OBSERVED'"),
             ];
@@ -761,6 +805,7 @@ async fn main() -> Result<()> {
     let mut skipped_txs = 0_u64;
     let mut aave_hist_verified = 0_u64;
     let mut aave_pruned_fallback = 0_u64;
+    let mut aave_lookup_failed_latest = 0_u64;
     let mut aave_param_unavailable = 0_u64;
 
     let mut cur = from_block;
@@ -1118,14 +1163,17 @@ async fn main() -> Result<()> {
         )?;
 
         for (col, debt, repay, seized, liquidator, rec_a) in liq_records {
-            let historical_res: Result<i64, ()> = match data_provider
+            let historical_res: Result<i64, HistoricalLookupFailure> = match data_provider
                 .getReserveConfigurationData(col)
                 .block(BlockId::number(blk_num))
                 .call()
                 .await
             {
-                Ok(cfg_res) => cfg_res.liquidationBonus.try_into().map_err(|_| ()),
-                Err(_) => Err(()),
+                Ok(cfg_res) => cfg_res
+                    .liquidationBonus
+                    .try_into()
+                    .map_err(|_| HistoricalLookupFailure::UnknownCause),
+                Err(e) => Err(classify_historical_rpc_error(&e.to_string())),
             };
             let latest_res: Option<Result<i64, ()>> = if historical_res.is_err() {
                 Some(
@@ -1141,6 +1189,7 @@ async fn main() -> Result<()> {
             match aave_res.reserve_params_status {
                 "HISTORICAL_VERIFIED" => aave_hist_verified += 1,
                 "PRUNED_LATEST_ONLY" => aave_pruned_fallback += 1,
+                "HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE" => aave_lookup_failed_latest += 1,
                 _ => aave_param_unavailable += 1,
             }
 
@@ -1216,6 +1265,7 @@ async fn main() -> Result<()> {
 
     let aave_param_completeness = compute_aave_param_completeness(
         aave_hist_verified,
+        aave_lookup_failed_latest,
         aave_pruned_fallback,
         aave_param_unavailable,
     );
@@ -1225,8 +1275,9 @@ async fn main() -> Result<()> {
             started_utc, from_block, to_block, completeness_status,
             failed_log_ranges, failed_receipt_lookups, missing_blocks,
             incomplete_fee_txs, l1_oracle_errors, rpc_errors, skipped_txs,
-            aave_pruned_fallback_count, aave_param_unavailable_count, aave_param_completeness
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            aave_pruned_fallback_count, aave_lookup_failed_latest_count,
+            aave_param_unavailable_count, aave_param_completeness
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             started_utc,
             from_block as i64,
@@ -1240,6 +1291,7 @@ async fn main() -> Result<()> {
             rpc_errors as i64,
             skipped_txs as i64,
             aave_pruned_fallback as i64,
+            aave_lookup_failed_latest as i64,
             aave_param_unavailable as i64,
             aave_param_completeness,
         ],
@@ -1247,11 +1299,11 @@ async fn main() -> Result<()> {
 
     println!("\n=== PHASE 0.2.2 MEV & LIQUIDATION EVIDENCE SUMMARY ===");
     println!("Completeness Status  : {completeness}");
-    println!("Aave Param Status    : {aave_param_completeness} (historical_verified={aave_hist_verified}, pruned_latest_only={aave_pruned_fallback}, unavailable={aave_param_unavailable})");
+    println!("Aave Param Status    : {aave_param_completeness} (historical_verified={aave_hist_verified}, lookup_failed_latest={aave_lookup_failed_latest}, confirmed_pruned_latest={aave_pruned_fallback}, unavailable={aave_param_unavailable})");
     if completeness == "INCOMPLETE" {
         println!("WARNING              : Partial observations only — conclusions suppressed due to RPC/block errors.");
     }
-    if aave_pruned_fallback > 0 || aave_param_unavailable > 0 {
+    if aave_lookup_failed_latest > 0 || aave_pruned_fallback > 0 || aave_param_unavailable > 0 {
         println!("NOTICE               : Aave liquidation reserve parameters are NOT historically complete ({aave_param_completeness}).");
     }
     println!("Observation Period   : blocks {from_block}..{to_block}");
@@ -1451,7 +1503,7 @@ mod tests {
                 .unwrap();
             assert_eq!(hist, None);
             assert_eq!(latest, Some(10500));
-            assert_eq!(status, "PRUNED_LATEST_ONLY");
+            assert_eq!(status, "HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE");
         }
 
         // Rerun migration to verify idempotency and zero record duplication
@@ -1766,31 +1818,73 @@ mod tests {
 
     #[test]
     fn test_aave_historical_param_completeness_cases() {
-        // Historical success -> HISTORICAL_VERIFIED
+        // Error classification: only explicit archive-pruned errors count as ConfirmedArchivePruned
+        assert_eq!(
+            classify_historical_rpc_error("execution error: missing trie node 0xabc"),
+            HistoricalLookupFailure::ConfirmedArchivePruned
+        );
+        assert_eq!(
+            classify_historical_rpc_error("429 Too Many Requests / timeout"),
+            HistoricalLookupFailure::UnknownCause
+        );
+
+        // 1. Historical success -> HISTORICAL_VERIFIED
         let h = resolve_aave_reserve_params(71_000_000, Ok(10500), None);
         assert_eq!(h.reserve_params_status, "HISTORICAL_VERIFIED");
         assert_eq!(h.historical_liquidation_bonus_bps, Some(10500));
         assert_eq!(h.latest_fallback_bonus_bps, None);
         assert_eq!(h.reserve_params_block, Some(71_000_000));
-        assert_eq!(compute_aave_param_completeness(1, 0, 0), "HISTORICALLY_COMPLETE");
+        assert_eq!(compute_aave_param_completeness(1, 0, 0, 0), "HISTORICALLY_COMPLETE");
 
-        // Archive-pruned latest-only fallback -> PRUNED_LATEST_ONLY (not historical, not rpc_errors)
-        let p = resolve_aave_reserve_params(71_000_000, Err(()), Some(Ok(10500)));
+        // 2. Historical lookup failure (unknown cause) + latest success -> HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE
+        let f = resolve_aave_reserve_params(
+            71_000_000,
+            Err(HistoricalLookupFailure::UnknownCause),
+            Some(Ok(10500)),
+        );
+        assert_eq!(f.reserve_params_status, "HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE");
+        assert_eq!(f.historical_liquidation_bonus_bps, None);
+        assert_eq!(f.latest_fallback_bonus_bps, Some(10500));
+        assert_eq!(f.reserve_params_block, None);
+        assert_eq!(
+            compute_aave_param_completeness(0, 1, 0, 0),
+            "PARTIAL_HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE"
+        );
+
+        // 3. Confirmed archive-pruned error + latest success -> PRUNED_LATEST_ONLY
+        let p = resolve_aave_reserve_params(
+            71_000_000,
+            Err(HistoricalLookupFailure::ConfirmedArchivePruned),
+            Some(Ok(10500)),
+        );
         assert_eq!(p.reserve_params_status, "PRUNED_LATEST_ONLY");
         assert_eq!(p.historical_liquidation_bonus_bps, None);
         assert_eq!(p.latest_fallback_bonus_bps, Some(10500));
         assert_eq!(p.reserve_params_block, None);
-        assert_eq!(compute_aave_param_completeness(0, 1, 0), "PARTIAL_PRUNED_LATEST_ONLY");
+        assert_eq!(
+            compute_aave_param_completeness(0, 0, 1, 0),
+            "PARTIAL_CONFIRMED_ARCHIVE_PRUNED"
+        );
 
-        // Both historical and latest unavailable -> UNAVAILABLE
-        let u = resolve_aave_reserve_params(71_000_000, Err(()), Some(Err(())));
+        // 4. Both lookups unavailable -> UNAVAILABLE
+        let u = resolve_aave_reserve_params(
+            71_000_000,
+            Err(HistoricalLookupFailure::UnknownCause),
+            Some(Err(())),
+        );
         assert_eq!(u.reserve_params_status, "UNAVAILABLE");
         assert_eq!(u.historical_liquidation_bonus_bps, None);
         assert_eq!(u.latest_fallback_bonus_bps, None);
         assert_eq!(u.reserve_params_block, None);
-        assert_eq!(compute_aave_param_completeness(1, 1, 1), "INCOMPLETE_UNAVAILABLE");
+        assert_eq!(
+            compute_aave_param_completeness(1, 1, 1, 1),
+            "INCOMPLETE_UNAVAILABLE"
+        );
 
-        // No liquidations observed
-        assert_eq!(compute_aave_param_completeness(0, 0, 0), "NO_LIQUIDATIONS_OBSERVED");
+        // 5. No liquidations observed
+        assert_eq!(
+            compute_aave_param_completeness(0, 0, 0, 0),
+            "NO_LIQUIDATIONS_OBSERVED"
+        );
     }
 }
