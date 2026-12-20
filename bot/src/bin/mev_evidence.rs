@@ -16,8 +16,28 @@ const AAVE_V3_POOL_BASE: &str = "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5";
 const AAVE_V3_DATA_PROVIDER_BASE: &str = "0x2d8A3C5677189723C4cB8873CfC9c8976FDF38AC";
 const BALANCER_V2_VAULT_BASE: &str = "0xBA12222222228d8Ba445958a75a0704d566BF2C8";
 const BASE_GAS_PRICE_ORACLE: &str = "0x420000000000000000000000000000000000000F";
-const LOG_CHUNK_BLOCKS: u64 = 100;
-const CURRENT_SCHEMA_VERSION: i32 = 5;
+const DEFAULT_LOG_CHUNK_BLOCKS: u64 = 100;
+const MAX_RPC_RETRIES: u32 = 4;
+const RETRY_BASE_DELAY_MS: u64 = 500;
+const CURRENT_SCHEMA_VERSION: i32 = 6;
+
+const BASE_UNISWAP_V2_FACTORY: &str = "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6";
+const BASE_UNISWAP_V3_FACTORY: &str = "0x33128a8fC17869897dcE68Ed026d694621f6FDfD";
+const BASE_AERODROME_V2_FACTORY: &str = "0x420DD381b31aEf6683db6B902084cB0FFECe40Da";
+const BASE_AERODROME_CL_FACTORY: &str = "0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A";
+
+const BASE_REGISTRY_ANCHORS: &[&str] = &[
+    "0x4200000000000000000000000000000000000006", // WETH
+    "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // USDC
+];
+const BASE_REGISTRY_TOKENS: &[&str] = &[
+    "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // USDC
+    "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", // cbBTC
+    "0x940181a94A35A4569E4529A3CDfB74e38FD98631", // AERO
+    "0x0b3e328455c4059EEb9e3f84b5543F74E24e7E1b", // VIRTUAL
+    "0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22", // cbETH
+    "0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA", // USDbC
+];
 
 sol! {
     #[sol(rpc)]
@@ -97,6 +117,26 @@ sol! {
     interface IWETH9Events {
         event Deposit(address indexed dst, uint256 wad);
         event Withdrawal(address indexed src, uint256 wad);
+    }
+
+    #[sol(rpc)]
+    interface IUniswapV2Factory {
+        function getPair(address tokenA, address tokenB) external view returns (address pair);
+    }
+
+    #[sol(rpc)]
+    interface IUniswapV3Factory {
+        function getPool(address tokenA, address tokenB, uint24 fee) external view returns (address pool);
+    }
+
+    #[sol(rpc)]
+    interface IAerodromeV2Factory {
+        function getPool(address tokenA, address tokenB, bool stable) external view returns (address pool);
+    }
+
+    #[sol(rpc)]
+    interface IAerodromeCLFactory {
+        function getPool(address tokenA, address tokenB, int24 tickSpacing) external view returns (address pool);
     }
 }
 
@@ -397,6 +437,47 @@ fn resolve_csv_output_path(
     Ok(path)
 }
 
+fn is_retryable_rpc_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("-32701") || lower.contains("specify an address") {
+        return false;
+    }
+    lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("request limit")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("connection")
+        || lower.contains("reset")
+}
+
+async fn retry_rpc_call<T, E, F, Fut>(mut op: F) -> std::result::Result<T, E>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::IntoFuture<Output = std::result::Result<T, E>>,
+{
+    let mut attempt = 0_u32;
+    loop {
+        match op().await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if attempt >= MAX_RPC_RETRIES || !is_retryable_rpc_error(&e.to_string()) {
+                    return Err(e);
+                }
+                let delay_ms = RETRY_BASE_DELAY_MS.saturating_mul(1_u64 << attempt);
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
 fn parse_arg_str(args: &[String], flag: &str) -> Option<String> {
     args.windows(2)
         .find(|w| w[0] == flag)
@@ -621,7 +702,8 @@ fn init_db(db_path: &str) -> Result<Connection> {
                     aave_pruned_fallback_count INTEGER NOT NULL DEFAULT 0,
                     aave_lookup_failed_latest_count INTEGER NOT NULL DEFAULT 0,
                     aave_param_unavailable_count INTEGER NOT NULL DEFAULT 0,
-                    aave_param_completeness TEXT NOT NULL DEFAULT 'NO_LIQUIDATIONS_OBSERVED'
+                    aave_param_completeness TEXT NOT NULL DEFAULT 'NO_LIQUIDATIONS_OBSERVED',
+                    swap_scope TEXT NOT NULL DEFAULT 'ALL_POOLS_UNCONSTRAINED'
                 );",
             )?;
         } else {
@@ -636,6 +718,7 @@ fn init_db(db_path: &str) -> Result<Connection> {
                 ("aave_lookup_failed_latest_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("aave_param_unavailable_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("aave_param_completeness", "TEXT NOT NULL DEFAULT 'NO_LIQUIDATIONS_OBSERVED'"),
+                ("swap_scope", "TEXT NOT NULL DEFAULT 'ALL_POOLS_UNCONSTRAINED'"),
             ];
             for (col, def) in adds {
                 if !table_has_column(&tx, "collection_runs", col)? {
@@ -674,6 +757,28 @@ fn init_db(db_path: &str) -> Result<Connection> {
                  WHERE aave_pruned_fallback_count > 0
                     OR aave_param_completeness IN ('PARTIAL_PRUNED_LATEST_ONLY', 'PARTIAL_CONFIRMED_ARCHIVE_PRUNED')",
                 [],
+            )?;
+        }
+
+        if !table_exists(&tx, "scan_checkpoints") {
+            tx.execute_batch(
+                "CREATE TABLE scan_checkpoints (
+                    from_block INTEGER NOT NULL,
+                    to_block INTEGER NOT NULL,
+                    swap_scope TEXT NOT NULL,
+                    filter_kind TEXT NOT NULL,
+                    chunk_from INTEGER NOT NULL,
+                    chunk_to INTEGER NOT NULL,
+                    PRIMARY KEY (from_block, to_block, swap_scope, filter_kind, chunk_from, chunk_to)
+                );
+                CREATE TABLE scan_candidates (
+                    from_block INTEGER NOT NULL,
+                    to_block INTEGER NOT NULL,
+                    swap_scope TEXT NOT NULL,
+                    tx_hash TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    PRIMARY KEY (from_block, to_block, swap_scope, tx_hash)
+                );",
             )?;
         }
 
@@ -782,6 +887,16 @@ async fn main() -> Result<()> {
     let out_db = parse_arg_str(&args, "--out-db").unwrap_or_else(|| "mev_evidence.db".to_string());
     let explicit_out_csv = parse_arg_str(&args, "--out-csv");
     let overwrite_csv = args.iter().any(|a| a == "--overwrite-csv");
+    let chunk_blocks = parse_arg_u64(&args, "--chunk-blocks")
+        .unwrap_or(DEFAULT_LOG_CHUNK_BLOCKS)
+        .max(1);
+    let swap_scope_arg = parse_arg_str(&args, "--swap-scope").unwrap_or_else(|| "all".to_string());
+    let use_registry_scope = match swap_scope_arg.as_str() {
+        "all" => false,
+        "registry" => true,
+        other => anyhow::bail!("Unsupported --swap-scope '{other}'. Expected 'all' or 'registry'."),
+    };
+    let resume_run = args.iter().any(|a| a == "--resume");
 
     let url = rpc_url.parse().context("Invalid RPC URL")?;
     let provider = ProviderBuilder::new().on_http(url);
@@ -811,15 +926,124 @@ async fn main() -> Result<()> {
     let data_provider = IAaveProtocolDataProvider::new(aave_data, &provider);
     let oracle = IGasPriceOracle::new(oracle_addr, &provider);
 
+    let mut registry_pools: Vec<Address> = Vec::new();
+    let swap_scope_label = if use_registry_scope {
+        let v2_factory = IUniswapV2Factory::new(Address::from_str(BASE_UNISWAP_V2_FACTORY)?, &provider);
+        let v3_factory = IUniswapV3Factory::new(Address::from_str(BASE_UNISWAP_V3_FACTORY)?, &provider);
+        let aero_v2_factory = IAerodromeV2Factory::new(Address::from_str(BASE_AERODROME_V2_FACTORY)?, &provider);
+        let aero_cl_factory = IAerodromeCLFactory::new(Address::from_str(BASE_AERODROME_CL_FACTORY)?, &provider);
+
+        let mut seen = HashSet::new();
+        for anchor_s in BASE_REGISTRY_ANCHORS {
+            let anchor = Address::from_str(anchor_s)?;
+            for tok_s in BASE_REGISTRY_TOKENS {
+                let tok = Address::from_str(tok_s)?;
+                if anchor == tok {
+                    continue;
+                }
+                if let Ok(p) = retry_rpc_call(|| async { v2_factory.getPair(anchor, tok).call().await }).await {
+                    if p.pair != Address::ZERO && seen.insert(p.pair) {
+                        registry_pools.push(p.pair);
+                    }
+                }
+                for stable in [false, true] {
+                    if let Ok(p) = retry_rpc_call(|| async { aero_v2_factory.getPool(anchor, tok, stable).call().await }).await {
+                        if p.pool != Address::ZERO && seen.insert(p.pool) {
+                            registry_pools.push(p.pool);
+                        }
+                    }
+                }
+                for fee in [100_u32, 500_u32, 3000_u32, 10000_u32] {
+                    let fee_u24: alloy::primitives::Uint<24, 1> = alloy::primitives::Uint::from(fee);
+                    if let Ok(p) = retry_rpc_call(|| async { v3_factory.getPool(anchor, tok, fee_u24).call().await }).await {
+                        if p.pool != Address::ZERO && seen.insert(p.pool) {
+                            registry_pools.push(p.pool);
+                        }
+                    }
+                }
+                for ts in [1_i32, 50_i32, 100_i32, 200_i32, 2000_i32] {
+                    let ts_i24: alloy::primitives::Signed<24, 1> = ts.try_into().expect("valid int24");
+                    if let Ok(p) = retry_rpc_call(|| async { aero_cl_factory.getPool(anchor, tok, ts_i24).call().await }).await {
+                        if p.pool != Address::ZERO && seen.insert(p.pool) {
+                            registry_pools.push(p.pool);
+                        }
+                    }
+                }
+            }
+        }
+        if registry_pools.is_empty() {
+            anyhow::bail!("Validated pool registry resolved 0 pools; refusing to run empty swap scan.");
+        }
+        format!("VALIDATED_POOL_REGISTRY:{}_POOLS", registry_pools.len())
+    } else {
+        "ALL_POOLS_UNCONSTRAINED".to_string()
+    };
+
     info!(
         rpc = %rpc_url,
         from_block,
         to_block,
         span = to_block.saturating_sub(from_block) + 1,
+        chunk_blocks,
+        swap_scope = %swap_scope_label,
+        resume = resume_run,
         "Starting read-only Base MEV & liquidation evidence collection"
     );
 
-    let mut candidate_hashes: BTreeMap<B256, &'static str> = BTreeMap::new();
+    let mut conn = init_db(&out_db)?;
+
+    let mut completed_chunks: HashSet<(String, u64, u64)> = HashSet::new();
+    let mut candidate_hashes: BTreeMap<B256, String> = BTreeMap::new();
+    let mut already_saved_txs: HashSet<B256> = HashSet::new();
+
+    if resume_run {
+        {
+            let mut stmt = conn.prepare(
+                "SELECT filter_kind, chunk_from, chunk_to FROM scan_checkpoints
+                 WHERE from_block = ?1 AND to_block = ?2 AND swap_scope = ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![from_block as i64, to_block as i64, &swap_scope_label],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)),
+            )?;
+            for r in rows.flatten() {
+                completed_chunks.insert(r);
+            }
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT tx_hash, category FROM scan_candidates
+                 WHERE from_block = ?1 AND to_block = ?2 AND swap_scope = ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![from_block as i64, to_block as i64, &swap_scope_label],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?;
+            for (h_str, cat) in rows.flatten() {
+                if let Ok(h) = B256::from_str(&h_str) {
+                    candidate_hashes.insert(h, cat);
+                }
+            }
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT tx_hash FROM mev_transactions WHERE block_number >= ?1 AND block_number <= ?2",
+            )?;
+            let rows = stmt.query_map(params![from_block as i64, to_block as i64], |r| r.get::<_, String>(0))?;
+            for h_str in rows.flatten() {
+                if let Ok(h) = B256::from_str(&h_str) {
+                    already_saved_txs.insert(h);
+                }
+            }
+        }
+        info!(
+            completed_chunks = completed_chunks.len(),
+            resumed_candidates = candidate_hashes.len(),
+            already_saved = already_saved_txs.len(),
+            "Resuming from SQLite checkpoints"
+        );
+    }
+
     let mut swap_counts: HashMap<B256, usize> = HashMap::new();
     let mut failed_log_ranges: Vec<String> = Vec::new();
     let mut failed_receipt_lookups = 0_u64;
@@ -835,82 +1059,139 @@ async fn main() -> Result<()> {
 
     let mut cur = from_block;
     while cur <= to_block {
-        let end = (cur + LOG_CHUNK_BLOCKS - 1).min(to_block);
+        let end = (cur + chunk_blocks - 1).min(to_block);
 
-        let liq_filter = Filter::new()
-            .address(aave_pool)
-            .event_signature(IAaveV3Pool::LiquidationCall::SIGNATURE_HASH)
-            .from_block(cur)
-            .to_block(end);
-        match provider.get_logs(&liq_filter).await {
-            Ok(logs) => {
-                for l in logs {
-                    if let Some(h) = l.transaction_hash {
-                        candidate_hashes.insert(h, "LIQUIDATION");
-                    }
-                }
-            }
-            Err(e) => {
-                rpc_errors += 1;
-                failed_log_ranges.push(format!("Liq:{cur}-{end}"));
-                warn!(cur, end, "get_logs LiquidationCall failed: {e}");
-            }
-        }
-
-        let fl_filter = Filter::new()
-            .address(balancer_vault)
-            .event_signature(IBalancerV2Vault::FlashLoan::SIGNATURE_HASH)
-            .from_block(cur)
-            .to_block(end);
-        match provider.get_logs(&fl_filter).await {
-            Ok(logs) => {
-                for l in logs {
-                    if let Some(h) = l.transaction_hash {
-                        candidate_hashes.entry(h).or_insert("FLASHLOAN_ARB");
-                    }
-                }
-            }
-            Err(e) => {
-                rpc_errors += 1;
-                failed_log_ranges.push(format!("Flash:{cur}-{end}"));
-                warn!(cur, end, "get_logs FlashLoan failed: {e}");
-            }
-        }
-
-        for sig in [
-            IUniswapV2Pair::Swap::SIGNATURE_HASH,
-            IUniswapV3Pool::Swap::SIGNATURE_HASH,
-        ] {
-            let sw_filter = Filter::new()
-                .event_signature(sig)
+        if !completed_chunks.contains(&("LIQ".to_string(), cur, end)) {
+            let liq_filter = Filter::new()
+                .address(aave_pool)
+                .event_signature(IAaveV3Pool::LiquidationCall::SIGNATURE_HASH)
                 .from_block(cur)
                 .to_block(end);
-            match provider.get_logs(&sw_filter).await {
+            match retry_rpc_call(|| provider.get_logs(&liq_filter)).await {
                 Ok(logs) => {
                     for l in logs {
                         if let Some(h) = l.transaction_hash {
-                            *swap_counts.entry(h).or_insert(0) += 1;
+                            candidate_hashes.insert(h, "LIQUIDATION".to_string());
+                            let _ = conn.execute(
+                                "INSERT OR REPLACE INTO scan_candidates (from_block, to_block, swap_scope, tx_hash, category)
+                                 VALUES (?1, ?2, ?3, ?4, 'LIQUIDATION')",
+                                params![from_block as i64, to_block as i64, &swap_scope_label, format!("{h:#x}")],
+                            );
                         }
                     }
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO scan_checkpoints (from_block, to_block, swap_scope, filter_kind, chunk_from, chunk_to)
+                         VALUES (?1, ?2, ?3, 'LIQ', ?4, ?5)",
+                        params![from_block as i64, to_block as i64, &swap_scope_label, cur as i64, end as i64],
+                    );
                 }
                 Err(e) => {
                     rpc_errors += 1;
-                    failed_log_ranges.push(format!("Swap:{cur}-{end}"));
-                    warn!(cur, end, "get_logs Swap failed: {e}");
+                    failed_log_ranges.push(format!("Liq:{cur}-{end}"));
+                    warn!(cur, end, "get_logs LiquidationCall failed: {e}");
                 }
+            }
+        }
+
+        if !completed_chunks.contains(&("FLASH".to_string(), cur, end)) {
+            let fl_filter = Filter::new()
+                .address(balancer_vault)
+                .event_signature(IBalancerV2Vault::FlashLoan::SIGNATURE_HASH)
+                .from_block(cur)
+                .to_block(end);
+            match retry_rpc_call(|| provider.get_logs(&fl_filter)).await {
+                Ok(logs) => {
+                    for l in logs {
+                        if let Some(h) = l.transaction_hash {
+                            candidate_hashes
+                                .entry(h)
+                                .or_insert_with(|| "FLASHLOAN_ARB".to_string());
+                            let _ = conn.execute(
+                                "INSERT OR IGNORE INTO scan_candidates (from_block, to_block, swap_scope, tx_hash, category)
+                                 VALUES (?1, ?2, ?3, ?4, 'FLASHLOAN_ARB')",
+                                params![from_block as i64, to_block as i64, &swap_scope_label, format!("{h:#x}")],
+                            );
+                        }
+                    }
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO scan_checkpoints (from_block, to_block, swap_scope, filter_kind, chunk_from, chunk_to)
+                         VALUES (?1, ?2, ?3, 'FLASH', ?4, ?5)",
+                        params![from_block as i64, to_block as i64, &swap_scope_label, cur as i64, end as i64],
+                    );
+                }
+                Err(e) => {
+                    rpc_errors += 1;
+                    failed_log_ranges.push(format!("Flash:{cur}-{end}"));
+                    warn!(cur, end, "get_logs FlashLoan failed: {e}");
+                }
+            }
+        }
+
+        for (sig_idx, sig) in [
+            IUniswapV2Pair::Swap::SIGNATURE_HASH,
+            IUniswapV3Pool::Swap::SIGNATURE_HASH,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let filter_kind = if sig_idx == 0 { "SWAP_V2" } else { "SWAP_V3" };
+            if completed_chunks.contains(&(filter_kind.to_string(), cur, end)) {
+                continue;
+            }
+            let addr_batches: Vec<Vec<Address>> = if use_registry_scope {
+                registry_pools.chunks(10).map(|c| c.to_vec()).collect()
+            } else {
+                vec![Vec::new()]
+            };
+
+            let mut all_batches_ok = true;
+            for batch in addr_batches {
+                let mut sw_filter = Filter::new()
+                    .event_signature(sig)
+                    .from_block(cur)
+                    .to_block(end);
+                if !batch.is_empty() {
+                    sw_filter = sw_filter.address(batch);
+                }
+                match retry_rpc_call(|| provider.get_logs(&sw_filter)).await {
+                    Ok(logs) => {
+                        for l in logs {
+                            if let Some(h) = l.transaction_hash {
+                                let cnt = swap_counts.entry(h).or_insert(0);
+                                *cnt += 1;
+                                if *cnt >= 2 {
+                                    candidate_hashes
+                                        .entry(h)
+                                        .or_insert_with(|| "MULTI_SWAP_TX".to_string());
+                                    let _ = conn.execute(
+                                        "INSERT OR IGNORE INTO scan_candidates (from_block, to_block, swap_scope, tx_hash, category)
+                                         VALUES (?1, ?2, ?3, ?4, 'MULTI_SWAP_TX')",
+                                        params![from_block as i64, to_block as i64, &swap_scope_label, format!("{h:#x}")],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        all_batches_ok = false;
+                        rpc_errors += 1;
+                        failed_log_ranges.push(format!("Swap:{cur}-{end}"));
+                        warn!(cur, end, "get_logs Swap failed: {e}");
+                    }
+                }
+            }
+            if all_batches_ok {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO scan_checkpoints (from_block, to_block, swap_scope, filter_kind, chunk_from, chunk_to)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![from_block as i64, to_block as i64, &swap_scope_label, filter_kind, cur as i64, end as i64],
+                );
             }
         }
 
         cur = end + 1;
     }
 
-    for (h, cnt) in swap_counts {
-        if cnt >= 2 {
-            candidate_hashes.entry(h).or_insert("MULTI_SWAP_TX");
-        }
-    }
-
-    let mut conn = init_db(&out_db)?;
     let mut csv_wtr = csv::Writer::from_path(&out_csv)?;
     csv_wtr.write_record([
         "tx_hash",
@@ -940,18 +1221,23 @@ async fn main() -> Result<()> {
     ])?;
 
     let mut block_base_fees: HashMap<u64, Option<u64>> = HashMap::new();
-    let mut fee_stats_by_cat: BTreeMap<&'static str, CategoryFeeStats> = BTreeMap::new();
+    let mut fee_stats_by_cat: BTreeMap<String, CategoryFeeStats> = BTreeMap::new();
     let mut fee_stats_combined = CategoryFeeStats::default();
     let mut classification_counts: HashMap<&'static str, u64> = HashMap::new();
     let mut analyzed = 0_u64;
+    let mut resumed_skipped = 0_u64;
 
     for (tx_hash, category) in candidate_hashes {
-        let Ok(Some(receipt)) = provider.get_transaction_receipt(tx_hash).await else {
+        if resume_run && already_saved_txs.contains(&tx_hash) {
+            resumed_skipped += 1;
+            continue;
+        }
+        let Ok(Some(receipt)) = retry_rpc_call(|| provider.get_transaction_receipt(tx_hash)).await else {
             failed_receipt_lookups += 1;
             skipped_txs += 1;
             continue;
         };
-        let Ok(Some(tx_obj)) = provider.get_transaction_by_hash(tx_hash).await else {
+        let Ok(Some(tx_obj)) = retry_rpc_call(|| provider.get_transaction_by_hash(tx_hash)).await else {
             failed_receipt_lookups += 1;
             skipped_txs += 1;
             continue;
@@ -968,9 +1254,13 @@ async fn main() -> Result<()> {
         let base_fee_opt = match block_base_fees.get(&blk_num) {
             Some(&bf) => bf,
             None => {
-                let bf = match provider
-                    .get_block_by_number(BlockNumberOrTag::Number(blk_num), BlockTransactionsKind::Hashes)
-                    .await
+                let bf = match retry_rpc_call(|| {
+                    provider.get_block_by_number(
+                        BlockNumberOrTag::Number(blk_num),
+                        BlockTransactionsKind::Hashes,
+                    )
+                })
+                .await
                 {
                     Ok(Some(b)) => b.header.base_fee_per_gas,
                     _ => {
@@ -991,20 +1281,24 @@ async fn main() -> Result<()> {
 
         // Check actual OP-Stack receipt `l1Fee` field via raw JSON-RPC receipt first.
         // Only call GasPriceOracle.getL1Fee() when receipt `l1Fee` is unavailable.
-        let actual_l1_fee_opt = match provider
-            .raw_request::<_, serde_json::Value>("eth_getTransactionReceipt".into(), (tx_hash,))
-            .await
+        let actual_l1_fee_opt = match retry_rpc_call(|| {
+            provider.raw_request::<_, serde_json::Value>("eth_getTransactionReceipt".into(), (tx_hash,))
+        })
+        .await
         {
             Ok(raw_json) => parse_receipt_l1_fee_wei(&raw_json),
             Err(_) => None,
         };
 
         let oracle_fallback_result: Option<Result<u128, ()>> = if actual_l1_fee_opt.is_none() {
-            match oracle
-                .getL1Fee(Bytes::from(tx_obj.input().to_vec()))
-                .block(BlockId::number(blk_num))
-                .call()
-                .await
+            match retry_rpc_call(|| async {
+                oracle
+                    .getL1Fee(Bytes::from(tx_obj.input().to_vec()))
+                    .block(BlockId::number(blk_num))
+                    .call()
+                    .await
+            })
+            .await
             {
                 Ok(res) => match res._0.try_into() {
                     Ok(v) => Some(Ok(v)),
@@ -1039,7 +1333,7 @@ async fn main() -> Result<()> {
         if success {
             if let Some(prio_wei) = fee_metrics.priority_fee_wei {
                 let prio_gwei = (prio_wei as f64) / 1e9_f64;
-                fee_stats_by_cat.entry(category).or_default().record(prio_gwei);
+                fee_stats_by_cat.entry(category.clone()).or_default().record(prio_gwei);
                 fee_stats_combined.record(prio_gwei);
             }
         }
@@ -1301,8 +1595,8 @@ async fn main() -> Result<()> {
             failed_log_ranges, failed_receipt_lookups, missing_blocks,
             incomplete_fee_txs, l1_oracle_errors, rpc_errors, skipped_txs,
             aave_pruned_fallback_count, aave_lookup_failed_latest_count,
-            aave_param_unavailable_count, aave_param_completeness
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            aave_param_unavailable_count, aave_param_completeness, swap_scope
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             started_utc,
             from_block as i64,
@@ -1319,12 +1613,18 @@ async fn main() -> Result<()> {
             aave_lookup_failed_latest as i64,
             aave_param_unavailable as i64,
             aave_param_completeness,
+            &swap_scope_label,
         ],
     )?;
 
     println!("\n=== PHASE 0.2.2 MEV & LIQUIDATION EVIDENCE SUMMARY ===");
+    println!("RPC Provider         : {rpc_url}");
+    println!("Swap Scope           : {swap_scope_label}");
     println!("Completeness Status  : {completeness}");
     println!("Aave Param Status    : {aave_param_completeness} (historical_verified={aave_hist_verified}, lookup_failed_latest={aave_lookup_failed_latest}, confirmed_pruned_latest={aave_pruned_fallback}, unavailable={aave_param_unavailable})");
+    if resume_run && resumed_skipped > 0 {
+        println!("Resumed Existing Txs : {resumed_skipped} (already persisted in SQLite from prior run)");
+    }
     if completeness == "INCOMPLETE" {
         println!("WARNING              : Partial observations only — conclusions suppressed due to RPC/block errors.");
     }
@@ -2051,6 +2351,43 @@ mod tests {
                 .unwrap();
             assert_eq!(v5_status, "PRUNED_LATEST_ONLY");
         }
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_retryable_rpc_error_and_checkpoint_tables() {
+        assert!(is_retryable_rpc_error("HTTP error 429: request limit reached"));
+        assert!(is_retryable_rpc_error("You reached Public endpoint rate limit"));
+        assert!(is_retryable_rpc_error("request timed out"));
+        assert!(!is_retryable_rpc_error("error code -32701: Please specify an address in your request"));
+        assert!(!is_retryable_rpc_error("missing trie node 0x123"));
+
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_mev_evidence_checkpoints.db");
+        let _ = std::fs::remove_file(&db);
+
+        let conn = init_db(db.to_str().unwrap()).unwrap();
+        assert!(table_exists(&conn, "scan_checkpoints"));
+        assert!(table_exists(&conn, "scan_candidates"));
+        assert!(table_has_column(&conn, "collection_runs", "swap_scope").unwrap());
+
+        conn.execute(
+            "INSERT OR IGNORE INTO scan_checkpoints (from_block, to_block, swap_scope, filter_kind, chunk_from, chunk_to)
+             VALUES (100, 599, 'ALL_POOLS_UNCONSTRAINED', 'LIQ', 100, 199)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO scan_checkpoints (from_block, to_block, swap_scope, filter_kind, chunk_from, chunk_to)
+             VALUES (100, 599, 'ALL_POOLS_UNCONSTRAINED', 'LIQ', 100, 199)",
+            [],
+        )
+        .unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM scan_checkpoints", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 1);
 
         let _ = std::fs::remove_file(&db);
     }
