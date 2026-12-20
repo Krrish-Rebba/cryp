@@ -590,3 +590,17 @@
 - **Signal Channel Backpressure (`crates/monitor/src/lib.rs`, `crates/shared/src/types.rs`, `bot/src/main.rs`):**
   - `scan_watchlist` measures `send_wait_us` and `send_failed` around `tx.send(signal).await` without discarding viable signals, reporting `sig_send_fail` and `sig_send_wait` in telemetry.
 - **Verification:** `cargo test --workspace --locked --offline` (`37 passed, 0 failed`: 8 in `main.rs`, 15 in `mev_evidence.rs`, 10 in `monitor`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --locked --offline` (`31.37s`, exit code `0`). `DRY_RUN=true`, ₹0 deployed capital.
+
+
+### Step 67: Phase 0.6.4 — Controlled 15-Minute Shadow Validation (`0d9088d`, `DRY_RUN=true`, ₹0 Capital)
+- **CI on `0d9088d`:** GitHub Actions run `50662349097` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50662349097`) completed with `conclusion=success`.
+- **Configuration:** `DRY_RUN=true`, `MULTICALL_PACE_MS=120`, `MULTICALL_MAX_CONCURRENT=4`, `rpc=https://mainnet.base.org`, `ws=Alchemy Base WS`, `min_net_inr=1.0`, `pairs=10`, ₹0 deployed capital.
+- **Run Window:** `2026-12-20T18:20:39Z` (WS subscribed) to `2026-12-20T18:35:27Z` (~14.8 minutes active WS streaming; latest block `73006713`).
+- **Observed Telemetry (`18:35:27Z`):**
+  - **Throughput & Coverage:** `unique_exact_blocks_ok=400` (~27.0 exact blocks/min vs ~13.7/min in Phase 0.6.2), `realtime_blocks=200` (vs 50), `recovered_blocks=200`, `exact_scans_ok=400`, `latest_scans_ok=0`, `scan_failures=0`.
+  - **Queue Overflow & Coalescing:** `ws_headers_rx=4437`, `ws_headers_enqueued=4437`, `overflow_dropped_headers=0`, `overflow_dropped_blocks=0` (vs 1,150 in Phase 0.6.2), `coalesced_headers=4215`, `dups=0`, `ooo=0`.
+  - **Recovery Backlog & Reconciliation:** `gaps=199`, `recovery_enqueued_blocks=456`, `recovery_queued=255`, `recovery_in_flight=1`, `recovery_backlog_total=256`, `recovery_completed=200`, `recovery_failed=0`, `recovery_queue_dropped=141`, `recovery_attempted_blocks=200`, `permanently_unrecovered_blocks=3759`.
+  - **Global RPC Scheduling & Errors:** `rpc_req_count=6800`, `rpc_errors=0`, `rpc_429_errors=0`, `rpc_retries=0`, `req_interval` (`n=500 p50=127.05 p90=135.23 p95=167.46 p99=211.91 max=289.96ms`).
+  - **Stage Latencies (`n=400`):** `cpu_route` (`p50=0.82ms`), `rpc_quote` (`p50=1033.71 p95=1299.62 p99=1400.98ms`), `leg1_wall` (`p50=1152.23ms`), `leg2_wall` (`p50=3035.42ms`), `scan_wall` (`p50=4318.81 p95=6225.47 p99=6861.68ms`), `rt_sem_wait` (`n=200 p50=5799.14 p95=11043.47ms`), `rec_sem_wait` (`n=200 p50=5704.98 p95=10027.14ms`).
+  - **Quote Coverage:** `leg1_calls_total=132000`, `leg1_calls_ok=81196` (61.51%), `leg2_calls_total=383988`, `leg2_calls_ok=280788` (73.12%), `usable_routes=280788` (~702 usable routes/exact block).
+  - **Candidates & Signal Queue:** `raw=42` (vs 4 in Phase 0.6.2), `prefiltered=0`, `filtered_out=42`, `stale=0`, `sim_total=0`, `sig_q_max=0`, `sig_backpressure=0`, `sig_send_fail=0`.
