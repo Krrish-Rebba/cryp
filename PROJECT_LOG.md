@@ -245,6 +245,10 @@
 - Verified `git ls-files`: `.env`, `trades.db`, and `trades_vda.csv` are excluded/untracked.
 - Scanned all tracked files and full git history (`git grep`, `git log --all`): confirmed zero API keys, zero GitHub/AWS tokens (`NO_MATCHES`), and only the public Foundry/Anvil default test key #0 (`0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80`) in `.env.example`.
 
+### Step 40: Stopped Execution & Tagged Baseline Build as `main-1`
+- Verified `cryp-arb-bot` process stopped (`STOPPED`).
+- Created annotated git tag `main-1` marking this verified `22399a7`-based build as the baseline for QA sessions.
+
 ### Step 33: Latency Optimization (Pruned 30-bps V2/V3(3000) Routes & 2-Probe Coarse Scan)
 - Identified from live run logs that expanding to ~1,230 routes slowed each `Multicall3` scan from ~1.5s to ~6.5s (skipping ~300 blocks per 10 scans).
 - Pruned uncompetitive 30-bps V2/V3(3000)/AerodromeV2 routes on the 4 CL-dominated pairs in `crates/monitor/src/lib.rs`, reduced Stage 1 coarse probes to 2 sizes (`0.10` & `0.50 WETH`, `250` & `1000 USDC`) while letting Stage 2 dynamic sizing refine winning spreads, and tuned `MULTICALL_CHUNK_SIZE = 60`, `MAX_CONCURRENT_MULTICALLS = 6`, `40ms` pacing (~264 routes total).
@@ -277,3 +281,7 @@
 ### Step 39: Full Repository & Git History Secret Audit
 - Verified `git ls-files`: `.env`, `trades.db`, and `trades_vda.csv` are excluded/untracked.
 - Scanned all tracked files and full git history (`git grep`, `git log --all`): confirmed zero API keys, zero GitHub/AWS tokens (`NO_MATCHES`), and only the public Foundry/Anvil default test key #0 (`0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80`) in `.env.example`.
+
+### Step 40: Stopped Execution & Tagged Baseline Build as `main-1`
+- Verified `cryp-arb-bot` process stopped (`STOPPED`).
+- Created annotated git tag `main-1` marking this verified `22399a7`-based build as the baseline for QA sessions.
