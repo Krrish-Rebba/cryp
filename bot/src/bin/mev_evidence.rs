@@ -17,7 +17,7 @@ const AAVE_V3_DATA_PROVIDER_BASE: &str = "0x2d8A3C5677189723C4cB8873CfC9c8976FDF
 const BALANCER_V2_VAULT_BASE: &str = "0xBA12222222228d8Ba445958a75a0704d566BF2C8";
 const BASE_GAS_PRICE_ORACLE: &str = "0x420000000000000000000000000000000000000F";
 const LOG_CHUNK_BLOCKS: u64 = 100;
-const CURRENT_SCHEMA_VERSION: i32 = 4;
+const CURRENT_SCHEMA_VERSION: i32 = 5;
 
 sol! {
     #[sol(rpc)]
@@ -650,6 +650,31 @@ fn init_db(db_path: &str) -> Result<Connection> {
                     [],
                 )?;
             }
+        }
+
+        if user_version < 5 {
+            // Pre-v5 runs labeled any historical lookup failure + latest fallback as `PRUNED_LATEST_ONLY`
+            // without positively identifying archive pruning. Reclassify those unverified legacy rows
+            // neutrally so they are never misrepresented as confirmed archive pruning.
+            tx.execute(
+                "UPDATE aave_liquidations
+                 SET reserve_params_status = 'HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE'
+                 WHERE reserve_params_status = 'PRUNED_LATEST_ONLY'",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE collection_runs
+                 SET aave_lookup_failed_latest_count = aave_lookup_failed_latest_count + aave_pruned_fallback_count,
+                     aave_pruned_fallback_count = 0,
+                     aave_param_completeness = CASE
+                         WHEN aave_param_completeness IN ('PARTIAL_PRUNED_LATEST_ONLY', 'PARTIAL_CONFIRMED_ARCHIVE_PRUNED')
+                             THEN 'PARTIAL_HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE'
+                         ELSE aave_param_completeness
+                     END
+                 WHERE aave_pruned_fallback_count > 0
+                    OR aave_param_completeness IN ('PARTIAL_PRUNED_LATEST_ONLY', 'PARTIAL_CONFIRMED_ARCHIVE_PRUNED')",
+                [],
+            )?;
         }
 
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
@@ -1886,5 +1911,147 @@ mod tests {
             compute_aave_param_completeness(0, 0, 0, 0),
             "NO_LIQUIDATIONS_OBSERVED"
         );
+    }
+
+    #[test]
+    fn test_pre_v5_pruned_latest_only_rows_reclassified_to_neutral() {
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_mev_evidence_v4_to_v5_mig.db");
+        let _ = std::fs::remove_file(&db);
+
+        // Seed a v3/v4 DB that contains unverified `PRUNED_LATEST_ONLY` rows
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 3;
+                CREATE TABLE collection_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_utc TEXT NOT NULL,
+                    from_block INTEGER NOT NULL,
+                    to_block INTEGER NOT NULL,
+                    completeness_status TEXT NOT NULL DEFAULT 'INCOMPLETE',
+                    failed_log_ranges TEXT NOT NULL DEFAULT '',
+                    failed_receipt_lookups INTEGER NOT NULL DEFAULT 0,
+                    missing_blocks INTEGER NOT NULL DEFAULT 0,
+                    incomplete_fee_txs INTEGER NOT NULL DEFAULT 0,
+                    l1_oracle_errors INTEGER NOT NULL DEFAULT 0,
+                    rpc_errors INTEGER NOT NULL DEFAULT 0,
+                    skipped_txs INTEGER NOT NULL DEFAULT 0,
+                    aave_pruned_fallback_count INTEGER NOT NULL DEFAULT 0,
+                    aave_param_unavailable_count INTEGER NOT NULL DEFAULT 0,
+                    aave_param_completeness TEXT NOT NULL DEFAULT 'NO_LIQUIDATIONS_OBSERVED'
+                );
+                CREATE TABLE mev_transactions (
+                    tx_hash TEXT PRIMARY KEY,
+                    block_number INTEGER NOT NULL,
+                    tx_index INTEGER NOT NULL,
+                    sender TEXT NOT NULL,
+                    to_addr TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    swap_structure TEXT NOT NULL DEFAULT 'UNKNOWN',
+                    distinct_pool_count INTEGER NOT NULL DEFAULT 0,
+                    distinct_pool_addresses TEXT NOT NULL DEFAULT '',
+                    success INTEGER NOT NULL,
+                    gas_used INTEGER NOT NULL,
+                    effective_gas_price_wei TEXT NOT NULL,
+                    base_fee_wei TEXT NOT NULL,
+                    priority_fee_wei TEXT NOT NULL,
+                    reconstructed_l2_fee_wei TEXT NOT NULL,
+                    actual_l1_fee_wei TEXT NOT NULL DEFAULT 'UNAVAILABLE',
+                    estimated_l1_data_fee_wei TEXT NOT NULL DEFAULT 'UNAVAILABLE',
+                    l1_fee_method TEXT NOT NULL DEFAULT 'UNAVAILABLE',
+                    total_estimated_fee_wei TEXT NOT NULL DEFAULT 'UNAVAILABLE',
+                    observed_protocol_events TEXT NOT NULL,
+                    observed_token_deltas TEXT NOT NULL,
+                    reconstructed_gross_pnl_status TEXT NOT NULL,
+                    estimated_net_pnl_status TEXT NOT NULL,
+                    outcome_classification TEXT NOT NULL
+                );
+                CREATE TABLE aave_liquidations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tx_hash TEXT NOT NULL,
+                    block_number INTEGER NOT NULL,
+                    collateral_asset TEXT NOT NULL,
+                    debt_asset TEXT NOT NULL,
+                    debt_to_cover TEXT NOT NULL,
+                    liquidated_collateral TEXT NOT NULL,
+                    historical_liquidation_bonus_bps INTEGER,
+                    latest_fallback_bonus_bps INTEGER,
+                    reserve_params_block INTEGER,
+                    reserve_params_status TEXT NOT NULL,
+                    liquidator TEXT NOT NULL,
+                    receive_atoken INTEGER NOT NULL,
+                    UNIQUE(tx_hash, collateral_asset, debt_asset, liquidator)
+                );
+                INSERT INTO collection_runs (
+                    started_utc, from_block, to_block, completeness_status,
+                    aave_pruned_fallback_count, aave_param_completeness
+                ) VALUES ('1700000002', 71000000, 71000499, 'COMPLETE', 2, 'PARTIAL_PRUNED_LATEST_ONLY');
+                INSERT INTO aave_liquidations (
+                    tx_hash, block_number, collateral_asset, debt_asset, debt_to_cover,
+                    liquidated_collateral, historical_liquidation_bonus_bps, latest_fallback_bonus_bps,
+                    reserve_params_block, reserve_params_status, liquidator, receive_atoken
+                ) VALUES (
+                    '0xv3_liq', 71000010, '0xcol', '0xdebt', '500', '525', NULL, 10500,
+                    NULL, 'PRUNED_LATEST_ONLY', '0xliq', 0
+                );",
+            )
+            .unwrap();
+        }
+
+        // Migrate to v5: pre-v5 PRUNED_LATEST_ONLY must be reclassified neutrally
+        {
+            let conn = init_db(db.to_str().unwrap()).unwrap();
+            let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+
+            let status: String = conn
+                .query_row(
+                    "SELECT reserve_params_status FROM aave_liquidations WHERE tx_hash = '0xv3_liq'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE");
+
+            let (pruned_cnt, failed_cnt, param_comp): (i64, i64, String) = conn
+                .query_row(
+                    "SELECT aave_pruned_fallback_count, aave_lookup_failed_latest_count, aave_param_completeness FROM collection_runs WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(pruned_cnt, 0);
+            assert_eq!(failed_cnt, 2);
+            assert_eq!(param_comp, "PARTIAL_HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE");
+
+            // A genuine v5-confirmed PRUNED_LATEST_ONLY row inserted afterward must remain untouched on re-init
+            conn.execute(
+                "INSERT INTO aave_liquidations (
+                    tx_hash, block_number, collateral_asset, debt_asset, debt_to_cover,
+                    liquidated_collateral, historical_liquidation_bonus_bps, latest_fallback_bonus_bps,
+                    reserve_params_block, reserve_params_status, liquidator, receive_atoken
+                ) VALUES (
+                    '0xv5_confirmed_pruned', 71000020, '0xcol', '0xdebt', '500', '525', NULL, 10500,
+                    NULL, 'PRUNED_LATEST_ONLY', '0xliq2', 0
+                )",
+                [],
+            )
+            .unwrap();
+        }
+
+        {
+            let conn = init_db(db.to_str().unwrap()).unwrap();
+            let v5_status: String = conn
+                .query_row(
+                    "SELECT reserve_params_status FROM aave_liquidations WHERE tx_hash = '0xv5_confirmed_pruned'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(v5_status, "PRUNED_LATEST_ONLY");
+        }
+
+        let _ = std::fs::remove_file(&db);
     }
 }
