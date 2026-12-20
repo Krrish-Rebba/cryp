@@ -170,21 +170,73 @@ fn classify_swap_structure(v2_swaps: u64, v3_swaps: u64, distinct_pool_count: us
     }
 }
 
+/// Completeness gate for a collection run.
+///
+/// A run is `COMPLETE` if and only if ALL required evidence inputs succeeded with zero gaps:
+/// - `failed_log_ranges.is_empty()` (no `eth_getLogs` chunk failed)
+/// - `failed_receipt_lookups == 0` (no candidate failed `eth_getTransactionReceipt` / `eth_getTransactionByHash`)
+/// - `missing_blocks == 0` (no block header/baseFee lookup failed)
+/// - `incomplete_fee_txs == 0` (every analyzed tx has `priority_fee_wei` and either `actual_l1_fee_wei` or a valid `ORACLE_GETL1FEE_CALLDATA_ESTIMATE`)
+/// - `l1_oracle_errors == 0` (no `GasPriceOracle.getL1Fee` call failed)
+/// - `rpc_errors == 0` (no Aave reserve-parameter or other RPC error occurred)
+/// - `skipped_txs == 0` (no candidate tx was skipped, including due to missing receipt `block_number` or `transaction_index`)
+///
+/// Note: An unavailable `actual_l1_fee_wei` (receipt `l1Fee` absent) is NOT fatal by itself
+/// when a valid, explicitly labelled `estimated_l1_data_fee_wei` (`ORACLE_GETL1FEE_CALLDATA_ESTIMATE`)
+/// is available and `l1_oracle_errors == 0`.
 fn compute_completeness_status(
     failed_log_ranges: &[String],
     failed_receipt_lookups: u64,
     missing_blocks: u64,
+    incomplete_fee_txs: u64,
+    l1_oracle_errors: u64,
     rpc_errors: u64,
+    skipped_txs: u64,
 ) -> &'static str {
     if failed_log_ranges.is_empty()
         && failed_receipt_lookups == 0
         && missing_blocks == 0
+        && incomplete_fee_txs == 0
+        && l1_oracle_errors == 0
         && rpc_errors == 0
+        && skipped_txs == 0
     {
         "COMPLETE"
     } else {
         "INCOMPLETE"
     }
+}
+
+fn extract_required_receipt_coords(
+    block_number: Option<u64>,
+    transaction_index: Option<u64>,
+) -> Option<(u64, u64)> {
+    match (block_number, transaction_index) {
+        (Some(blk), Some(idx)) => Some((blk, idx)),
+        _ => None,
+    }
+}
+
+/// Resolves the CSV output path using per-run filenames by default so prior evidence is never
+/// silently overwritten. Explicit `--out-csv` refuses to overwrite an existing file unless
+/// `--overwrite-csv` is also passed.
+fn resolve_csv_output_path(
+    explicit_out_csv: Option<&str>,
+    overwrite_csv: bool,
+    started_utc: &str,
+    from_block: u64,
+    to_block: u64,
+) -> Result<String> {
+    let path = match explicit_out_csv.filter(|s| !s.trim().is_empty()) {
+        Some(p) => p.to_string(),
+        None => format!("mev_evidence_{started_utc}_{from_block}_{to_block}.csv"),
+    };
+    if std::path::Path::new(&path).exists() && !overwrite_csv {
+        anyhow::bail!(
+            "Refusing to overwrite existing CSV '{path}'. Omit --out-csv for a per-run filename or pass --overwrite-csv to replace it."
+        );
+    }
+    Ok(path)
 }
 
 fn parse_arg_str(args: &[String], flag: &str) -> Option<String> {
@@ -325,6 +377,10 @@ fn init_db(db_path: &str) -> Result<Connection> {
                         tx.execute(&format!("ALTER TABLE mev_transactions ADD COLUMN {col} {def}"), [])?;
                     }
                 }
+                tx.execute(
+                    "UPDATE mev_transactions SET category = 'MULTI_SWAP_TX' WHERE category = 'MULTI_DEX_SWAP'",
+                    [],
+                )?;
             }
         }
 
@@ -406,7 +462,7 @@ fn init_db(db_path: &str) -> Result<Connection> {
                     skipped_txs INTEGER NOT NULL DEFAULT 0
                 );",
             )?;
-        } else if !table_has_column(&tx, "collection_runs", "completeness_status")? {
+        } else {
             let adds = [
                 ("completeness_status", "TEXT NOT NULL DEFAULT 'INCOMPLETE'"),
                 ("failed_log_ranges", "TEXT NOT NULL DEFAULT ''"),
@@ -419,6 +475,14 @@ fn init_db(db_path: &str) -> Result<Connection> {
                 if !table_has_column(&tx, "collection_runs", col)? {
                     tx.execute(&format!("ALTER TABLE collection_runs ADD COLUMN {col} {def}"), [])?;
                 }
+            }
+            if table_has_column(&tx, "collection_runs", "incomplete_ranges")? {
+                tx.execute(
+                    "UPDATE collection_runs
+                     SET failed_log_ranges = incomplete_ranges
+                     WHERE failed_log_ranges = '' AND incomplete_ranges != ''",
+                    [],
+                )?;
             }
         }
 
@@ -525,7 +589,8 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| "https://mainnet.base.org".to_string());
     let blocks_window = parse_arg_u64(&args, "--blocks").unwrap_or(500);
     let out_db = parse_arg_str(&args, "--out-db").unwrap_or_else(|| "mev_evidence.db".to_string());
-    let out_csv = parse_arg_str(&args, "--out-csv").unwrap_or_else(|| "mev_evidence.csv".to_string());
+    let explicit_out_csv = parse_arg_str(&args, "--out-csv");
+    let overwrite_csv = args.iter().any(|a| a == "--overwrite-csv");
 
     let url = rpc_url.parse().context("Invalid RPC URL")?;
     let provider = ProviderBuilder::new().on_http(url);
@@ -535,17 +600,25 @@ async fn main() -> Result<()> {
     let from_block = parse_arg_u64(&args, "--from-block")
         .unwrap_or_else(|| to_block.saturating_sub(blocks_window.saturating_sub(1)));
 
+    let started_utc = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_else(|_| "0".to_string());
+
+    let out_csv = resolve_csv_output_path(
+        explicit_out_csv.as_deref(),
+        overwrite_csv,
+        &started_utc,
+        from_block,
+        to_block,
+    )?;
+
     let aave_pool = Address::from_str(AAVE_V3_POOL_BASE)?;
     let aave_data = Address::from_str(AAVE_V3_DATA_PROVIDER_BASE)?;
     let balancer_vault = Address::from_str(BALANCER_V2_VAULT_BASE)?;
     let oracle_addr = Address::from_str(BASE_GAS_PRICE_ORACLE)?;
     let data_provider = IAaveProtocolDataProvider::new(aave_data, &provider);
     let oracle = IGasPriceOracle::new(oracle_addr, &provider);
-
-    let started_utc = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs().to_string())
-        .unwrap_or_else(|_| "0".to_string());
 
     info!(
         rpc = %rpc_url,
@@ -690,7 +763,9 @@ async fn main() -> Result<()> {
         };
 
         // Never use silent defaults for required evidence fields
-        let (Some(blk_num), Some(tx_idx)) = (receipt.block_number, receipt.transaction_index) else {
+        let Some((blk_num, tx_idx)) =
+            extract_required_receipt_coords(receipt.block_number, receipt.transaction_index)
+        else {
             skipped_txs += 1;
             continue;
         };
@@ -994,7 +1069,10 @@ async fn main() -> Result<()> {
         &failed_log_ranges,
         failed_receipt_lookups,
         missing_blocks,
+        incomplete_fee_txs,
+        l1_oracle_errors,
         rpc_errors,
+        skipped_txs,
     );
 
     conn.execute(
@@ -1241,10 +1319,21 @@ mod tests {
 
     #[test]
     fn test_completeness_status_fails_closed_and_category_stats_stay_separate() {
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0), "COMPLETE");
-        assert_eq!(compute_completeness_status(&["Swap:1-100".into()], 0, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 1, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 1, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0), "COMPLETE");
+        // Every completeness input tested independently
+        assert_eq!(compute_completeness_status(&["Swap:1-100".into()], 0, 0, 0, 0, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 1, 0, 0, 0, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 1, 0, 0, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 0, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 1, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 1, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 1), "INCOMPLETE");
+
+        // Missing required receipt block/index fields must be rejected
+        assert_eq!(extract_required_receipt_coords(None, Some(1)), None);
+        assert_eq!(extract_required_receipt_coords(Some(100), None), None);
+        assert_eq!(extract_required_receipt_coords(None, None), None);
+        assert_eq!(extract_required_receipt_coords(Some(100), Some(2)), Some((100, 2)));
 
         assert_eq!(classify_swap_structure(2, 0, 1), "MULTIPLE_SWAP_EVENTS_SAME_POOL");
         assert_eq!(classify_swap_structure(1, 1, 2), "MULTIPLE_DISTINCT_POOLS");
@@ -1254,6 +1343,208 @@ mod tests {
         multi_swap.record(0.050);
         assert_eq!(multi_swap.samples.len(), 2);
         assert_eq!(multi_swap.low_tip_count, 1);
+    }
+
+    #[test]
+    fn test_phase_0_2_1_to_0_2_2_migration_preserves_rows_and_is_idempotent() {
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_mev_evidence_0_2_1_mig.db");
+        let _ = std::fs::remove_file(&db);
+
+        // Seed authentic Phase 0.2.1 schema (commit 821ba2c, PRAGMA user_version = 0)
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE collection_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_utc TEXT NOT NULL,
+                    from_block INTEGER NOT NULL,
+                    to_block INTEGER NOT NULL,
+                    incomplete_ranges TEXT NOT NULL,
+                    rpc_errors INTEGER NOT NULL,
+                    skipped_txs INTEGER NOT NULL
+                );
+                CREATE TABLE mev_transactions (
+                    tx_hash TEXT PRIMARY KEY,
+                    block_number INTEGER NOT NULL,
+                    tx_index INTEGER NOT NULL,
+                    sender TEXT NOT NULL,
+                    to_addr TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    success INTEGER NOT NULL,
+                    gas_used INTEGER NOT NULL,
+                    effective_gas_price_wei TEXT NOT NULL,
+                    base_fee_wei TEXT NOT NULL,
+                    priority_fee_wei TEXT NOT NULL,
+                    reconstructed_l2_fee_wei TEXT NOT NULL,
+                    reconstructed_l1_fee_wei TEXT NOT NULL,
+                    observed_protocol_events TEXT NOT NULL,
+                    observed_token_deltas TEXT NOT NULL,
+                    reconstructed_gross_pnl_status TEXT NOT NULL,
+                    estimated_net_pnl_status TEXT NOT NULL,
+                    outcome_classification TEXT NOT NULL
+                );
+                CREATE TABLE aave_liquidations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tx_hash TEXT NOT NULL,
+                    block_number INTEGER NOT NULL,
+                    collateral_asset TEXT NOT NULL,
+                    debt_asset TEXT NOT NULL,
+                    debt_to_cover TEXT NOT NULL,
+                    liquidated_collateral TEXT NOT NULL,
+                    historical_liquidation_bonus_bps INTEGER,
+                    latest_fallback_bonus_bps INTEGER,
+                    reserve_params_block INTEGER,
+                    reserve_params_status TEXT NOT NULL,
+                    liquidator TEXT NOT NULL,
+                    receive_atoken INTEGER NOT NULL,
+                    UNIQUE(tx_hash, collateral_asset, debt_asset, liquidator)
+                );
+                INSERT INTO collection_runs (started_utc, from_block, to_block, incomplete_ranges, rpc_errors, skipped_txs)
+                VALUES ('1700000000', 71000000, 71000500, 'Swap:71000100-71000199', 1, 2);
+                INSERT INTO mev_transactions VALUES (
+                    '0x021_tx', 71000050, 4, '0xsender', '0xto', 'MULTI_DEX_SWAP', 1, 210000,
+                    '50000000', '10000000', '40000000', '10500000000000', '2000000000000',
+                    'Swaps:2,Flash:0,Liq:0', '0xweth:100', 'UNRECONSTRUCTED', 'UNRECONSTRUCTED',
+                    'POSITIVE_SINGLE_TOKEN_DELTA_ONLY'
+                );
+                INSERT INTO aave_liquidations (
+                    tx_hash, block_number, collateral_asset, debt_asset, debt_to_cover,
+                    liquidated_collateral, historical_liquidation_bonus_bps, latest_fallback_bonus_bps,
+                    reserve_params_block, reserve_params_status, liquidator, receive_atoken
+                ) VALUES (
+                    '0x021_liq', 71000051, '0xcol', '0xdebt', '1000', '1050', 10500, NULL, 71000051,
+                    'HISTORICAL_VERIFIED', '0xliq', 0
+                );",
+            )
+            .unwrap();
+        }
+
+        {
+            let conn = init_db(db.to_str().unwrap()).unwrap();
+            let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+
+            let (cat, swap_struct, actual_l1, est_l1, method, total_fee): (
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+            ) = conn
+                .query_row(
+                    "SELECT category, swap_structure, actual_l1_fee_wei, estimated_l1_data_fee_wei, l1_fee_method, total_estimated_fee_wei
+                     FROM mev_transactions WHERE tx_hash = '0x021_tx'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .unwrap();
+            assert_eq!(cat, "MULTI_SWAP_TX");
+            assert_eq!(swap_struct, "MIGRATED_0_2_1");
+            assert_eq!(actual_l1, "UNAVAILABLE");
+            assert_eq!(est_l1, "UNAVAILABLE");
+            assert_eq!(method, "UNAVAILABLE");
+            assert_eq!(total_fee, "UNAVAILABLE");
+
+            let (status, failed_ranges, inc_fee, oracle_errs): (String, String, i64, i64) = conn
+                .query_row(
+                    "SELECT completeness_status, failed_log_ranges, incomplete_fee_txs, l1_oracle_errors
+                     FROM collection_runs WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "INCOMPLETE");
+            assert_eq!(failed_ranges, "Swap:71000100-71000199");
+            assert_eq!(inc_fee, 0);
+            assert_eq!(oracle_errs, 0);
+        }
+
+        // Repeat migration must be idempotent and preserve exact row counts
+        {
+            let conn = init_db(db.to_str().unwrap()).unwrap();
+            let run_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM collection_runs", [], |r| r.get(0)).unwrap();
+            let tx_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM mev_transactions", [], |r| r.get(0)).unwrap();
+            let liq_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM aave_liquidations", [], |r| r.get(0)).unwrap();
+            assert_eq!(run_cnt, 1);
+            assert_eq!(tx_cnt, 1);
+            assert_eq!(liq_cnt, 1);
+        }
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_partially_migrated_schema_completes_safely() {
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_mev_evidence_partial_mig.db");
+        let _ = std::fs::remove_file(&db);
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 1;
+                CREATE TABLE collection_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_utc TEXT NOT NULL,
+                    from_block INTEGER NOT NULL,
+                    to_block INTEGER NOT NULL,
+                    completeness_status TEXT NOT NULL DEFAULT 'INCOMPLETE',
+                    rpc_errors INTEGER NOT NULL DEFAULT 0,
+                    skipped_txs INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE mev_transactions (
+                    tx_hash TEXT PRIMARY KEY,
+                    block_number INTEGER NOT NULL,
+                    tx_index INTEGER NOT NULL,
+                    sender TEXT NOT NULL,
+                    to_addr TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    swap_structure TEXT NOT NULL DEFAULT 'MIGRATED_0_2_1',
+                    success INTEGER NOT NULL,
+                    gas_used INTEGER NOT NULL,
+                    effective_gas_price_wei TEXT NOT NULL,
+                    base_fee_wei TEXT NOT NULL,
+                    priority_fee_wei TEXT NOT NULL,
+                    reconstructed_l2_fee_wei TEXT NOT NULL,
+                    observed_protocol_events TEXT NOT NULL,
+                    observed_token_deltas TEXT NOT NULL,
+                    reconstructed_gross_pnl_status TEXT NOT NULL,
+                    estimated_net_pnl_status TEXT NOT NULL,
+                    outcome_classification TEXT NOT NULL
+                );
+                INSERT INTO collection_runs (started_utc, from_block, to_block) VALUES ('1700000001', 100, 200);",
+            )
+            .unwrap();
+        }
+
+        let conn = init_db(db.to_str().unwrap()).unwrap();
+        let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+        assert!(table_has_column(&conn, "collection_runs", "l1_oracle_errors").unwrap());
+        assert!(table_has_column(&conn, "collection_runs", "incomplete_fee_txs").unwrap());
+        assert!(table_has_column(&conn, "mev_transactions", "total_estimated_fee_wei").unwrap());
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_csv_export_path_resolution_prevents_silent_overwrite() {
+        let default_path = resolve_csv_output_path(None, false, "1700000000", 100, 200).unwrap();
+        assert_eq!(default_path, "mev_evidence_1700000000_100_200.csv");
+
+        let dir = std::env::temp_dir();
+        let existing = dir.join("cryp_qa_existing_evidence.csv");
+        std::fs::write(&existing, "tx_hash\n").unwrap();
+
+        let err = resolve_csv_output_path(Some(existing.to_str().unwrap()), false, "1700000000", 100, 200);
+        assert!(err.is_err());
+
+        let ok = resolve_csv_output_path(Some(existing.to_str().unwrap()), true, "1700000000", 100, 200).unwrap();
+        assert_eq!(ok, existing.to_str().unwrap());
+
+        let _ = std::fs::remove_file(&existing);
     }
 
     #[test]
