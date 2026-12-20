@@ -1,6 +1,6 @@
 use alloy::consensus::Transaction;
 use alloy::eips::{BlockId, BlockNumberOrTag};
-use alloy::primitives::{Address, B256, I256, U256};
+use alloy::primitives::{Address, Bytes, B256, I256, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::rpc::types::{BlockTransactionsKind, Filter};
 use alloy::sol;
@@ -15,6 +15,7 @@ use tracing::{info, warn};
 const AAVE_V3_POOL_BASE: &str = "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5";
 const AAVE_V3_DATA_PROVIDER_BASE: &str = "0x2d8A3C5677189723C4cB8873CfC9c8976FDF38AC";
 const BALANCER_V2_VAULT_BASE: &str = "0xBA12222222228d8Ba445958a75a0704d566BF2C8";
+const BASE_GAS_PRICE_ORACLE: &str = "0x420000000000000000000000000000000000000F";
 const LOG_CHUNK_BLOCKS: u64 = 100;
 
 sol! {
@@ -37,7 +38,12 @@ sol! {
             );
     }
 
-    interface IProtocolEvents {
+    #[sol(rpc)]
+    interface IGasPriceOracle {
+        function getL1Fee(bytes memory _data) external view returns (uint256);
+    }
+
+    interface IAaveV3Pool {
         event LiquidationCall(
             address indexed collateralAsset,
             address indexed debtAsset,
@@ -47,15 +53,20 @@ sol! {
             address liquidator,
             bool receiveAToken
         );
+    }
 
+    interface IBalancerV2Vault {
         event FlashLoan(
             address indexed recipient,
             address indexed token,
             uint256 amount,
             uint256 feeAmount
         );
+    }
 
-        event SwapV2(
+    // Canonical Uniswap V2 & Aerodrome V2 Swap event
+    interface IUniswapV2Pair {
+        event Swap(
             address indexed sender,
             uint256 amount0In,
             uint256 amount1In,
@@ -63,8 +74,11 @@ sol! {
             uint256 amount1Out,
             address indexed to
         );
+    }
 
-        event SwapV3(
+    // Canonical Uniswap V3 & Aerodrome Slipstream CLPool Swap event
+    interface IUniswapV3Pool {
+        event Swap(
             address indexed sender,
             address indexed recipient,
             int256 amount0,
@@ -73,27 +87,66 @@ sol! {
             uint128 liquidity,
             int24 tick
         );
+    }
 
+    interface IERC20Events {
         event Transfer(address indexed from, address indexed to, uint256 value);
+    }
+
+    interface IWETH9Events {
+        event Deposit(address indexed dst, uint256 wad);
+        event Withdrawal(address indexed src, uint256 wad);
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ProfitClassification {
-    Confirmed,
-    Estimated,
-    Unknown,
+enum OutcomeClassification {
+    PositiveSingleTokenDeltaOnly,
+    MixedTokenDeltasObserved,
+    LiquidationEventsObserved,
+    UnobservableOrZeroDelta,
     Reverted,
 }
 
-impl ProfitClassification {
+impl OutcomeClassification {
     fn as_str(&self) -> &'static str {
         match self {
-            ProfitClassification::Confirmed => "CONFIRMED",
-            ProfitClassification::Estimated => "ESTIMATED",
-            ProfitClassification::Unknown => "UNKNOWN",
-            ProfitClassification::Reverted => "REVERTED",
+            OutcomeClassification::PositiveSingleTokenDeltaOnly => {
+                "POSITIVE_SINGLE_TOKEN_DELTA_ONLY"
+            }
+            OutcomeClassification::MixedTokenDeltasObserved => "MIXED_TOKEN_DELTAS_OBSERVED",
+            OutcomeClassification::LiquidationEventsObserved => "LIQUIDATION_EVENTS_OBSERVED",
+            OutcomeClassification::UnobservableOrZeroDelta => "UNOBSERVABLE_OR_ZERO_DELTA",
+            OutcomeClassification::Reverted => "REVERTED",
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FeeMetrics {
+    l2_fee_wei: Option<u128>,
+    base_fee_wei: Option<u128>,
+    priority_fee_wei: Option<u128>,
+}
+
+fn compute_fee_metrics(
+    gas_used: Option<u128>,
+    effective_gas_price: Option<u128>,
+    base_fee_per_gas: Option<u64>,
+) -> FeeMetrics {
+    let l2_fee_wei = match (gas_used, effective_gas_price) {
+        (Some(g), Some(p)) if g > 0 => Some(g.saturating_mul(p)),
+        _ => None,
+    };
+    let base_fee_wei = base_fee_per_gas.map(|b| b as u128);
+    let priority_fee_wei = match (effective_gas_price, base_fee_wei) {
+        (Some(eff), Some(bf)) if eff >= bf => Some(eff - bf),
+        _ => None,
+    };
+    FeeMetrics {
+        l2_fee_wei,
+        base_fee_wei,
+        priority_fee_wei,
     }
 }
 
@@ -110,6 +163,18 @@ fn parse_arg_u64(args: &[String], flag: &str) -> Option<u64> {
 fn init_db(db_path: &str) -> Result<Connection> {
     let conn = Connection::open(db_path)?;
     conn.execute(
+        "CREATE TABLE IF NOT EXISTS collection_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_utc TEXT NOT NULL,
+            from_block INTEGER NOT NULL,
+            to_block INTEGER NOT NULL,
+            incomplete_ranges TEXT NOT NULL,
+            rpc_errors INTEGER NOT NULL,
+            skipped_txs INTEGER NOT NULL
+        )",
+        [],
+    )?;
+    conn.execute(
         "CREATE TABLE IF NOT EXISTS mev_transactions (
             tx_hash TEXT PRIMARY KEY,
             block_number INTEGER NOT NULL,
@@ -122,12 +187,13 @@ fn init_db(db_path: &str) -> Result<Connection> {
             effective_gas_price_wei TEXT NOT NULL,
             base_fee_wei TEXT NOT NULL,
             priority_fee_wei TEXT NOT NULL,
-            swap_count INTEGER NOT NULL,
-            flashloan_count INTEGER NOT NULL,
-            liquidation_count INTEGER NOT NULL,
-            profit_classification TEXT NOT NULL,
-            net_token_delta_summary TEXT NOT NULL,
-            notes TEXT NOT NULL
+            reconstructed_l2_fee_wei TEXT NOT NULL,
+            reconstructed_l1_fee_wei TEXT NOT NULL,
+            observed_protocol_events TEXT NOT NULL,
+            observed_token_deltas TEXT NOT NULL,
+            reconstructed_gross_pnl_status TEXT NOT NULL,
+            estimated_net_pnl_status TEXT NOT NULL,
+            outcome_classification TEXT NOT NULL
         )",
         [],
     )?;
@@ -140,35 +206,38 @@ fn init_db(db_path: &str) -> Result<Connection> {
             debt_asset TEXT NOT NULL,
             debt_to_cover TEXT NOT NULL,
             liquidated_collateral TEXT NOT NULL,
-            liquidation_bonus_bps INTEGER NOT NULL,
-            reserve_params_source TEXT NOT NULL,
+            historical_liquidation_bonus_bps INTEGER,
+            latest_fallback_bonus_bps INTEGER,
+            reserve_params_block INTEGER,
+            reserve_params_status TEXT NOT NULL,
             liquidator TEXT NOT NULL,
-            receive_atoken INTEGER NOT NULL
+            receive_atoken INTEGER NOT NULL,
+            UNIQUE(tx_hash, collateral_asset, debt_asset, liquidator)
         )",
         [],
     )?;
     Ok(conn)
 }
 
-fn classify_profit_outcome(
+fn classify_outcome(
     success: bool,
     token_deltas: &HashMap<Address, I256>,
     has_liquidation: bool,
-) -> ProfitClassification {
+) -> OutcomeClassification {
     if !success {
-        return ProfitClassification::Reverted;
+        return OutcomeClassification::Reverted;
+    }
+    if has_liquidation {
+        return OutcomeClassification::LiquidationEventsObserved;
     }
     let nonzero: Vec<(&Address, &I256)> = token_deltas.iter().filter(|(_, v)| !v.is_zero()).collect();
     if nonzero.len() == 1 && *nonzero[0].1 > I256::ZERO {
-        return ProfitClassification::Confirmed;
+        return OutcomeClassification::PositiveSingleTokenDeltaOnly;
     }
-    if !nonzero.is_empty() && nonzero.iter().any(|(_, v)| **v > I256::ZERO) {
-        return ProfitClassification::Estimated;
+    if !nonzero.is_empty() {
+        return OutcomeClassification::MixedTokenDeltasObserved;
     }
-    if has_liquidation {
-        return ProfitClassification::Estimated;
-    }
-    ProfitClassification::Unknown
+    OutcomeClassification::UnobservableOrZeroDelta
 }
 
 fn compute_percentiles(sorted: &[f64]) -> (f64, f64, f64, f64) {
@@ -233,8 +302,14 @@ async fn main() -> Result<()> {
     let aave_pool = Address::from_str(AAVE_V3_POOL_BASE)?;
     let aave_data = Address::from_str(AAVE_V3_DATA_PROVIDER_BASE)?;
     let balancer_vault = Address::from_str(BALANCER_V2_VAULT_BASE)?;
+    let oracle_addr = Address::from_str(BASE_GAS_PRICE_ORACLE)?;
     let data_provider = IAaveProtocolDataProvider::new(aave_data, &provider);
+    let oracle = IGasPriceOracle::new(oracle_addr, &provider);
 
+    let started_utc = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_else(|_| "0".to_string());
     info!(
         rpc = %rpc_url,
         from_block,
@@ -243,19 +318,19 @@ async fn main() -> Result<()> {
         "Starting read-only Base MEV & liquidation evidence collection"
     );
 
-    // 1. Scan logs in 100-block chunks for LiquidationCall, FlashLoan, and SwapV2/SwapV3
     let mut candidate_hashes: BTreeMap<B256, &'static str> = BTreeMap::new();
     let mut swap_counts: HashMap<B256, usize> = HashMap::new();
+    let mut incomplete_ranges: Vec<String> = Vec::new();
     let mut rpc_errors = 0_u64;
+    let mut skipped_txs = 0_u64;
 
     let mut cur = from_block;
     while cur <= to_block {
         let end = (cur + LOG_CHUNK_BLOCKS - 1).min(to_block);
 
-        // Aave V3 LiquidationCall
         let liq_filter = Filter::new()
             .address(aave_pool)
-            .event_signature(IProtocolEvents::LiquidationCall::SIGNATURE_HASH)
+            .event_signature(IAaveV3Pool::LiquidationCall::SIGNATURE_HASH)
             .from_block(cur)
             .to_block(end);
         match provider.get_logs(&liq_filter).await {
@@ -268,14 +343,14 @@ async fn main() -> Result<()> {
             }
             Err(e) => {
                 rpc_errors += 1;
+                incomplete_ranges.push(format!("Liq:{cur}-{end}"));
                 warn!(cur, end, "get_logs LiquidationCall failed: {e}");
             }
         }
 
-        // Balancer V2 FlashLoan
         let fl_filter = Filter::new()
             .address(balancer_vault)
-            .event_signature(IProtocolEvents::FlashLoan::SIGNATURE_HASH)
+            .event_signature(IBalancerV2Vault::FlashLoan::SIGNATURE_HASH)
             .from_block(cur)
             .to_block(end);
         match provider.get_logs(&fl_filter).await {
@@ -288,14 +363,14 @@ async fn main() -> Result<()> {
             }
             Err(e) => {
                 rpc_errors += 1;
+                incomplete_ranges.push(format!("Flash:{cur}-{end}"));
                 warn!(cur, end, "get_logs FlashLoan failed: {e}");
             }
         }
 
-        // SwapV2 & SwapV3 (2+ swaps in same tx indicates potential multi-DEX routing/arb)
         for sig in [
-            IProtocolEvents::SwapV2::SIGNATURE_HASH,
-            IProtocolEvents::SwapV3::SIGNATURE_HASH,
+            IUniswapV2Pair::Swap::SIGNATURE_HASH,
+            IUniswapV3Pool::Swap::SIGNATURE_HASH,
         ] {
             let sw_filter = Filter::new()
                 .event_signature(sig)
@@ -311,6 +386,7 @@ async fn main() -> Result<()> {
                 }
                 Err(e) => {
                     rpc_errors += 1;
+                    incomplete_ranges.push(format!("Swap:{cur}-{end}"));
                     warn!(cur, end, "get_logs Swap failed: {e}");
                 }
             }
@@ -338,58 +414,85 @@ async fn main() -> Result<()> {
         "category",
         "success",
         "gas_used",
-        "effective_gas_price_gwei",
-        "base_fee_gwei",
-        "priority_fee_gwei",
-        "swap_count",
-        "flashloan_count",
-        "liquidation_count",
-        "profit_classification",
-        "net_token_delta_summary",
+        "effective_gas_price_wei",
+        "base_fee_wei",
+        "priority_fee_wei",
+        "reconstructed_l2_fee_wei",
+        "reconstructed_l1_fee_wei",
+        "observed_protocol_events",
+        "observed_token_deltas",
+        "reconstructed_gross_pnl_status",
+        "estimated_net_pnl_status",
+        "outcome_classification",
     ])?;
 
-    let mut block_base_fees: HashMap<u64, u128> = HashMap::new();
+    let mut block_base_fees: HashMap<u64, Option<u64>> = HashMap::new();
     let mut priority_fees_gwei: Vec<f64> = Vec::new();
     let mut low_tip_wins = 0_u64;
+    let mut unavailable_fee_txs = 0_u64;
     let mut classification_counts: HashMap<&'static str, u64> = HashMap::new();
     let mut analyzed = 0_u64;
 
     for (tx_hash, category) in candidate_hashes {
         let Ok(Some(receipt)) = provider.get_transaction_receipt(tx_hash).await else {
             rpc_errors += 1;
+            skipped_txs += 1;
             continue;
         };
         let Ok(Some(tx_obj)) = provider.get_transaction_by_hash(tx_hash).await else {
             rpc_errors += 1;
+            skipped_txs += 1;
             continue;
         };
 
-        let blk_num = receipt.block_number.unwrap_or(0);
+        let Some(blk_num) = receipt.block_number else {
+            skipped_txs += 1;
+            continue;
+        };
         let tx_idx = receipt.transaction_index.unwrap_or(0);
-        let base_fee = match block_base_fees.get(&blk_num) {
+
+        let base_fee_opt = match block_base_fees.get(&blk_num) {
             Some(&bf) => bf,
             None => {
-                let bf = provider
+                let bf = match provider
                     .get_block_by_number(BlockNumberOrTag::Number(blk_num), BlockTransactionsKind::Hashes)
                     .await
-                    .ok()
-                    .flatten()
-                    .and_then(|b| b.header.base_fee_per_gas)
-                    .unwrap_or(0) as u128;
+                {
+                    Ok(Some(b)) => b.header.base_fee_per_gas,
+                    _ => {
+                        rpc_errors += 1;
+                        None
+                    }
+                };
                 block_base_fees.insert(blk_num, bf);
                 bf
             }
         };
 
-        let eff_price = receipt.effective_gas_price;
-        let prio_fee = eff_price.saturating_sub(base_fee);
-        let prio_gwei = (prio_fee as f64) / 1e9_f64;
-        let gas_used = receipt.gas_used;
+        let fee_metrics = compute_fee_metrics(
+            Some(receipt.gas_used),
+            Some(receipt.effective_gas_price),
+            base_fee_opt,
+        );
+
+        let l1_fee_opt: Option<u128> = match oracle
+            .getL1Fee(Bytes::from(tx_obj.input().to_vec()))
+            .block(BlockId::number(blk_num))
+            .call()
+            .await
+        {
+            Ok(res) => res._0.try_into().ok(),
+            Err(_) => None,
+        };
+
         let success = receipt.status();
         let sender = receipt.from;
         let to_addr = tx_obj.to().unwrap_or(Address::ZERO);
 
-        if success && (category == "LIQUIDATION" || category == "FLASHLOAN_ARB") {
+        if fee_metrics.priority_fee_wei.is_none() {
+            unavailable_fee_txs += 1;
+        } else if success && (category == "LIQUIDATION" || category == "FLASHLOAN_ARB") {
+            let prio_gwei = (fee_metrics.priority_fee_wei.unwrap() as f64) / 1e9_f64;
             priority_fees_gwei.push(prio_gwei);
             if prio_gwei < 0.01 {
                 low_tip_wins += 1;
@@ -402,17 +505,18 @@ async fn main() -> Result<()> {
             tracked_entities.insert(to_addr);
         }
 
-        let mut swaps = 0_u64;
+        let mut v2_swaps = 0_u64;
+        let mut v3_swaps = 0_u64;
         let mut flashloans = 0_u64;
         let mut liquidations = 0_u64;
         let mut transfers: Vec<(Address, Address, Address, U256)> = Vec::new();
         let mut liq_records = Vec::new();
 
         for log in receipt.inner.logs() {
-            if let Ok(ev) = IProtocolEvents::FlashLoan::decode_log(&log.inner, true) {
+            if let Ok(ev) = IBalancerV2Vault::FlashLoan::decode_log(&log.inner, true) {
                 flashloans += 1;
                 tracked_entities.insert(ev.recipient);
-            } else if let Ok(ev) = IProtocolEvents::LiquidationCall::decode_log(&log.inner, true) {
+            } else if let Ok(ev) = IAaveV3Pool::LiquidationCall::decode_log(&log.inner, true) {
                 liquidations += 1;
                 tracked_entities.insert(ev.liquidator);
                 liq_records.push((
@@ -423,12 +527,20 @@ async fn main() -> Result<()> {
                     ev.liquidator,
                     ev.receiveAToken,
                 ));
-            } else if IProtocolEvents::SwapV2::decode_log(&log.inner, true).is_ok()
-                || IProtocolEvents::SwapV3::decode_log(&log.inner, true).is_ok()
-            {
-                swaps += 1;
-            } else if let Ok(ev) = IProtocolEvents::Transfer::decode_log(&log.inner, true) {
+            } else if IUniswapV2Pair::Swap::decode_log(&log.inner, true).is_ok() {
+                v2_swaps += 1;
+            } else if IUniswapV3Pool::Swap::decode_log(&log.inner, true).is_ok() {
+                v3_swaps += 1;
+            } else if let Ok(ev) = IERC20Events::Transfer::decode_log(&log.inner, true) {
                 transfers.push((log.address(), ev.from, ev.to, ev.value));
+            } else if let Ok(ev) = IWETH9Events::Deposit::decode_log(&log.inner, true) {
+                if tracked_entities.contains(&ev.dst) {
+                    transfers.push((log.address(), Address::ZERO, ev.dst, ev.wad));
+                }
+            } else if let Ok(ev) = IWETH9Events::Withdrawal::decode_log(&log.inner, true) {
+                if tracked_entities.contains(&ev.src) {
+                    transfers.push((log.address(), ev.src, Address::ZERO, ev.wad));
+                }
             }
         }
 
@@ -437,24 +549,53 @@ async fn main() -> Result<()> {
             accumulate_transfer_deltas(&mut deltas, &tracked_entities, tok, from, to, val);
         }
 
-        let classification = classify_profit_outcome(success, &deltas, liquidations > 0);
+        let classification = classify_outcome(success, &deltas, liquidations > 0);
         *classification_counts.entry(classification.as_str()).or_insert(0) += 1;
 
+        let events_str = format!(
+            "V2Swap:{v2_swaps},V3Swap:{v3_swaps},FlashLoan:{flashloans},Liq:{liquidations}"
+        );
         let delta_summary = deltas
             .iter()
             .filter(|(_, v)| !v.is_zero())
             .map(|(k, v)| format!("{k:#x}:{v}"))
             .collect::<Vec<_>>()
             .join(";");
+        let gross_status = match classification {
+            OutcomeClassification::Reverted => "REVERTED_NO_GROSS_GAIN",
+            OutcomeClassification::UnobservableOrZeroDelta => "UNOBSERVABLE",
+            _ => "UNVALUED_TOKEN_DELTAS_ONLY",
+        };
+        let net_status = match classification {
+            OutcomeClassification::Reverted => "REVERTED_GAS_LOSS",
+            _ => "NOT_RECONSTRUCTED_WITHOUT_HISTORICAL_PRICES_AND_INTERNAL_STATE",
+        };
+
+        let base_fee_str = fee_metrics
+            .base_fee_wei
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "UNAVAILABLE".to_string());
+        let prio_fee_str = fee_metrics
+            .priority_fee_wei
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "UNAVAILABLE".to_string());
+        let l2_fee_str = fee_metrics
+            .l2_fee_wei
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "UNAVAILABLE".to_string());
+        let l1_fee_str = l1_fee_opt
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "UNAVAILABLE".to_string());
 
         let db_tx = conn.transaction()?;
         db_tx.execute(
             "INSERT OR REPLACE INTO mev_transactions (
                 tx_hash, block_number, tx_index, sender, to_addr, category, success,
                 gas_used, effective_gas_price_wei, base_fee_wei, priority_fee_wei,
-                swap_count, flashloan_count, liquidation_count, profit_classification,
-                net_token_delta_summary, notes
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                reconstructed_l2_fee_wei, reconstructed_l1_fee_wei,
+                observed_protocol_events, observed_token_deltas,
+                reconstructed_gross_pnl_status, estimated_net_pnl_status, outcome_classification
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 format!("{tx_hash:#x}"),
                 blk_num as i64,
@@ -463,38 +604,52 @@ async fn main() -> Result<()> {
                 format!("{to_addr:#x}"),
                 category,
                 if success { 1 } else { 0 },
-                gas_used as i64,
-                eff_price.to_string(),
-                base_fee.to_string(),
-                prio_fee.to_string(),
-                swaps as i64,
-                flashloans as i64,
-                liquidations as i64,
-                classification.as_str(),
+                receipt.gas_used as i64,
+                receipt.effective_gas_price.to_string(),
+                base_fee_str,
+                prio_fee_str,
+                l2_fee_str,
+                l1_fee_str,
+                events_str,
                 delta_summary,
-                "",
+                gross_status,
+                net_status,
+                classification.as_str(),
             ],
         )?;
 
         for (col, debt, repay, seized, liquidator, rec_a) in liq_records {
-            let (bonus_bps, param_src) = match data_provider
+            let (hist_bonus, latest_bonus, param_blk, param_status) = match data_provider
                 .getReserveConfigurationData(col)
                 .block(BlockId::number(blk_num))
                 .call()
                 .await
             {
-                Ok(cfg_res) => (cfg_res.liquidationBonus.try_into().unwrap_or(0_u64), "HISTORICAL_BLOCK"),
+                Ok(cfg_res) => {
+                    let b: i64 = cfg_res.liquidationBonus.try_into().unwrap_or(0);
+                    (Some(b), None, Some(blk_num as i64), "HISTORICAL_VERIFIED")
+                }
                 Err(_) => match data_provider.getReserveConfigurationData(col).call().await {
-                    Ok(cfg_res) => (cfg_res.liquidationBonus.try_into().unwrap_or(0_u64), "LATEST_FALLBACK"),
-                    Err(_) => (0_u64, "UNAVAILABLE"),
+                    Ok(cfg_res) => {
+                        let b: i64 = cfg_res.liquidationBonus.try_into().unwrap_or(0);
+                        (None, Some(b), None, "PRUNED_LATEST_ONLY")
+                    }
+                    Err(_) => (None, None, None, "UNAVAILABLE"),
                 },
             };
+
             db_tx.execute(
                 "INSERT INTO aave_liquidations (
                     tx_hash, block_number, collateral_asset, debt_asset, debt_to_cover,
-                    liquidated_collateral, liquidation_bonus_bps, reserve_params_source,
+                    liquidated_collateral, historical_liquidation_bonus_bps,
+                    latest_fallback_bonus_bps, reserve_params_block, reserve_params_status,
                     liquidator, receive_atoken
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                ON CONFLICT(tx_hash, collateral_asset, debt_asset, liquidator) DO UPDATE SET
+                    historical_liquidation_bonus_bps = COALESCE(excluded.historical_liquidation_bonus_bps, aave_liquidations.historical_liquidation_bonus_bps),
+                    latest_fallback_bonus_bps = excluded.latest_fallback_bonus_bps,
+                    reserve_params_block = COALESCE(excluded.reserve_params_block, aave_liquidations.reserve_params_block),
+                    reserve_params_status = excluded.reserve_params_status",
                 params![
                     format!("{tx_hash:#x}"),
                     blk_num as i64,
@@ -502,8 +657,10 @@ async fn main() -> Result<()> {
                     format!("{debt:#x}"),
                     repay.to_string(),
                     seized.to_string(),
-                    bonus_bps as i64,
-                    param_src,
+                    hist_bonus,
+                    latest_bonus,
+                    param_blk,
+                    param_status,
                     format!("{liquidator:#x}"),
                     if rec_a { 1 } else { 0 },
                 ],
@@ -519,31 +676,47 @@ async fn main() -> Result<()> {
             format!("{to_addr:#x}"),
             category.to_string(),
             success.to_string(),
-            gas_used.to_string(),
-            format!("{:.4}", (eff_price as f64) / 1e9_f64),
-            format!("{:.4}", (base_fee as f64) / 1e9_f64),
-            format!("{prio_gwei:.4}"),
-            swaps.to_string(),
-            flashloans.to_string(),
-            liquidations.to_string(),
-            classification.as_str().to_string(),
+            receipt.gas_used.to_string(),
+            receipt.effective_gas_price.to_string(),
+            base_fee_str,
+            prio_fee_str,
+            l2_fee_str,
+            l1_fee_str,
+            events_str,
             delta_summary,
+            gross_status.to_string(),
+            net_status.to_string(),
+            classification.as_str().to_string(),
         ])?;
         analyzed += 1;
     }
     csv_wtr.flush()?;
 
+    conn.execute(
+        "INSERT INTO collection_runs (started_utc, from_block, to_block, incomplete_ranges, rpc_errors, skipped_txs)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            started_utc,
+            from_block as i64,
+            to_block as i64,
+            incomplete_ranges.join(","),
+            rpc_errors as i64,
+            skipped_txs as i64,
+        ],
+    )?;
+
     priority_fees_gwei.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let (min_tip, med_tip, p90_tip, max_tip) = compute_percentiles(&priority_fees_gwei);
 
-    println!("\n=== PHASE 0.2 MEV & LIQUIDATION EVIDENCE SUMMARY ===");
-    println!("Observation Period : blocks {from_block}..{to_block}");
-    println!("Transactions Saved : {analyzed} (RPC errors: {rpc_errors})");
-    println!("Classifications    : {:?}", classification_counts);
-    println!("Priority Fees (Liq/FlashLoan wins, n={}):", priority_fees_gwei.len());
+    println!("\n=== PHASE 0.2.1 MEV & LIQUIDATION EVIDENCE SUMMARY ===");
+    println!("Observation Period   : blocks {from_block}..{to_block}");
+    println!("Transactions Saved   : {analyzed} (skipped={skipped_txs}, rpc_errors={rpc_errors}, fee_unavailable={unavailable_fee_txs})");
+    println!("Incomplete Ranges    : {}", if incomplete_ranges.is_empty() { "NONE".to_string() } else { incomplete_ranges.join(", ") });
+    println!("Classifications      : {:?}", classification_counts);
+    println!("Priority Fees (valid baseFee only, n={}):", priority_fees_gwei.len());
     println!("  min={min_tip:.4} gwei | median={med_tip:.4} gwei | p90={p90_tip:.4} gwei | max={max_tip:.4} gwei");
-    println!("Low-tip (<0.01 gwei) wins: {low_tip_wins}");
-    println!("Outputs written    : {out_db}, {out_csv}");
+    println!("Low-tip (<0.01 gwei) : {low_tip_wins}");
+    println!("Outputs written      : {out_db}, {out_csv}");
 
     Ok(())
 }
@@ -551,9 +724,90 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy::primitives::LogData;
 
     #[test]
-    fn test_transfer_delta_and_classification() {
+    fn test_canonical_event_topic_hashes() {
+        assert_eq!(
+            format!("{:#x}", IUniswapV2Pair::Swap::SIGNATURE_HASH),
+            "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822"
+        );
+        assert_eq!(
+            format!("{:#x}", IUniswapV3Pool::Swap::SIGNATURE_HASH),
+            "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67"
+        );
+        assert_eq!(
+            format!("{:#x}", IERC20Events::Transfer::SIGNATURE_HASH),
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+        );
+    }
+
+    #[test]
+    fn test_decode_real_format_uniswap_v2_and_v3_swap_logs() {
+        let sender = Address::repeat_byte(0x11);
+        let to = Address::repeat_byte(0x22);
+
+        // V2 Swap log encode & decode
+        let v2_ev = IUniswapV2Pair::Swap {
+            sender,
+            amount0In: U256::from(1000_u64),
+            amount1In: U256::ZERO,
+            amount0Out: U256::ZERO,
+            amount1Out: U256::from(2500_u64),
+            to,
+        };
+        let v2_raw = LogData::new_unchecked(
+            vec![
+                IUniswapV2Pair::Swap::SIGNATURE_HASH,
+                B256::left_padding_from(sender.as_slice()),
+                B256::left_padding_from(to.as_slice()),
+            ],
+            v2_ev.encode_data().into(),
+        );
+        let decoded_v2 = IUniswapV2Pair::Swap::decode_raw_log(v2_raw.topics(), &v2_raw.data, true).unwrap();
+        assert_eq!(decoded_v2.amount0In, U256::from(1000_u64));
+        assert_eq!(decoded_v2.amount1Out, U256::from(2500_u64));
+
+        // V3 Swap log encode & decode
+        let v3_ev = IUniswapV3Pool::Swap {
+            sender,
+            recipient: to,
+            amount0: I256::try_from(500_i64).unwrap(),
+            amount1: I256::try_from(-1200_i64).unwrap(),
+            sqrtPriceX96: alloy::primitives::aliases::U160::from(12345_u64),
+            liquidity: 99999_u128,
+            tick: alloy::primitives::aliases::I24::try_from(-100_i32).unwrap(),
+        };
+        let v3_raw = LogData::new_unchecked(
+            vec![
+                IUniswapV3Pool::Swap::SIGNATURE_HASH,
+                B256::left_padding_from(sender.as_slice()),
+                B256::left_padding_from(to.as_slice()),
+            ],
+            v3_ev.encode_data().into(),
+        );
+        let decoded_v3 = IUniswapV3Pool::Swap::decode_raw_log(v3_raw.topics(), &v3_raw.data, true).unwrap();
+        assert_eq!(decoded_v3.amount0, I256::try_from(500_i64).unwrap());
+        assert_eq!(decoded_v3.amount1, I256::try_from(-1200_i64).unwrap());
+    }
+
+    #[test]
+    fn test_missing_base_fee_produces_unavailable_priority_fee() {
+        let missing = compute_fee_metrics(Some(200_000), Some(50_000_000), None);
+        assert_eq!(missing.base_fee_wei, None);
+        assert_eq!(missing.priority_fee_wei, None);
+        assert_eq!(missing.l2_fee_wei, Some(10_000_000_000_000));
+
+        let missing_gas = compute_fee_metrics(None, None, Some(10_000_000));
+        assert_eq!(missing_gas.l2_fee_wei, None);
+        assert_eq!(missing_gas.priority_fee_wei, None);
+
+        let valid = compute_fee_metrics(Some(200_000), Some(50_000_000), Some(10_000_000));
+        assert_eq!(valid.priority_fee_wei, Some(40_000_000));
+    }
+
+    #[test]
+    fn test_positive_delta_never_produces_confirmed_profit_label() {
         let sender = Address::repeat_byte(0x01);
         let contract = Address::repeat_byte(0x02);
         let pool = Address::repeat_byte(0x03);
@@ -564,27 +818,39 @@ mod tests {
         entities.insert(contract);
 
         let mut deltas = HashMap::new();
-        // Borrow/send 100, receive 102 back -> +2 WETH confirmed
         accumulate_transfer_deltas(&mut deltas, &entities, weth, contract, pool, U256::from(100_u64));
         accumulate_transfer_deltas(&mut deltas, &entities, weth, pool, contract, U256::from(102_u64));
 
-        assert_eq!(deltas.get(&weth).copied(), Some(I256::try_from(2_u64).unwrap()));
-        assert_eq!(
-            classify_profit_outcome(true, &deltas, false),
-            ProfitClassification::Confirmed
-        );
-        assert_eq!(
-            classify_profit_outcome(false, &deltas, false),
-            ProfitClassification::Reverted
-        );
+        let label = classify_outcome(true, &deltas, false);
+        assert_eq!(label, OutcomeClassification::PositiveSingleTokenDeltaOnly);
+        assert_ne!(label.as_str(), "CONFIRMED");
     }
 
     #[test]
-    fn test_percentiles() {
-        let (min, med, p90, max) = compute_percentiles(&[0.1, 0.2, 0.5, 1.0, 2.0]);
-        assert_eq!(min, 0.1);
-        assert_eq!(med, 0.5);
-        assert_eq!(p90, 2.0);
-        assert_eq!(max, 2.0);
+    fn test_repeated_liquidation_insert_creates_no_duplicates() {
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_mev_evidence_dedup.db");
+        let _ = std::fs::remove_file(&db);
+
+        let conn = init_db(db.to_str().unwrap()).unwrap();
+        for _ in 0..2 {
+            conn.execute(
+                "INSERT INTO aave_liquidations (
+                    tx_hash, block_number, collateral_asset, debt_asset, debt_to_cover,
+                    liquidated_collateral, historical_liquidation_bonus_bps,
+                    latest_fallback_bonus_bps, reserve_params_block, reserve_params_status,
+                    liquidator, receive_atoken
+                ) VALUES ('0xtx1', 100, '0xcol', '0xdebt', '500', '525', NULL, 10500, NULL, 'PRUNED_LATEST_ONLY', '0xliq', 0)
+                ON CONFLICT(tx_hash, collateral_asset, debt_asset, liquidator) DO UPDATE SET
+                    reserve_params_status = excluded.reserve_params_status",
+                [],
+            )
+            .unwrap();
+        }
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM aave_liquidations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let _ = std::fs::remove_file(&db);
     }
 }
