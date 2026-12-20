@@ -25,7 +25,6 @@ use tokio::time::sleep;
 use tracing::{error, info, warn};
 
 const MULTICALL_CHUNK_SIZE: usize = 80;
-const MAX_CONCURRENT_MULTICALLS: usize = 8;
 
 sol! {
     #[sol(rpc)]
@@ -206,7 +205,6 @@ struct CandidateRoute {
     loan_wei: u128,
 }
 
-const MULTICALL_RATE_LIMIT_SLEEP_MS: u64 = 120;
 const BLOCK_HEADER_QUEUE_CAPACITY: usize = 64;
 const MAX_RECOVERY_BLOCKS_PER_GAP: u64 = 3;
 const MAX_RECOVERY_RETRIES: u32 = 2;
@@ -352,7 +350,12 @@ async fn recover_missed_blocks_with<F, Fut>(
                 }
             }
         }
-        if !succeeded {
+        if succeeded {
+            emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryOutcome {
+                block_number: missed,
+                succeeded: true,
+            });
+        } else {
             let err_msg = last_err.unwrap_or_else(|| "unknown recovery error".to_string());
             tracker.record_recovery_exhausted(missed, attempt, err_msg.clone());
             warn!(
@@ -365,8 +368,13 @@ async fn recover_missed_blocks_with<F, Fut>(
                 kind: "RECOVERY_FAILED",
                 block_number: missed,
                 expected_block: missed,
+                first_missing_block: missed,
                 missing_count: 1,
                 unrecovered_count: 1,
+            });
+            emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryOutcome {
+                block_number: missed,
+                succeeded: false,
             });
         }
     }
@@ -575,8 +583,9 @@ async fn run_ws_monitor(
                         kind: "QUEUE_OVERFLOW_DROPPED",
                         block_number: header.number,
                         expected_block: header.number,
+                        first_missing_block: header.number,
                         missing_count: 1,
-                        unrecovered_count: 1,
+                        unrecovered_count: 0,
                     });
                 }
             }
@@ -615,6 +624,7 @@ async fn run_ws_monitor(
                             kind: "DUPLICATE_HEADER",
                             block_number: ev.block_number,
                             expected_block: ev.block_number + 1,
+                            first_missing_block: ev.block_number,
                             missing_count: 0,
                             unrecovered_count: 0,
                         });
@@ -625,6 +635,7 @@ async fn run_ws_monitor(
                             kind: "OUT_OF_ORDER_HEADER",
                             block_number: ev.block_number,
                             expected_block: delivery.last_seen_block.unwrap_or(ev.block_number) + 1,
+                            first_missing_block: ev.block_number,
                             missing_count: 0,
                             unrecovered_count: 0,
                         });
@@ -639,10 +650,12 @@ async fn run_ws_monitor(
                             unrecovered_count,
                             "Block gap detected; running bounded historical recovery"
                         );
+                        let first_missing_block = ev.block_number.saturating_sub(missed_blocks.len() as u64 + unrecovered_count);
                         emit_telemetry(telemetry, PipelineTelemetryEvent::BlockDeliveryIssue {
                             kind: "BLOCK_GAP",
                             block_number: ev.block_number,
-                            expected_block: ev.block_number.saturating_sub(missed_blocks.len() as u64 + unrecovered_count),
+                            expected_block: first_missing_block,
+                            first_missing_block,
                             missing_count: missed_blocks.len() as u64 + unrecovered_count,
                             unrecovered_count,
                         });
@@ -745,38 +758,72 @@ async fn execute_multicall_chunks<T, P>(
     calls: Vec<IMulticall3::Call3>,
     block_id: Option<BlockId>,
     pace_ms: u64,
+    max_concurrent: usize,
+    telemetry: Option<&TelemetrySink>,
 ) -> Result<(Vec<IMulticall3::Result>, u64, u64)>
 where
     T: Transport + Clone,
     P: Provider<T>,
 {
+    const MAX_MULTICALL_RETRIES: u32 = 2;
     let chunks: Vec<Vec<IMulticall3::Call3>> = calls
         .chunks(MULTICALL_CHUNK_SIZE)
         .map(|c| c.to_vec())
         .collect();
 
     let mc = IMulticall3::new(multicall_addr, provider);
-    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MULTICALLS));
+    let sem = Arc::new(Semaphore::new(max_concurrent.max(1)));
     let futs = chunks.into_iter().map(|chunk| {
         let mc_ref = &mc;
         let sem_ref = Arc::clone(&sem);
         async move {
             let _permit = sem_ref.acquire().await.ok();
-            let rpc_started = Instant::now();
-            let call = mc_ref.aggregate3(chunk);
-            let res = match block_id {
-                Some(bid) => call.block(bid).call().await.map(|r| r.returnData),
-                None => call.call().await.map(|r| r.returnData),
+            let mut total_rpc_us = 0_u64;
+            let mut total_sleep_us = 0_u64;
+            let mut rpc_errors = 0_u64;
+            let mut rate_limit_429s = 0_u64;
+            let mut retries = 0_u64;
+            let mut attempt = 0_u32;
+
+            let res = loop {
+                let rpc_started = Instant::now();
+                let call = mc_ref.aggregate3(chunk.clone());
+                let call_res = match block_id {
+                    Some(bid) => call.block(bid).call().await.map(|r| r.returnData),
+                    None => call.call().await.map(|r| r.returnData),
+                };
+                total_rpc_us = total_rpc_us.saturating_add(rpc_started.elapsed().as_micros() as u64);
+
+                match call_res {
+                    Ok(data) => {
+                        if pace_ms > 0 {
+                            let sleep_started = Instant::now();
+                            sleep(Duration::from_millis(pace_ms)).await;
+                            total_sleep_us = total_sleep_us.saturating_add(sleep_started.elapsed().as_micros() as u64);
+                        }
+                        break Ok(data);
+                    }
+                    Err(e) => {
+                        rpc_errors += 1;
+                        let err_str = format!("{e:#}");
+                        let lower = err_str.to_ascii_lowercase();
+                        if lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit") {
+                            rate_limit_429s += 1;
+                        }
+                        if attempt < MAX_MULTICALL_RETRIES {
+                            attempt += 1;
+                            retries += 1;
+                            let backoff_ms = pace_ms.max(100).saturating_mul(attempt as u64);
+                            let sleep_started = Instant::now();
+                            sleep(Duration::from_millis(backoff_ms)).await;
+                            total_sleep_us = total_sleep_us.saturating_add(sleep_started.elapsed().as_micros() as u64);
+                            continue;
+                        }
+                        break Err(e);
+                    }
+                }
             };
-            let rpc_us = rpc_started.elapsed().as_micros() as u64;
-            let sleep_us = if pace_ms > 0 {
-                let sleep_started = Instant::now();
-                sleep(Duration::from_millis(pace_ms)).await;
-                sleep_started.elapsed().as_micros() as u64
-            } else {
-                0
-            };
-            (res, rpc_us, sleep_us)
+            (res, total_rpc_us, total_sleep_us, rpc_errors, rate_limit_429s, retries)
         }
     });
 
@@ -784,10 +831,38 @@ where
     let mut flat = Vec::new();
     let mut total_rpc_us = 0_u64;
     let mut total_sleep_us = 0_u64;
-    for (res, rpc_us, sleep_us) in chunk_results {
+    let mut batch_rpc_errors = 0_u64;
+    let mut batch_429s = 0_u64;
+    let mut batch_retries = 0_u64;
+    let mut first_err = None;
+    for (res, rpc_us, sleep_us, errs, r429s, ret) in chunk_results {
         total_rpc_us = total_rpc_us.max(rpc_us);
         total_sleep_us = total_sleep_us.max(sleep_us);
-        flat.extend(res?);
+        batch_rpc_errors += errs;
+        batch_429s += r429s;
+        batch_retries += ret;
+        match res {
+            Ok(data) => {
+                if first_err.is_none() {
+                    flat.extend(data);
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if batch_rpc_errors > 0 || batch_429s > 0 || batch_retries > 0 {
+        emit_telemetry(telemetry, PipelineTelemetryEvent::RpcBatchResult {
+            rpc_errors: batch_rpc_errors,
+            rate_limit_429s: batch_429s,
+            retries: batch_retries,
+        });
+    }
+    if let Some(e) = first_err {
+        return Err(e.into());
     }
     Ok((flat, total_rpc_us, total_sleep_us))
 }
@@ -1017,13 +1092,18 @@ where
         });
     }
 
-    let pace_ms = if cfg.rpc_url.contains("mainnet.base.org") {
-        MULTICALL_RATE_LIMIT_SLEEP_MS
-    } else {
-        0
-    };
-    let (mut leg1_res, rpc1_us, sleep1_us) =
-        execute_multicall_chunks(provider, multicall_addr, leg1_calls, block_id, pace_ms).await?;
+    let pace_ms = cfg.multicall_pace_ms;
+    let max_concurrent = cfg.multicall_max_concurrent.max(1);
+    let (mut leg1_res, rpc1_us, sleep1_us) = execute_multicall_chunks(
+        provider,
+        multicall_addr,
+        leg1_calls,
+        block_id,
+        pace_ms,
+        max_concurrent,
+        telemetry,
+    )
+    .await?;
     let block_number = if let Some(blk_res) = leg1_res.first() {
         if blk_res.success {
             IMulticall3::getBlockNumberCall::abi_decode_returns(&blk_res.returnData, false)
@@ -1084,8 +1164,16 @@ where
         return Ok((block_number, 0.0, String::from("none"), Vec::new()));
     }
 
-    let (leg2_res, rpc2_us, sleep2_us) =
-        execute_multicall_chunks(provider, multicall_addr, leg2_calls, block_id, pace_ms).await?;
+    let (leg2_res, rpc2_us, sleep2_us) = execute_multicall_chunks(
+        provider,
+        multicall_addr,
+        leg2_calls,
+        block_id,
+        pace_ms,
+        max_concurrent,
+        telemetry,
+    )
+    .await?;
     let rpc_quote_us = rpc1_us.saturating_add(rpc2_us);
     let rate_limit_sleep_us = sleep1_us.saturating_add(sleep2_us);
 

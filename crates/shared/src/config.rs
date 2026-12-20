@@ -30,6 +30,8 @@ pub struct SystemConfig {
     pub flash_loan_fee_bps: u128,
     pub dex_fee_bps: u128,
     pub poll_interval_ms: u64,
+    pub multicall_pace_ms: u64,
+    pub multicall_max_concurrent: usize,
     pub eth_inr_rate: f64,
     pub usd_inr_rate: f64,
     pub chainlink_eth_usd: Option<String>,
@@ -166,6 +168,13 @@ impl SystemConfig {
             poll_interval_ms: env_or("POLL_INTERVAL_MS", "3000")
                 .parse()
                 .context("Invalid POLL_INTERVAL_MS")?,
+            multicall_pace_ms: env_or("MULTICALL_PACE_MS", "120")
+                .parse()
+                .context("Invalid MULTICALL_PACE_MS")?,
+            multicall_max_concurrent: env_or("MULTICALL_MAX_CONCURRENT", "4")
+                .parse::<usize>()
+                .context("Invalid MULTICALL_MAX_CONCURRENT")?
+                .max(1),
             eth_inr_rate: env_or("ETH_INR_RATE", "300000.0")
                 .parse()
                 .context("Invalid ETH_INR_RATE")?,

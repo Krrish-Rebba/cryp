@@ -538,3 +538,14 @@
 - **Header Coalescing & Reduced Work per Block (`crates/monitor/src/lib.rs`):** Added `coalesce_to_latest_header()` to drain stale queued headers to the newest header (emitting `HeadersCoalesced`), raised `MAX_CONCURRENT_MULTICALLS` to `8`, and removed the fixed 120ms multicall pacing sleep when using a keyed RPC (`!rpc_url.contains("mainnet.base.org")`).
 - **Repaired Accounting (`bot/src/main.rs`):** Fixed `QUEUE_OVERFLOW_DROPPED` to increment `unrecovered_blocks` as well as `overflow_dropped_headers`, and separated `ws_headers_rx`, `ws_headers_enqueued`, `coalesced_skipped`, `exact_scans_ok`, `latest_scans_ok`, `unique_exact_blocks_ok`, `recovered_blocks`, `unrecovered_blocks`, and `permanently_skipped` without double-counting.
 - **Verification:** `cargo test --workspace --locked --offline` (`27 passed, 0 failed`: 6 in `monitor`, 2 in `main.rs`, 15 in `mev_evidence.rs`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --locked --offline` (`40.29s`, exit code `0`). `DRY_RUN=true`, ₹0 deployed capital.
+
+
+### Step 63: Phase 0.6.1.1 — Block-Identity Telemetry Accounting and Configurable RPC Pacing
+- **Block-Identity Reconciliation (`crates/shared/src/types.rs`, `crates/monitor/src/lib.rs`, `bot/src/main.rs`):**
+  - Added `first_missing_block: u64` to `PipelineTelemetryEvent::BlockDeliveryIssue`, plus `RecoveryOutcome { block_number, succeeded }` and `RpcBatchResult { rpc_errors, rate_limit_429s, retries }`.
+  - `QUEUE_OVERFLOW_DROPPED` no longer adds to `permanently_unrecovered_blocks` immediately; it records `overflow_dropped_headers` and `overflow_dropped_blocks`. Subsequent `BLOCK_GAP` and `RecoveryOutcome` reconcile by exact block number (`HashSet<u64>`), ensuring each permanently unrecovered block is counted at most once and any block present in `unique_exact_blocks_ok` or `recovery_succeeded_blocks` is excluded.
+  - `HeadersCoalesced` is tracked separately as `coalesced_headers` and never added into `permanently_unrecovered_blocks`.
+- **Configurable Multicall Pacing & Error Telemetry (`crates/shared/src/config.rs`, `crates/monitor/src/lib.rs`):**
+  - Replaced the `cfg.rpc_url.contains("mainnet.base.org")` heuristic with explicit `MULTICALL_PACE_MS` (default `120`) and `MULTICALL_MAX_CONCURRENT` (default `4`).
+  - Added bounded chunk retry (up to 2 retries with backoff) and `RpcBatchResult` telemetry recording `rpc_errors`, `rate_limit_429s`, and `retries`.
+- **Verification:** `cargo test --workspace --locked --offline` (`31 passed, 0 failed`: 6 in `main.rs`, 15 in `mev_evidence.rs`, 6 in `monitor`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --locked --offline` (`30.00s`, exit code `0`). `DRY_RUN=true`, ₹0 deployed capital.

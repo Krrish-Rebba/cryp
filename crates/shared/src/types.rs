@@ -90,8 +90,18 @@ pub enum PipelineTelemetryEvent {
         kind: &'static str,
         block_number: u64,
         expected_block: u64,
+        first_missing_block: u64,
         missing_count: u64,
         unrecovered_count: u64,
+    },
+    RecoveryOutcome {
+        block_number: u64,
+        succeeded: bool,
+    },
+    RpcBatchResult {
+        rpc_errors: u64,
+        rate_limit_429s: u64,
+        retries: u64,
     },
     SignalFilteredOut {
         block_number: u64,

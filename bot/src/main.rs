@@ -28,7 +28,7 @@ struct LatencyTelemetryAggregator {
     latest_state_scans_ok: u64,
     unique_exact_blocks_ok: HashSet<u64>,
     block_scan_failures: u64,
-    headers_coalesced_skipped: u64,
+    coalesced_headers: u64,
     ws_rx_to_consume_us: Vec<u64>,
     consume_to_scan_start_us: Vec<u64>,
     rpc_quote_us: Vec<u64>,
@@ -46,10 +46,17 @@ struct LatencyTelemetryAggregator {
     sim_failures: u64,
     sim_failure_reasons: BTreeMap<&'static str, u64>,
     block_gaps: u64,
-    unrecovered_blocks: u64,
     duplicate_headers: u64,
     out_of_order_headers: u64,
     overflow_dropped_headers: u64,
+    overflow_dropped_blocks: HashSet<u64>,
+    recovery_attempted_blocks: HashSet<u64>,
+    recovery_succeeded_blocks: HashSet<u64>,
+    recovery_failed_blocks: HashSet<u64>,
+    permanently_unrecovered_blocks: HashSet<u64>,
+    rpc_errors: u64,
+    rpc_429_errors: u64,
+    rpc_retries: u64,
     signal_backpressure_events: u64,
     max_signal_queue_depth: usize,
 }
@@ -79,6 +86,7 @@ impl LatencyTelemetryAggregator {
                     ScanMode::ExactBlock => {
                         self.exact_block_scans_ok += 1;
                         self.unique_exact_blocks_ok.insert(block_number);
+                        self.permanently_unrecovered_blocks.remove(&block_number);
                     }
                     ScanMode::LatestState => {
                         self.latest_state_scans_ok += 1;
@@ -97,11 +105,13 @@ impl LatencyTelemetryAggregator {
                 total == 1 || total % 20 == 0
             }
             PipelineTelemetryEvent::HeadersCoalesced { skipped_count, .. } => {
-                self.headers_coalesced_skipped += skipped_count;
+                self.coalesced_headers += skipped_count;
                 false
             }
             PipelineTelemetryEvent::BlockDeliveryIssue {
                 kind,
+                block_number,
+                first_missing_block,
                 unrecovered_count,
                 missing_count,
                 ..
@@ -109,17 +119,58 @@ impl LatencyTelemetryAggregator {
                 match kind {
                     "BLOCK_GAP" => {
                         self.block_gaps += 1;
-                        self.unrecovered_blocks += unrecovered_count;
+                        for blk in first_missing_block..first_missing_block.saturating_add(unrecovered_count) {
+                            if !self.unique_exact_blocks_ok.contains(&blk)
+                                && !self.recovery_succeeded_blocks.contains(&blk)
+                            {
+                                self.permanently_unrecovered_blocks.insert(blk);
+                            }
+                        }
                     }
                     "DUPLICATE_HEADER" => self.duplicate_headers += 1,
                     "OUT_OF_ORDER_HEADER" => self.out_of_order_headers += 1,
                     "QUEUE_OVERFLOW_DROPPED" => {
                         self.overflow_dropped_headers += missing_count;
-                        self.unrecovered_blocks += unrecovered_count;
+                        self.overflow_dropped_blocks.insert(block_number);
                     }
-                    "RECOVERY_FAILED" => self.unrecovered_blocks += unrecovered_count,
+                    "RECOVERY_FAILED" => {
+                        self.recovery_attempted_blocks.insert(block_number);
+                        if !self.recovery_succeeded_blocks.contains(&block_number)
+                            && !self.unique_exact_blocks_ok.contains(&block_number)
+                        {
+                            self.recovery_failed_blocks.insert(block_number);
+                            self.permanently_unrecovered_blocks.insert(block_number);
+                        }
+                    }
                     _ => {}
                 }
+                false
+            }
+            PipelineTelemetryEvent::RecoveryOutcome {
+                block_number,
+                succeeded,
+            } => {
+                self.recovery_attempted_blocks.insert(block_number);
+                if succeeded {
+                    self.recovery_succeeded_blocks.insert(block_number);
+                    self.recovery_failed_blocks.remove(&block_number);
+                    self.permanently_unrecovered_blocks.remove(&block_number);
+                } else if !self.recovery_succeeded_blocks.contains(&block_number)
+                    && !self.unique_exact_blocks_ok.contains(&block_number)
+                {
+                    self.recovery_failed_blocks.insert(block_number);
+                    self.permanently_unrecovered_blocks.insert(block_number);
+                }
+                false
+            }
+            PipelineTelemetryEvent::RpcBatchResult {
+                rpc_errors,
+                rate_limit_429s,
+                retries,
+            } => {
+                self.rpc_errors += rpc_errors;
+                self.rpc_429_errors += rate_limit_429s;
+                self.rpc_retries += retries;
                 false
             }
             PipelineTelemetryEvent::SignalFilteredOut { prefilter_us, .. } => {
@@ -273,11 +324,12 @@ async fn main() -> Result<()> {
         let mut agg = LatencyTelemetryAggregator::default();
         while let Some(ev) = telem_rx.recv().await {
             if agg.record(ev) {
-                let total_skipped = agg.unrecovered_blocks + agg.headers_coalesced_skipped;
                 info!(
                     ws_headers_rx = telem_counters.ws_headers_received.load(Ordering::Relaxed),
                     ws_headers_enqueued = telem_counters.ws_headers_enqueued.load(Ordering::Relaxed),
-                    coalesced_skipped = agg.headers_coalesced_skipped,
+                    coalesced_headers = agg.coalesced_headers,
+                    overflow_dropped_headers = agg.overflow_dropped_headers,
+                    overflow_dropped_blocks = agg.overflow_dropped_blocks.len(),
                     realtime_blocks = agg.blocks_scanned_realtime,
                     recovered_blocks = agg.blocks_scanned_recovery,
                     exact_scans_ok = agg.exact_block_scans_ok,
@@ -285,11 +337,15 @@ async fn main() -> Result<()> {
                     unique_exact_blocks_ok = agg.unique_exact_blocks_ok.len(),
                     scan_failures = agg.block_scan_failures,
                     gaps = agg.block_gaps,
-                    unrecovered_blocks = agg.unrecovered_blocks,
-                    permanently_skipped = total_skipped,
+                    recovery_attempted_blocks = agg.recovery_attempted_blocks.len(),
+                    recovery_succeeded_blocks = agg.recovery_succeeded_blocks.len(),
+                    recovery_failed_blocks = agg.recovery_failed_blocks.len(),
+                    permanently_unrecovered_blocks = agg.permanently_unrecovered_blocks.len(),
                     dups = agg.duplicate_headers,
                     ooo = agg.out_of_order_headers,
-                    hdr_dropped = agg.overflow_dropped_headers,
+                    rpc_errors = agg.rpc_errors,
+                    rpc_429_errors = agg.rpc_429_errors,
+                    rpc_retries = agg.rpc_retries,
                     raw = agg.raw_candidates,
                     filtered_out = agg.filtered_out,
                     stale = agg.stale_signals,
@@ -426,16 +482,18 @@ mod tests {
             kind: "QUEUE_OVERFLOW_DROPPED",
             block_number: 101,
             expected_block: 101,
+            first_missing_block: 101,
             missing_count: 1,
-            unrecovered_count: 1,
+            unrecovered_count: 0,
         });
         agg.record(PipelineTelemetryEvent::HeadersCoalesced {
             skipped_count: 3,
             latest_block_number: 105,
         });
         assert_eq!(agg.overflow_dropped_headers, 1);
-        assert_eq!(agg.unrecovered_blocks, 1);
-        assert_eq!(agg.headers_coalesced_skipped, 3);
+        assert_eq!(agg.overflow_dropped_blocks.len(), 1);
+        assert_eq!(agg.permanently_unrecovered_blocks.len(), 0);
+        assert_eq!(agg.coalesced_headers, 3);
 
         agg.record(PipelineTelemetryEvent::SignalStale {
             block_number: 100,
@@ -450,5 +508,183 @@ mod tests {
         assert_eq!(agg.stale_signals, 1);
         assert_eq!(agg.signal_backpressure_events, 1);
         assert_eq!(agg.max_signal_queue_depth, 128);
+    }
+
+    #[test]
+    fn test_single_overflow_drop_then_gap_recovery_no_double_count() {
+        let mut agg = LatencyTelemetryAggregator::default();
+        // Block 101 dropped at queue overflow, then block 102 triggers BLOCK_GAP for 101
+        agg.record(PipelineTelemetryEvent::BlockDeliveryIssue {
+            kind: "QUEUE_OVERFLOW_DROPPED",
+            block_number: 101,
+            expected_block: 101,
+            first_missing_block: 101,
+            missing_count: 1,
+            unrecovered_count: 0,
+        });
+        agg.record(PipelineTelemetryEvent::BlockDeliveryIssue {
+            kind: "BLOCK_GAP",
+            block_number: 102,
+            expected_block: 101,
+            first_missing_block: 101,
+            missing_count: 1,
+            unrecovered_count: 0,
+        });
+        agg.record(PipelineTelemetryEvent::RecoveryOutcome {
+            block_number: 101,
+            succeeded: true,
+        });
+        assert_eq!(agg.overflow_dropped_headers, 1);
+        assert_eq!(agg.overflow_dropped_blocks.len(), 1);
+        assert_eq!(agg.recovery_attempted_blocks.len(), 1);
+        assert_eq!(agg.recovery_succeeded_blocks.len(), 1);
+        assert_eq!(agg.recovery_failed_blocks.len(), 0);
+        assert_eq!(agg.permanently_unrecovered_blocks.len(), 0);
+    }
+
+    #[test]
+    fn test_multi_overflow_drop_then_gap_detection() {
+        let mut agg = LatencyTelemetryAggregator::default();
+        for blk in 201..=202 {
+            agg.record(PipelineTelemetryEvent::BlockDeliveryIssue {
+                kind: "QUEUE_OVERFLOW_DROPPED",
+                block_number: blk,
+                expected_block: blk,
+                first_missing_block: blk,
+                missing_count: 1,
+                unrecovered_count: 0,
+            });
+        }
+        agg.record(PipelineTelemetryEvent::BlockDeliveryIssue {
+            kind: "BLOCK_GAP",
+            block_number: 203,
+            expected_block: 201,
+            first_missing_block: 201,
+            missing_count: 2,
+            unrecovered_count: 0,
+        });
+        agg.record(PipelineTelemetryEvent::RecoveryOutcome {
+            block_number: 201,
+            succeeded: true,
+        });
+        agg.record(PipelineTelemetryEvent::BlockDeliveryIssue {
+            kind: "RECOVERY_FAILED",
+            block_number: 202,
+            expected_block: 202,
+            first_missing_block: 202,
+            missing_count: 1,
+            unrecovered_count: 1,
+        });
+        agg.record(PipelineTelemetryEvent::RecoveryOutcome {
+            block_number: 202,
+            succeeded: false,
+        });
+        assert_eq!(agg.overflow_dropped_headers, 2);
+        assert_eq!(agg.recovery_attempted_blocks.len(), 2);
+        assert_eq!(agg.recovery_succeeded_blocks.len(), 1);
+        assert_eq!(agg.recovery_failed_blocks.len(), 1);
+        assert_eq!(agg.permanently_unrecovered_blocks, HashSet::from([202]));
+    }
+
+    #[test]
+    fn test_coalesced_headers_full_and_partial_recovery() {
+        // Case 1: Coalesced 2 headers (301, 302) when 303 arrives -> both recover
+        let mut full = LatencyTelemetryAggregator::default();
+        full.record(PipelineTelemetryEvent::HeadersCoalesced {
+            skipped_count: 2,
+            latest_block_number: 303,
+        });
+        full.record(PipelineTelemetryEvent::BlockDeliveryIssue {
+            kind: "BLOCK_GAP",
+            block_number: 303,
+            expected_block: 301,
+            first_missing_block: 301,
+            missing_count: 2,
+            unrecovered_count: 0,
+        });
+        full.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 301, succeeded: true });
+        full.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 302, succeeded: true });
+        assert_eq!(full.coalesced_headers, 2);
+        assert_eq!(full.recovery_succeeded_blocks.len(), 2);
+        assert_eq!(full.permanently_unrecovered_blocks.len(), 0);
+
+        // Case 2: Coalesced 2 headers (401, 402) -> 401 succeeds, 402 fails
+        let mut partial = LatencyTelemetryAggregator::default();
+        partial.record(PipelineTelemetryEvent::HeadersCoalesced {
+            skipped_count: 2,
+            latest_block_number: 403,
+        });
+        partial.record(PipelineTelemetryEvent::BlockDeliveryIssue {
+            kind: "BLOCK_GAP",
+            block_number: 403,
+            expected_block: 401,
+            first_missing_block: 401,
+            missing_count: 2,
+            unrecovered_count: 0,
+        });
+        partial.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 401, succeeded: true });
+        partial.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 402, succeeded: false });
+        assert_eq!(partial.coalesced_headers, 2);
+        assert_eq!(partial.recovery_succeeded_blocks, HashSet::from([401]));
+        assert_eq!(partial.recovery_failed_blocks, HashSet::from([402]));
+        assert_eq!(partial.permanently_unrecovered_blocks, HashSet::from([402]));
+    }
+
+    #[test]
+    fn test_gap_exceeding_max_recovery_and_mixed_reconciliation() {
+        // Gap of 5 blocks (501..=505) when 506 arrives:
+        // 501, 502 are unrecovered beyond MAX_RECOVERY_BLOCKS_PER_GAP (3)
+        // 503, 504, 505 are attempted; 503 & 504 succeed, 505 fails.
+        // Also 501 and 503 were earlier reported as QUEUE_OVERFLOW_DROPPED, and 504 was coalesced.
+        let mut agg = LatencyTelemetryAggregator::default();
+        for blk in [501, 503] {
+            agg.record(PipelineTelemetryEvent::BlockDeliveryIssue {
+                kind: "QUEUE_OVERFLOW_DROPPED",
+                block_number: blk,
+                expected_block: blk,
+                first_missing_block: blk,
+                missing_count: 1,
+                unrecovered_count: 0,
+            });
+        }
+        agg.record(PipelineTelemetryEvent::HeadersCoalesced {
+            skipped_count: 1,
+            latest_block_number: 506,
+        });
+        agg.record(PipelineTelemetryEvent::BlockDeliveryIssue {
+            kind: "BLOCK_GAP",
+            block_number: 506,
+            expected_block: 501,
+            first_missing_block: 501,
+            missing_count: 5,
+            unrecovered_count: 2,
+        });
+        agg.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 503, succeeded: true });
+        agg.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 504, succeeded: true });
+        agg.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 505, succeeded: false });
+        agg.record(PipelineTelemetryEvent::BlockDeliveryIssue {
+            kind: "RECOVERY_FAILED",
+            block_number: 505,
+            expected_block: 505,
+            first_missing_block: 505,
+            missing_count: 1,
+            unrecovered_count: 1,
+        });
+        agg.record(PipelineTelemetryEvent::RpcBatchResult {
+            rpc_errors: 2,
+            rate_limit_429s: 1,
+            retries: 1,
+        });
+
+        assert_eq!(agg.overflow_dropped_headers, 2);
+        assert_eq!(agg.coalesced_headers, 1);
+        assert_eq!(agg.recovery_attempted_blocks, HashSet::from([503, 504, 505]));
+        assert_eq!(agg.recovery_succeeded_blocks, HashSet::from([503, 504]));
+        assert_eq!(agg.recovery_failed_blocks, HashSet::from([505]));
+        // Exact once: 501, 502 (beyond cap) + 505 (recovery failed); 503 & 504 excluded because recovered
+        assert_eq!(agg.permanently_unrecovered_blocks, HashSet::from([501, 502, 505]));
+        assert_eq!(agg.rpc_errors, 2);
+        assert_eq!(agg.rpc_429_errors, 1);
+        assert_eq!(agg.rpc_retries, 1);
     }
 }
