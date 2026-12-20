@@ -507,3 +507,27 @@
 - **Defect 1 Fixed (Recovery Failure Accounting & Bounded Retries):** Replaced `let _ = scan_watchlist(...).await` with `recover_missed_blocks_with()` (`MAX_RECOVERY_RETRIES = 2`, 3 attempts total per missed block at exact `BlockId::number(missed)`). Separated `recovery_attempts`, `recovery_successes`, `recovery_failures`, and `failed_recovery_blocks` in `BlockDeliveryTracker`, incrementing `recovery_successes` only on actual scan success and recording exhausted blocks in `unrecovered_blocks_total` + `RECOVERY_FAILED` telemetry.
 - **Defect 2 Fixed (Out-of-Order Headers Discarded from Real-Time Path):** `BlockDeliveryAction::ProcessOutOfOrder` now emits `OUT_OF_ORDER_HEADER` telemetry and `continue`s without updating `latest_block_tx` or entering the real-time `None` (`latest`) scan path. `BlockDeliveryTracker::last_seen_block` remains strictly monotonic.
 - **Verification:** `cargo test --workspace --locked --offline` (`26 passed, 0 failed`: 5 in `monitor` including `test_recovery_retries_failures_and_exact_block_id`, 2 in `main.rs`, 15 in `mev_evidence.rs`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --locked --offline` (`26.92s`, exit code `0`).
+
+
+### Step 60: Phase 0.6 — Read-Only Shadow Validation (`DRY_RUN=true`, ₹0 Deployed Capital)
+- **Run Window:** `2026-12-20T16:27:01Z` to `2026-12-20T16:30:15Z` (~180s active polling, blocks `72968344..72969123`, `rpc=https://mainnet.base.org`, `ws=None`, `pairs=10`, `min_net_inr=1.0`, `dry_run=true`).
+- **Detection & Block Coverage:**
+  - HTTP polling mode (`ws=None` in `.env`) completed **35 polls** (~4.5s/poll) across a 779-block span (`72968344..72969123`).
+  - Telemetry snapshot at `poll=20`: `realtime_blocks=20`, `recovered_blocks=0`, `recovery_attempts=0`, `recovery_successes=0`, `recovery_failures=0`, `unrecovered_blocks=0`, `telem_attempted=21`, `telem_delivered=21`, `telem_dropped=0`.
+  - Found **1** raw positive-gross candidate at `poll=20` (`filtered_out=1`), and observed `best_spread_bps="+0.17"` (`CFG_0 AeroCL(1)->V3(100)`) at `poll=35`.
+- **Economics:** `sim_total=0`, `sim_ok=0`, `paper_trades=0`. No candidate survived the permissive lower-bound cost floor (`100k gas * 0.001 gwei + INR 1.0` pre-tax equivalent) during the 3-minute HTTP polling window.
+- **Measured Stage Latencies (`poll=20`, n=20):**
+  - `cpu_route`: `n=20 p50=0.96 p90=1.17 p95=1.25 p99=1.26 max=1.26ms`
+  - `cpu_prefilter`: `n=21 p50=0.00 p90=0.00 p95=0.00 p99=0.00 max=0.00ms`
+  - `rpc_quote`: `n=20 p50=1154.76 p90=1333.09 p95=1366.21 p99=1387.24 max=1387.24ms`
+  - `rate_sleep`: `n=20 p50=271.57 p90=274.21 p95=279.24 p99=280.42 max=280.42ms`
+  - `sim`: `n=0 (UNAVAILABLE)`, `total_ws`: `n=0 (UNAVAILABLE)` (`ws=None`).
+
+
+### Step 61: Phase 0.6 — 15-Minute Continuous WebSocket Shadow Validation (`0c5915e`, `DRY_RUN=true`, ₹0 Capital)
+- **Block Cadence Verification:** Checked Base Mainnet blocks `72968344` (`ts=1797784044`) and `72969123` (`ts=1797784200`): `779` blocks in `156s` = **`0.2003 s/block` (~5 blocks/s)**, explaining the prior 779-block span.
+- **15-Minute WS Shadow Run (`2026-12-20T16:35:19Z` to `16:50:39Z`, blocks `72970780..72975183`+):**
+  - **WS Subscription & Block Delivery:** Connected to Alchemy Base WS (`newHeads` active, 0 disconnects). `ws_headers_rx=4539`, `realtime_blocks=137`, `recovered_blocks=203`, `unique_blocks_ok=319`, `scan_failures=0`, `gaps=69`, `unrecovered_blocks=755`, `dups=0`, `ooo=0`, `hdr_dropped=4337` (bounded `mpsc(64)` overflowed because `rpc_quote` + `rate_sleep` = `~942 ms/scan` vs `200 ms` block cadence).
+  - **Detection & Economics:** `raw=16`, `filtered_out=16`, `stale=0`, `sim_total=0`, `sim_ok=0`, `sim_fail=0`, `paper_trades=0`. All 16 positive-gross candidates fell below the permissive lower-bound floor (`100k gas * 0.001 gwei + INR 1.0` pre-tax).
+  - **Latencies (`16:50:39Z`):** `cpu_route` (`n=340 p50=1.06 p90=1.46 p95=1.59 p99=1.82 max=2.51ms`), `cpu_prefilter` (`n=356 p50=0.00 p99=0.01 max=0.01ms`), `rpc_quote` (`n=340 p50=671.88 p90=694.37 p95=715.61 p99=984.12 max=1236.43ms`), `rate_sleep` (`n=340 p50=269.88 p90=273.02 p95=273.98 p99=279.12 max=281.01ms`), `sig_q_wait/sim/total_ws = n=0 (UNAVAILABLE)`.
+  - **Telemetry:** `telem_attempted=4762`, `telem_delivered=4762`, `telem_dropped=0`.
