@@ -17,7 +17,7 @@ const AAVE_V3_DATA_PROVIDER_BASE: &str = "0x2d8A3C5677189723C4cB8873CfC9c8976FDF
 const BALANCER_V2_VAULT_BASE: &str = "0xBA12222222228d8Ba445958a75a0704d566BF2C8";
 const BASE_GAS_PRICE_ORACLE: &str = "0x420000000000000000000000000000000000000F";
 const LOG_CHUNK_BLOCKS: u64 = 100;
-const CURRENT_SCHEMA_VERSION: i32 = 2;
+const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 sol! {
     #[sol(rpc)]
@@ -204,6 +204,122 @@ fn compute_completeness_status(
         "COMPLETE"
     } else {
         "INCOMPLETE"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct L1FeeResolution {
+    actual_l1_fee_wei: Option<u128>,
+    estimated_l1_data_fee_wei: Option<u128>,
+    l1_fee_method: &'static str,
+    l1_for_total: Option<u128>,
+    l1_oracle_error: bool,
+    l1_fee_incomplete: bool,
+}
+
+/// Resolves Base L1 fee accounting without requiring `GasPriceOracle.getL1Fee` when the
+/// transaction receipt already provides `actual_l1_fee_wei` (`l1Fee`).
+fn resolve_l1_fee_accounting(
+    actual_l1_fee_opt: Option<u128>,
+    oracle_fallback_result: Option<Result<u128, ()>>,
+) -> L1FeeResolution {
+    if let Some(actual) = actual_l1_fee_opt {
+        return L1FeeResolution {
+            actual_l1_fee_wei: Some(actual),
+            estimated_l1_data_fee_wei: None,
+            l1_fee_method: "RECEIPT_L1_FEE",
+            l1_for_total: Some(actual),
+            l1_oracle_error: false,
+            l1_fee_incomplete: false,
+        };
+    }
+    match oracle_fallback_result {
+        Some(Ok(est)) => L1FeeResolution {
+            actual_l1_fee_wei: None,
+            estimated_l1_data_fee_wei: Some(est),
+            l1_fee_method: "ORACLE_GETL1FEE_CALLDATA_ESTIMATE",
+            l1_for_total: Some(est),
+            l1_oracle_error: false,
+            l1_fee_incomplete: false,
+        },
+        Some(Err(())) => L1FeeResolution {
+            actual_l1_fee_wei: None,
+            estimated_l1_data_fee_wei: None,
+            l1_fee_method: "UNAVAILABLE",
+            l1_for_total: None,
+            l1_oracle_error: true,
+            l1_fee_incomplete: true,
+        },
+        None => L1FeeResolution {
+            actual_l1_fee_wei: None,
+            estimated_l1_data_fee_wei: None,
+            l1_fee_method: "UNAVAILABLE",
+            l1_for_total: None,
+            l1_oracle_error: false,
+            l1_fee_incomplete: true,
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AaveReserveParamResolution {
+    historical_liquidation_bonus_bps: Option<i64>,
+    latest_fallback_bonus_bps: Option<i64>,
+    reserve_params_block: Option<i64>,
+    reserve_params_status: &'static str,
+}
+
+/// Resolves Aave V3 reserve parameters while strictly preserving the distinction between
+/// historical block state (`HISTORICAL_VERIFIED`), archive-pruned latest fallback
+/// (`PRUNED_LATEST_ONLY`), and complete unavailability (`UNAVAILABLE`).
+fn resolve_aave_reserve_params(
+    blk_num: u64,
+    historical_result: Result<i64, ()>,
+    latest_fallback_result: Option<Result<i64, ()>>,
+) -> AaveReserveParamResolution {
+    match historical_result {
+        Ok(b) => AaveReserveParamResolution {
+            historical_liquidation_bonus_bps: Some(b),
+            latest_fallback_bonus_bps: None,
+            reserve_params_block: Some(blk_num as i64),
+            reserve_params_status: "HISTORICAL_VERIFIED",
+        },
+        Err(()) => match latest_fallback_result {
+            Some(Ok(b)) => AaveReserveParamResolution {
+                historical_liquidation_bonus_bps: None,
+                latest_fallback_bonus_bps: Some(b),
+                reserve_params_block: None,
+                reserve_params_status: "PRUNED_LATEST_ONLY",
+            },
+            _ => AaveReserveParamResolution {
+                historical_liquidation_bonus_bps: None,
+                latest_fallback_bonus_bps: None,
+                reserve_params_block: None,
+                reserve_params_status: "UNAVAILABLE",
+            },
+        },
+    }
+}
+
+/// Separate liquidation-parameter completeness status.
+///
+/// Overall run `COMPLETE` reflects log/receipt/block/L1+L2-fee/oracle completeness;
+/// Aave historical parameter completeness is tracked separately here so archive-pruned
+/// fallback (`PRUNED_LATEST_ONLY`) is never misclassified as `HISTORICAL_VERIFIED` or as an
+/// unexplained generic `rpc_errors` failure.
+fn compute_aave_param_completeness(
+    hist_verified: u64,
+    pruned_latest_only: u64,
+    unavailable: u64,
+) -> &'static str {
+    if hist_verified == 0 && pruned_latest_only == 0 && unavailable == 0 {
+        "NO_LIQUIDATIONS_OBSERVED"
+    } else if unavailable > 0 {
+        "INCOMPLETE_UNAVAILABLE"
+    } else if pruned_latest_only > 0 {
+        "PARTIAL_PRUNED_LATEST_ONLY"
+    } else {
+        "HISTORICALLY_COMPLETE"
     }
 }
 
@@ -459,7 +575,10 @@ fn init_db(db_path: &str) -> Result<Connection> {
                     incomplete_fee_txs INTEGER NOT NULL DEFAULT 0,
                     l1_oracle_errors INTEGER NOT NULL DEFAULT 0,
                     rpc_errors INTEGER NOT NULL DEFAULT 0,
-                    skipped_txs INTEGER NOT NULL DEFAULT 0
+                    skipped_txs INTEGER NOT NULL DEFAULT 0,
+                    aave_pruned_fallback_count INTEGER NOT NULL DEFAULT 0,
+                    aave_param_unavailable_count INTEGER NOT NULL DEFAULT 0,
+                    aave_param_completeness TEXT NOT NULL DEFAULT 'NO_LIQUIDATIONS_OBSERVED'
                 );",
             )?;
         } else {
@@ -470,6 +589,9 @@ fn init_db(db_path: &str) -> Result<Connection> {
                 ("missing_blocks", "INTEGER NOT NULL DEFAULT 0"),
                 ("incomplete_fee_txs", "INTEGER NOT NULL DEFAULT 0"),
                 ("l1_oracle_errors", "INTEGER NOT NULL DEFAULT 0"),
+                ("aave_pruned_fallback_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("aave_param_unavailable_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("aave_param_completeness", "TEXT NOT NULL DEFAULT 'NO_LIQUIDATIONS_OBSERVED'"),
             ];
             for (col, def) in adds {
                 if !table_has_column(&tx, "collection_runs", col)? {
@@ -637,6 +759,9 @@ async fn main() -> Result<()> {
     let mut l1_oracle_errors = 0_u64;
     let mut rpc_errors = 0_u64;
     let mut skipped_txs = 0_u64;
+    let mut aave_hist_verified = 0_u64;
+    let mut aave_pruned_fallback = 0_u64;
+    let mut aave_param_unavailable = 0_u64;
 
     let mut cur = from_block;
     while cur <= to_block {
@@ -794,7 +919,8 @@ async fn main() -> Result<()> {
             base_fee_opt,
         );
 
-        // Check actual OP-Stack receipt `l1Fee` field via raw JSON-RPC receipt
+        // Check actual OP-Stack receipt `l1Fee` field via raw JSON-RPC receipt first.
+        // Only call GasPriceOracle.getL1Fee() when receipt `l1Fee` is unavailable.
         let actual_l1_fee_opt = match provider
             .raw_request::<_, serde_json::Value>("eth_getTransactionReceipt".into(), (tx_hash,))
             .await
@@ -803,24 +929,30 @@ async fn main() -> Result<()> {
             Err(_) => None,
         };
 
-        let est_l1_fee_opt: Option<u128> = match oracle
-            .getL1Fee(Bytes::from(tx_obj.input().to_vec()))
-            .block(BlockId::number(blk_num))
-            .call()
-            .await
-        {
-            Ok(res) => res._0.try_into().ok(),
-            Err(_) => {
-                l1_oracle_errors += 1;
-                None
+        let oracle_fallback_result: Option<Result<u128, ()>> = if actual_l1_fee_opt.is_none() {
+            match oracle
+                .getL1Fee(Bytes::from(tx_obj.input().to_vec()))
+                .block(BlockId::number(blk_num))
+                .call()
+                .await
+            {
+                Ok(res) => match res._0.try_into() {
+                    Ok(v) => Some(Ok(v)),
+                    Err(_) => Some(Err(())),
+                },
+                Err(_) => Some(Err(())),
             }
+        } else {
+            None
         };
 
-        let (l1_method, l1_for_total) = match (actual_l1_fee_opt, est_l1_fee_opt) {
-            (Some(actual), _) => ("RECEIPT_L1_FEE", Some(actual)),
-            (None, Some(est)) => ("ORACLE_GETL1FEE_CALLDATA_ESTIMATE", Some(est)),
-            (None, None) => ("UNAVAILABLE", None),
-        };
+        let l1_res = resolve_l1_fee_accounting(actual_l1_fee_opt, oracle_fallback_result);
+        if l1_res.l1_oracle_error {
+            l1_oracle_errors += 1;
+        }
+        let est_l1_fee_opt = l1_res.estimated_l1_data_fee_wei;
+        let l1_method = l1_res.l1_fee_method;
+        let l1_for_total = l1_res.l1_for_total;
 
         let total_fee_opt = match (fee_metrics.l2_fee_wei, l1_for_total) {
             (Some(l2), Some(l1)) => Some(l2.saturating_add(l1)),
@@ -831,7 +963,7 @@ async fn main() -> Result<()> {
         let sender = receipt.from;
         let to_addr = tx_obj.to().unwrap_or(Address::ZERO);
 
-        if fee_metrics.priority_fee_wei.is_none() || l1_for_total.is_none() {
+        if fee_metrics.priority_fee_wei.is_none() || l1_res.l1_fee_incomplete {
             incomplete_fee_txs += 1;
         }
         if success {
@@ -986,24 +1118,31 @@ async fn main() -> Result<()> {
         )?;
 
         for (col, debt, repay, seized, liquidator, rec_a) in liq_records {
-            let (hist_bonus, latest_bonus, param_blk, param_status) = match data_provider
+            let historical_res: Result<i64, ()> = match data_provider
                 .getReserveConfigurationData(col)
                 .block(BlockId::number(blk_num))
                 .call()
                 .await
             {
-                Ok(cfg_res) => {
-                    let b: i64 = cfg_res.liquidationBonus.try_into().unwrap_or(0);
-                    (Some(b), None, Some(blk_num as i64), "HISTORICAL_VERIFIED")
-                }
-                Err(_) => match data_provider.getReserveConfigurationData(col).call().await {
-                    Ok(cfg_res) => {
-                        let b: i64 = cfg_res.liquidationBonus.try_into().unwrap_or(0);
-                        (None, Some(b), None, "PRUNED_LATEST_ONLY")
-                    }
-                    Err(_) => (None, None, None, "UNAVAILABLE"),
-                },
+                Ok(cfg_res) => cfg_res.liquidationBonus.try_into().map_err(|_| ()),
+                Err(_) => Err(()),
             };
+            let latest_res: Option<Result<i64, ()>> = if historical_res.is_err() {
+                Some(
+                    match data_provider.getReserveConfigurationData(col).call().await {
+                        Ok(cfg_res) => cfg_res.liquidationBonus.try_into().map_err(|_| ()),
+                        Err(_) => Err(()),
+                    },
+                )
+            } else {
+                None
+            };
+            let aave_res = resolve_aave_reserve_params(blk_num, historical_res, latest_res);
+            match aave_res.reserve_params_status {
+                "HISTORICAL_VERIFIED" => aave_hist_verified += 1,
+                "PRUNED_LATEST_ONLY" => aave_pruned_fallback += 1,
+                _ => aave_param_unavailable += 1,
+            }
 
             db_tx.execute(
                 "INSERT INTO aave_liquidations (
@@ -1024,10 +1163,10 @@ async fn main() -> Result<()> {
                     format!("{debt:#x}"),
                     repay.to_string(),
                     seized.to_string(),
-                    hist_bonus,
-                    latest_bonus,
-                    param_blk,
-                    param_status,
+                    aave_res.historical_liquidation_bonus_bps,
+                    aave_res.latest_fallback_bonus_bps,
+                    aave_res.reserve_params_block,
+                    aave_res.reserve_params_status,
                     format!("{liquidator:#x}"),
                     if rec_a { 1 } else { 0 },
                 ],
@@ -1075,12 +1214,19 @@ async fn main() -> Result<()> {
         skipped_txs,
     );
 
+    let aave_param_completeness = compute_aave_param_completeness(
+        aave_hist_verified,
+        aave_pruned_fallback,
+        aave_param_unavailable,
+    );
+
     conn.execute(
         "INSERT INTO collection_runs (
             started_utc, from_block, to_block, completeness_status,
             failed_log_ranges, failed_receipt_lookups, missing_blocks,
-            incomplete_fee_txs, l1_oracle_errors, rpc_errors, skipped_txs
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            incomplete_fee_txs, l1_oracle_errors, rpc_errors, skipped_txs,
+            aave_pruned_fallback_count, aave_param_unavailable_count, aave_param_completeness
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             started_utc,
             from_block as i64,
@@ -1093,13 +1239,20 @@ async fn main() -> Result<()> {
             l1_oracle_errors as i64,
             rpc_errors as i64,
             skipped_txs as i64,
+            aave_pruned_fallback as i64,
+            aave_param_unavailable as i64,
+            aave_param_completeness,
         ],
     )?;
 
     println!("\n=== PHASE 0.2.2 MEV & LIQUIDATION EVIDENCE SUMMARY ===");
     println!("Completeness Status  : {completeness}");
+    println!("Aave Param Status    : {aave_param_completeness} (historical_verified={aave_hist_verified}, pruned_latest_only={aave_pruned_fallback}, unavailable={aave_param_unavailable})");
     if completeness == "INCOMPLETE" {
         println!("WARNING              : Partial observations only — conclusions suppressed due to RPC/block errors.");
+    }
+    if aave_pruned_fallback > 0 || aave_param_unavailable > 0 {
+        println!("NOTICE               : Aave liquidation reserve parameters are NOT historically complete ({aave_param_completeness}).");
     }
     println!("Observation Period   : blocks {from_block}..{to_block}");
     println!("Transactions Saved   : {analyzed} (skipped={skipped_txs}, receipt_errs={failed_receipt_lookups}, missing_blocks={missing_blocks}, l1_oracle_errs={l1_oracle_errors}, rpc_errs={rpc_errors}, fee_unavailable={incomplete_fee_txs})");
@@ -1573,5 +1726,71 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_l1_fee_fallback_accounting_cases() {
+        // 1. Actual receipt fee present, oracle unavailable -> complete, no oracle error
+        let r1 = resolve_l1_fee_accounting(Some(12_345), Some(Err(())));
+        assert_eq!(r1.l1_fee_method, "RECEIPT_L1_FEE");
+        assert_eq!(r1.actual_l1_fee_wei, Some(12_345));
+        assert_eq!(r1.estimated_l1_data_fee_wei, None);
+        assert!(!r1.l1_oracle_error);
+        assert!(!r1.l1_fee_incomplete);
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0), "COMPLETE");
+
+        // 2. Actual fee absent, estimate succeeds -> complete and explicitly labelled estimated
+        let r2 = resolve_l1_fee_accounting(None, Some(Ok(9_999)));
+        assert_eq!(r2.l1_fee_method, "ORACLE_GETL1FEE_CALLDATA_ESTIMATE");
+        assert_eq!(r2.actual_l1_fee_wei, None);
+        assert_eq!(r2.estimated_l1_data_fee_wei, Some(9_999));
+        assert!(!r2.l1_oracle_error);
+        assert!(!r2.l1_fee_incomplete);
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0), "COMPLETE");
+
+        // 3. Both unavailable -> fee evidence is incomplete
+        let r3 = resolve_l1_fee_accounting(None, None);
+        assert_eq!(r3.l1_fee_method, "UNAVAILABLE");
+        assert_eq!(r3.l1_for_total, None);
+        assert!(!r3.l1_oracle_error);
+        assert!(r3.l1_fee_incomplete);
+        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 0, 0, 0), "INCOMPLETE");
+
+        // 4. Actual fee absent, oracle call fails -> oracle error + incomplete fee -> INCOMPLETE
+        let r4 = resolve_l1_fee_accounting(None, Some(Err(())));
+        assert_eq!(r4.l1_fee_method, "UNAVAILABLE");
+        assert!(r4.l1_oracle_error);
+        assert!(r4.l1_fee_incomplete);
+        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 1, 0, 0), "INCOMPLETE");
+    }
+
+    #[test]
+    fn test_aave_historical_param_completeness_cases() {
+        // Historical success -> HISTORICAL_VERIFIED
+        let h = resolve_aave_reserve_params(71_000_000, Ok(10500), None);
+        assert_eq!(h.reserve_params_status, "HISTORICAL_VERIFIED");
+        assert_eq!(h.historical_liquidation_bonus_bps, Some(10500));
+        assert_eq!(h.latest_fallback_bonus_bps, None);
+        assert_eq!(h.reserve_params_block, Some(71_000_000));
+        assert_eq!(compute_aave_param_completeness(1, 0, 0), "HISTORICALLY_COMPLETE");
+
+        // Archive-pruned latest-only fallback -> PRUNED_LATEST_ONLY (not historical, not rpc_errors)
+        let p = resolve_aave_reserve_params(71_000_000, Err(()), Some(Ok(10500)));
+        assert_eq!(p.reserve_params_status, "PRUNED_LATEST_ONLY");
+        assert_eq!(p.historical_liquidation_bonus_bps, None);
+        assert_eq!(p.latest_fallback_bonus_bps, Some(10500));
+        assert_eq!(p.reserve_params_block, None);
+        assert_eq!(compute_aave_param_completeness(0, 1, 0), "PARTIAL_PRUNED_LATEST_ONLY");
+
+        // Both historical and latest unavailable -> UNAVAILABLE
+        let u = resolve_aave_reserve_params(71_000_000, Err(()), Some(Err(())));
+        assert_eq!(u.reserve_params_status, "UNAVAILABLE");
+        assert_eq!(u.historical_liquidation_bonus_bps, None);
+        assert_eq!(u.latest_fallback_bonus_bps, None);
+        assert_eq!(u.reserve_params_block, None);
+        assert_eq!(compute_aave_param_completeness(1, 1, 1), "INCOMPLETE_UNAVAILABLE");
+
+        // No liquidations observed
+        assert_eq!(compute_aave_param_completeness(0, 0, 0), "NO_LIQUIDATIONS_OBSERVED");
     }
 }
