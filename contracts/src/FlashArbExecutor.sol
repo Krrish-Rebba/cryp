@@ -113,6 +113,8 @@ contract FlashArbExecutor is IFlashLoanRecipient {
     IBalancerVault public immutable vault;
     address public savingsWallet;
     uint256 public sweepThreshold;
+    bytes32 private _activeLoanHash;
+    mapping(address => bool) public approvedRouters;
 
     event ArbitrageExecuted(
         address indexed asset,
@@ -126,6 +128,7 @@ contract FlashArbExecutor is IFlashLoanRecipient {
 
     event SavingsWalletUpdated(address indexed oldWallet, address indexed newWallet);
     event SweepThresholdUpdated(uint256 oldThreshold, uint256 newThreshold);
+    event RouterApproved(address indexed router, bool approved);
     event Withdrawn(address indexed token, address indexed to, uint256 amount);
 
     modifier onlyOwner() {
@@ -153,6 +156,12 @@ contract FlashArbExecutor is IFlashLoanRecipient {
         uint256 old = sweepThreshold;
         sweepThreshold = _newThreshold;
         emit SweepThresholdUpdated(old, _newThreshold);
+    }
+
+    function setApprovedRouter(address _router, bool _approved) external onlyOwner {
+        require(_router != address(0), "Invalid router");
+        approvedRouters[_router] = _approved;
+        emit RouterApproved(_router, _approved);
     }
 
     function executeArbitrage(
@@ -201,7 +210,9 @@ contract FlashArbExecutor is IFlashLoanRecipient {
     ) internal {
         require(_asset != address(0) && _tokenOut != address(0), "Invalid token");
         require(_leg1.router != address(0) && _leg2.router != address(0), "Invalid router");
+        require(approvedRouters[_leg1.router] && approvedRouters[_leg2.router], "Router not approved");
         require(_amount > 0, "Zero loan amount");
+        require(_activeLoanHash == bytes32(0), "Flash loan already active");
 
         IERC20[] memory tokens = new IERC20[](1);
         tokens[0] = IERC20(_asset);
@@ -218,7 +229,9 @@ contract FlashArbExecutor is IFlashLoanRecipient {
             })
         );
 
+        _activeLoanHash = keccak256(abi.encode(_asset, _amount, userData));
         vault.flashLoan(address(this), tokens, amounts, userData);
+        _activeLoanHash = bytes32(0);
     }
 
     function receiveFlashLoan(
@@ -229,6 +242,12 @@ contract FlashArbExecutor is IFlashLoanRecipient {
     ) external override {
         require(msg.sender == address(vault), "Caller must be Balancer Vault");
         require(tokens.length == 1 && amounts.length == 1 && feeAmounts.length == 1, "Invalid flashloan array");
+        require(_activeLoanHash != bytes32(0), "No active flash loan");
+        require(
+            keccak256(abi.encode(address(tokens[0]), amounts[0], userData)) == _activeLoanHash,
+            "Invalid flash loan context"
+        );
+        _activeLoanHash = bytes32(0);
 
         IERC20 asset = tokens[0];
         uint256 amount = amounts[0];
@@ -268,24 +287,23 @@ contract FlashArbExecutor is IFlashLoanRecipient {
         uint256 amountIn,
         SwapLeg memory leg
     ) internal returns (uint256 amountOut) {
+        require(approvedRouters[leg.router], "Router not approved");
+        uint256 balanceBefore = IERC20(tokenOut).balanceOf(address(this));
         IERC20(tokenIn).forceApprove(leg.router, amountIn);
 
         if (leg.kind == DexKind.UniswapV2) {
             address[] memory path = new address[](2);
             path[0] = tokenIn;
             path[1] = tokenOut;
-            uint256[] memory amounts = IUniswapV2Router(leg.router).swapExactTokensForTokens(
+            IUniswapV2Router(leg.router).swapExactTokensForTokens(
                 amountIn,
                 0,
                 path,
                 address(this),
                 block.timestamp
             );
-            return amounts[1];
-        }
-
-        if (leg.kind == DexKind.UniswapV3) {
-            return IUniswapV3SwapRouter02(leg.router).exactInputSingle(
+        } else if (leg.kind == DexKind.UniswapV3) {
+            IUniswapV3SwapRouter02(leg.router).exactInputSingle(
                 IUniswapV3SwapRouter02.ExactInputSingleParams({
                     tokenIn: tokenIn,
                     tokenOut: tokenOut,
@@ -296,9 +314,7 @@ contract FlashArbExecutor is IFlashLoanRecipient {
                     sqrtPriceLimitX96: 0
                 })
             );
-        }
-
-        if (leg.kind == DexKind.AerodromeV2) {
+        } else if (leg.kind == DexKind.AerodromeV2) {
             IAerodromeRouter.Route[] memory routes = new IAerodromeRouter.Route[](1);
             routes[0] = IAerodromeRouter.Route({
                 from: tokenIn,
@@ -306,28 +322,32 @@ contract FlashArbExecutor is IFlashLoanRecipient {
                 stable: leg.stable,
                 factory: leg.factory
             });
-            uint256[] memory amounts = IAerodromeRouter(leg.router).swapExactTokensForTokens(
+            IAerodromeRouter(leg.router).swapExactTokensForTokens(
                 amountIn,
                 0,
                 routes,
                 address(this),
                 block.timestamp
             );
-            return amounts[1];
+        } else {
+            IAerodromeSlipstreamRouter(leg.router).exactInputSingle(
+                IAerodromeSlipstreamRouter.ExactInputSingleParams({
+                    tokenIn: tokenIn,
+                    tokenOut: tokenOut,
+                    tickSpacing: leg.feeOrTickSpacing,
+                    recipient: address(this),
+                    deadline: block.timestamp,
+                    amountIn: amountIn,
+                    amountOutMinimum: 0,
+                    sqrtPriceLimitX96: 0
+                })
+            );
         }
 
-        return IAerodromeSlipstreamRouter(leg.router).exactInputSingle(
-            IAerodromeSlipstreamRouter.ExactInputSingleParams({
-                tokenIn: tokenIn,
-                tokenOut: tokenOut,
-                tickSpacing: leg.feeOrTickSpacing,
-                recipient: address(this),
-                deadline: block.timestamp,
-                amountIn: amountIn,
-                amountOutMinimum: 0,
-                sqrtPriceLimitX96: 0
-            })
-        );
+        IERC20(tokenIn).forceApprove(leg.router, 0);
+        uint256 balanceAfter = IERC20(tokenOut).balanceOf(address(this));
+        require(balanceAfter > balanceBefore, "Zero swap output");
+        return balanceAfter - balanceBefore;
     }
 
     function withdraw(address _token) external onlyOwner {

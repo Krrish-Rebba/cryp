@@ -77,6 +77,8 @@ contract FlashArbExecutorTest is Test {
         routerB = new MockDexRouter();
         vault = new MockBalancerVault();
         executor = new FlashArbExecutor(address(vault), savings, 1.5 ether);
+        executor.setApprovedRouter(address(routerA), true);
+        executor.setApprovedRouter(address(routerB), true);
     }
 
     function test_BalancerZeroFeeArbitrage_Splits5050() public {
@@ -141,5 +143,53 @@ contract FlashArbExecutorTest is Test {
         vm.prank(attacker);
         vm.expectRevert("Caller must be Balancer Vault");
         executor.receiveFlashLoan(t, a, f, "");
+    }
+
+    function test_AttackerCannotDrainViaVaultFlashLoanWithFakeRouter() public {
+        // Seed executor with retained profit that attacker tries to steal
+        weth.mint(address(executor), 5 ether);
+
+        FlashArbExecutor.SwapLeg memory fakeLeg = FlashArbExecutor.SwapLeg({
+            kind: FlashArbExecutor.DexKind.UniswapV2,
+            router: address(routerA),
+            factory: address(0),
+            feeOrTickSpacing: 0,
+            stable: false
+        });
+
+        bytes memory evilUserData = abi.encode(
+            FlashArbExecutor.ArbParams({
+                leg1: fakeLeg,
+                leg2: fakeLeg,
+                tokenOut: address(usdc),
+                minOnChainProfit: 0
+            })
+        );
+
+        IERC20[] memory t = new IERC20[](1);
+        t[0] = IERC20(address(weth));
+        uint256[] memory a = new uint256[](1);
+        a[0] = 1 ether;
+
+        vm.prank(attacker);
+        vm.expectRevert("No active flash loan");
+        vault.flashLoan(address(executor), t, a, evilUserData);
+
+        assertEq(weth.balanceOf(address(executor)), 5 ether);
+    }
+
+    function test_UnapprovedRouterReverts() public {
+        MockDexRouter unapproved = new MockDexRouter();
+        vm.expectRevert("Router not approved");
+        executor.executeArbitrage(
+            address(weth),
+            10 ether,
+            address(unapproved),
+            address(routerB),
+            address(usdc),
+            0
+        );
+    }
+}
     }
 }

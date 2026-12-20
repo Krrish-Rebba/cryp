@@ -9,11 +9,12 @@ use alloy::transports::Transport;
 use anyhow::{Context, Result};
 use futures::future::join_all;
 use shared::config::SystemConfig;
-use shared::types::{ArbitrageSignal, WatchedPair};
+use shared::types::{ArbitrageSignal, DexKind, SwapLegSpec, WatchedPair};
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{mpsc, Semaphore};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
@@ -33,6 +34,7 @@ sol! {
             bytes returnData;
         }
         function aggregate3(Call3[] calldata calls) external payable returns (Result[] memory returnData);
+        function getBlockNumber() external view returns (uint256 blockNumber);
     }
 
     interface IUniswapV2Router {
@@ -80,17 +82,41 @@ sol! {
 enum LegQuoter {
     V2 { router: Address },
     V3 { quoter: Address, router: Address, fee: u32 },
-    AeroV2 { router: Address, factory: Address },
+    AeroV2 { router: Address, factory: Address, stable: bool },
     AeroCl { quoter: Address, router: Address, tick_spacing: i32 },
 }
 
 impl LegQuoter {
-    fn exec_router(&self) -> Address {
+    fn to_spec(&self) -> SwapLegSpec {
         match *self {
-            LegQuoter::V2 { router } => router,
-            LegQuoter::V3 { router, .. } => router,
-            LegQuoter::AeroV2 { router, .. } => router,
-            LegQuoter::AeroCl { router, .. } => router,
+            LegQuoter::V2 { router } => SwapLegSpec {
+                kind: DexKind::UniswapV2,
+                router,
+                factory: Address::ZERO,
+                fee_or_tick_spacing: 0,
+                stable: false,
+            },
+            LegQuoter::V3 { router, fee, .. } => SwapLegSpec {
+                kind: DexKind::UniswapV3,
+                router,
+                factory: Address::ZERO,
+                fee_or_tick_spacing: fee as i32,
+                stable: false,
+            },
+            LegQuoter::AeroV2 { router, factory, stable } => SwapLegSpec {
+                kind: DexKind::AerodromeV2,
+                router,
+                factory,
+                fee_or_tick_spacing: 0,
+                stable,
+            },
+            LegQuoter::AeroCl { router, tick_spacing, .. } => SwapLegSpec {
+                kind: DexKind::AerodromeCL,
+                router,
+                factory: Address::ZERO,
+                fee_or_tick_spacing: tick_spacing,
+                stable: false,
+            },
         }
     }
 
@@ -117,13 +143,13 @@ impl LegQuoter {
                 .abi_encode();
                 (quoter, Bytes::from(data))
             }
-            LegQuoter::AeroV2 { router, factory } => {
+            LegQuoter::AeroV2 { router, factory, stable } => {
                 let data = IAeroRouter::getAmountsOutCall {
                     amountIn: amount_in,
                     routes: vec![IAeroRouter::Route {
                         from: token_in,
                         to: token_out,
-                        stable: false,
+                        stable,
                         factory,
                     }],
                 }
@@ -178,14 +204,21 @@ pub async fn run_monitor(
     cfg: SystemConfig,
     watchlist: Vec<WatchedPair>,
     tx: mpsc::Sender<ArbitrageSignal>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     if let Some(ws_url) = &cfg.ws_url {
         let mut consecutive_short_disconnects: u32 = 0;
         loop {
-            let started = std::time::Instant::now();
-            match run_ws_monitor(ws_url, &cfg, &watchlist, &tx).await {
+            if *shutdown_rx.borrow() {
+                return Ok(());
+            }
+            let started = Instant::now();
+            match run_ws_monitor(ws_url, &cfg, &watchlist, &tx, &mut shutdown_rx).await {
                 Ok(_) => warn!("Monitor WebSocket stream ended; reconnecting in {}ms", cfg.poll_interval_ms),
                 Err(e) => warn!("Monitor WebSocket disconnected ({e:#}); reconnecting in {}ms", cfg.poll_interval_ms),
+            }
+            if *shutdown_rx.borrow() {
+                return Ok(());
             }
             if started.elapsed() < Duration::from_secs(60) {
                 consecutive_short_disconnects += 1;
@@ -211,14 +244,18 @@ pub async fn run_monitor(
 
     let mut poll_count: u64 = 0;
     loop {
+        if *shutdown_rx.borrow() {
+            info!("Monitor received shutdown signal; exiting");
+            break;
+        }
         poll_count += 1;
-        let block_num = provider.get_block_number().await.unwrap_or_default();
-        match scan_watchlist(&provider, block_num, &cfg, &watchlist, &tx).await {
-            Ok((best_spread_bps, best_label)) => {
+        let started = Instant::now();
+        match scan_watchlist(&provider, 0, &cfg, &watchlist, &tx).await {
+            Ok((blk, best_spread_bps, best_label)) => {
                 if poll_count == 1 || poll_count % 5 == 0 {
                     info!(
                         poll = poll_count,
-                        block = block_num,
+                        block = blk,
                         pairs = watchlist.len(),
                         best_pair = %best_label,
                         best_spread_bps = format!("{best_spread_bps:.2}"),
@@ -228,8 +265,11 @@ pub async fn run_monitor(
             }
             Err(e) => error!("Monitor HTTP scan error: {e:#}"),
         }
-        sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let wait_ms = cfg.poll_interval_ms.saturating_sub(elapsed_ms).max(200);
+        sleep(Duration::from_millis(wait_ms)).await;
     }
+    Ok(())
 }
 
 async fn run_ws_monitor(
@@ -237,38 +277,65 @@ async fn run_ws_monitor(
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
     tx: &mpsc::Sender<ArbitrageSignal>,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let provider = ProviderBuilder::new()
         .on_ws(WsConnect::new(ws_url))
         .await
         .context("Failed to connect monitor WebSocket")?;
 
+    let http_url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
+    let http_provider = ProviderBuilder::new().on_http(http_url);
+
     let mut sub = provider
         .subscribe_blocks()
         .await
         .context("Failed to subscribe to newHeads")?;
 
-    info!(ws = %ws_url, pairs = watchlist.len(), "Monitor subscribed to live L2 blocks");
+    info!(ws = %ws_url, rpc = %cfg.rpc_url, pairs = watchlist.len(), "Monitor subscribed to live L2 blocks");
+
+    let (blk_tx, mut blk_rx) = watch::channel::<u64>(0);
+    let recv_handle = tokio::spawn(async move {
+        while let Ok(header) = sub.recv().await {
+            let _ = blk_tx.send(header.number);
+        }
+    });
 
     let mut blocks_seen: u64 = 0;
-    while let Ok(header) = sub.recv().await {
-        blocks_seen += 1;
-        match scan_watchlist(&provider, header.number, cfg, watchlist, tx).await {
-            Ok((best_spread_bps, best_label)) => {
-                if blocks_seen == 1 || blocks_seen % 5 == 0 {
-                    info!(
-                        block = header.number,
-                        blocks_seen,
-                        best_pair = %best_label,
-                        best_spread_bps = format!("{best_spread_bps:.2}"),
-                        "Monitor WS heartbeat"
-                    );
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
                 }
             }
-            Err(e) => error!(block = header.number, "Monitor block scan error: {e:#}"),
+            changed = blk_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let block_num = *blk_rx.borrow_and_update();
+                if block_num == 0 {
+                    continue;
+                }
+                blocks_seen += 1;
+                match scan_watchlist(&http_provider, block_num, cfg, watchlist, tx).await {
+                    Ok((blk, best_spread_bps, best_label)) => {
+                        if blocks_seen == 1 || blocks_seen % 5 == 0 {
+                            info!(
+                                block = blk,
+                                blocks_seen,
+                                best_pair = %best_label,
+                                best_spread_bps = format!("{best_spread_bps:.2}"),
+                                "Monitor WS heartbeat"
+                            );
+                        }
+                    }
+                    Err(e) => error!(block = block_num, "Monitor block scan error: {e:#}"),
+                }
+            }
         }
     }
-
+    recv_handle.abort();
     Ok(())
 }
 
@@ -309,11 +376,11 @@ where
 
 async fn scan_watchlist<T, P>(
     provider: &P,
-    block_number: u64,
+    ws_block_hint: u64,
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
     tx: &mpsc::Sender<ArbitrageSignal>,
-) -> Result<(f64, String)>
+) -> Result<(u64, f64, String)>
 where
     T: Transport + Clone,
     P: Provider<T>,
@@ -380,23 +447,25 @@ where
                     }
 
                     if let (Some(ar), Some(af)) = (aero_router, aero_factory) {
-                        let aero = LegQuoter::AeroV2 { router: ar, factory: af };
-                        routes.push(CandidateRoute {
-                            pair: pair.clone(),
-                            leg1: aero,
-                            leg2: v3,
-                            label: format!("{} Aero->V3({fee})", pair.symbol),
-                            dir_label: "Aero->V3",
-                            loan_wei,
-                        });
-                        routes.push(CandidateRoute {
-                            pair: pair.clone(),
-                            leg1: v3,
-                            leg2: aero,
-                            label: format!("{} V3({fee})->Aero", pair.symbol),
-                            dir_label: "V3->Aero",
-                            loan_wei,
-                        });
+                        for stable in [false, true] {
+                            let aero = LegQuoter::AeroV2 { router: ar, factory: af, stable };
+                            routes.push(CandidateRoute {
+                                pair: pair.clone(),
+                                leg1: aero,
+                                leg2: v3,
+                                label: format!("{} Aero({stable})->V3({fee})", pair.symbol),
+                                dir_label: "Aero->V3",
+                                loan_wei,
+                            });
+                            routes.push(CandidateRoute {
+                                pair: pair.clone(),
+                                leg1: v3,
+                                leg2: aero,
+                                label: format!("{} V3({fee})->Aero({stable})", pair.symbol),
+                                dir_label: "V3->Aero",
+                                loan_wei,
+                            });
+                        }
                     }
 
                     if let (Some(clq), Some(clr)) = (aero_cl_quoter, aero_cl_router) {
@@ -426,25 +495,43 @@ where
     }
 
     if routes.is_empty() {
-        return Ok((0.0, String::from("none")));
+        return Ok((ws_block_hint, 0.0, String::from("none")));
     }
 
-    // Batch 1: All Leg 1 quotes via Multicall3
-    let leg1_calls: Vec<IMulticall3::Call3> = routes
-        .iter()
-        .map(|rt| {
-            let (target, call_data) =
-                rt.leg1
-                    .encode_quote(rt.pair.base_token, rt.pair.quote_token, U256::from(rt.loan_wei));
-            IMulticall3::Call3 {
-                target,
-                allowFailure: true,
-                callData: call_data,
-            }
-        })
-        .collect();
+    // Batch 1: Prepend getBlockNumber so quotes and block number are atomic on the same RPC block
+    let mut leg1_calls = Vec::with_capacity(routes.len() + 1);
+    leg1_calls.push(IMulticall3::Call3 {
+        target: multicall_addr,
+        allowFailure: true,
+        callData: Bytes::from(IMulticall3::getBlockNumberCall {}.abi_encode()),
+    });
+    for rt in &routes {
+        let (target, call_data) =
+            rt.leg1
+                .encode_quote(rt.pair.base_token, rt.pair.quote_token, U256::from(rt.loan_wei));
+        leg1_calls.push(IMulticall3::Call3 {
+            target,
+            allowFailure: true,
+            callData: call_data,
+        });
+    }
 
-    let leg1_res = execute_multicall_chunks(provider, multicall_addr, leg1_calls).await?;
+    let mut leg1_res = execute_multicall_chunks(provider, multicall_addr, leg1_calls).await?;
+    let block_number = if let Some(blk_res) = leg1_res.first() {
+        if blk_res.success {
+            IMulticall3::getBlockNumberCall::abi_decode_returns(&blk_res.returnData, false)
+                .ok()
+                .and_then(|r| r.blockNumber.try_into().ok())
+                .unwrap_or(ws_block_hint)
+        } else {
+            ws_block_hint
+        }
+    } else {
+        ws_block_hint
+    };
+    if !leg1_res.is_empty() {
+        leg1_res.remove(0);
+    }
 
     // Batch 2: All successful Leg 2 quotes via Multicall3
     let mut leg2_indices = Vec::new();
@@ -470,13 +557,15 @@ where
     }
 
     if leg2_calls.is_empty() {
-        return Ok((0.0, String::from("none")));
+        return Ok((block_number, 0.0, String::from("none")));
     }
 
     let leg2_res = execute_multicall_chunks(provider, multicall_addr, leg2_calls).await?;
 
     let mut best_spread_bps: f64 = f64::NEG_INFINITY;
     let mut best_label = String::from("none");
+    // Deduplicate to only the single highest-gain (route, loan_size) per pair per block
+    let mut best_per_pair: HashMap<Address, (u128, ArbitrageSignal)> = HashMap::new();
 
     for (pos, res) in leg2_res.into_iter().enumerate() {
         if !res.success {
@@ -495,22 +584,35 @@ where
         }
 
         if final_wei > rt.loan_wei {
-            let signal = ArbitrageSignal {
-                block_number,
-                pair: rt.pair.clone(),
-                first_router: rt.leg1.exec_router(),
-                second_router: rt.leg2.exec_router(),
-                direction_label: rt.dir_label,
-                candidate_loan_wei: rt.loan_wei,
-                expected_final_wei: final_wei,
-            };
-            if tx.send(signal).await.is_err() {
-                break;
+            let gain = final_wei - rt.loan_wei;
+            let key = rt.pair.quote_token;
+            let replace = best_per_pair
+                .get(&key)
+                .map(|(best_gain, _)| gain > *best_gain)
+                .unwrap_or(true);
+            if replace {
+                let signal = ArbitrageSignal {
+                    block_number,
+                    pair: rt.pair.clone(),
+                    leg1: rt.leg1.to_spec(),
+                    leg2: rt.leg2.to_spec(),
+                    direction_label: rt.dir_label,
+                    candidate_loan_wei: rt.loan_wei,
+                    expected_final_wei: final_wei,
+                };
+                best_per_pair.insert(key, (gain, signal));
             }
         }
     }
 
+    for (_, (_, signal)) in best_per_pair {
+        if tx.send(signal).await.is_err() {
+            break;
+        }
+    }
+
     Ok((
+        block_number,
         if best_spread_bps.is_finite() {
             best_spread_bps
         } else {
@@ -518,4 +620,62 @@ where
         },
         best_label,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_leg_quoter_to_spec_preserves_metadata() {
+        let q = Address::repeat_byte(0x11);
+        let r = Address::repeat_byte(0x22);
+        let f = Address::repeat_byte(0x33);
+
+        let v3 = LegQuoter::V3 { quoter: q, router: r, fee: 500 };
+        let spec_v3 = v3.to_spec();
+        assert_eq!(spec_v3.kind, DexKind::UniswapV3);
+        assert_eq!(spec_v3.router, r);
+        assert_eq!(spec_v3.fee_or_tick_spacing, 500);
+
+        let aero = LegQuoter::AeroV2 { router: r, factory: f, stable: true };
+        let spec_aero = aero.to_spec();
+        assert_eq!(spec_aero.kind, DexKind::AerodromeV2);
+        assert_eq!(spec_aero.factory, f);
+        assert!(spec_aero.stable);
+
+        let acl = LegQuoter::AeroCl { quoter: q, router: r, tick_spacing: 100 };
+        let spec_acl = acl.to_spec();
+        assert_eq!(spec_acl.kind, DexKind::AerodromeCL);
+        assert_eq!(spec_acl.fee_or_tick_spacing, 100);
+    }
+
+    #[test]
+    fn test_v3_and_v2_return_decoding() {
+        let v3_leg = LegQuoter::V3 {
+            quoter: Address::ZERO,
+            router: Address::ZERO,
+            fee: 100,
+        };
+        let encoded_v3 = IQuoterV2::quoteExactInputSingleCall::abi_encode_returns(&(
+            U256::from(123_456_u64),
+            alloy::primitives::aliases::U160::ZERO,
+            0_u32,
+            U256::ZERO,
+        ));
+        assert_eq!(
+            v3_leg.decode_amount_out(&Bytes::from(encoded_v3)),
+            Some(U256::from(123_456_u64))
+        );
+
+        let v2_leg = LegQuoter::V2 { router: Address::ZERO };
+        let encoded_v2 = IUniswapV2Router::getAmountsOutCall::abi_encode_returns(&(vec![
+            U256::from(100_u64),
+            U256::from(999_u64),
+        ],));
+        assert_eq!(
+            v2_leg.decode_amount_out(&Bytes::from(encoded_v2)),
+            Some(U256::from(999_u64))
+        );
+    }
 }

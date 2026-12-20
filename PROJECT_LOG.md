@@ -249,6 +249,26 @@
 - Verified `cryp-arb-bot` process stopped (`STOPPED`).
 - Created annotated git tag `main-1` marking this verified `22399a7`-based build as the baseline for QA sessions.
 
+### Step 41: Full QA Remediation (Security, Execution Wiring, Honest Simulator, Ledger, Discovery & Hygiene)
+- **Contract Security (`contracts/src/FlashArbExecutor.sol`, `contracts/test/FlashArbExecutor.t.sol`):**
+  - Added `_activeLoanHash` (`keccak256(abi.encode(_asset, _amount, userData))`) in-flight verification in `_launchFlashLoan` and `receiveFlashLoan` to block unsolicited `vault.flashLoan(executor, ...)` drain attacks.
+  - Added `approvedRouters` whitelist (`setApprovedRouter`) and `balanceOf` before/after delta accounting in `_executeSwap` (plus `forceApprove(leg.router, 0)` cleanup).
+  - Added `test_AttackerCannotDrainViaVaultFlashLoanWithFakeRouter` and `test_UnapprovedRouterReverts` to `FlashArbExecutor.t.sol`; removed orphaned `FlashLoanArbitrage.sol` and `FlashLoanArbitrage.t.sol`.
+  - Compiled `FlashArbExecutor.sol` with `solc 0.8.20 --optimize --via-ir` (`SOLC_EXIT:0`); note `forge test` could not run on this Windows host due to Foundry `os error 232` on the non-ASCII parent path.
+- **Full `SwapLeg` Execution Wiring (`crates/shared/src/types.rs`, `crates/monitor/src/lib.rs`, `crates/simulator/src/lib.rs`, `crates/executor/src/lib.rs`):**
+  - Replaced `first_router`/`second_router` in `ArbitrageSignal` with `leg1: SwapLegSpec` and `leg2: SwapLegSpec` (`DexKind`, `router`, `factory`, `fee_or_tick_spacing`, `stable`) and wired `executeArbitrageMulti` in both `simulator` and `executor`.
+  - Added `stable: false/true` Aerodrome V2 quoting, `IMulticall3::getBlockNumber()` atomic block-number capture, per-block/per-pair deduplication, elapsed-time-subtracted polling, and `shutdown_rx` pipeline termination on `MAX_DAILY_REVERTS`.
+- **Honest Simulation, Base L1 Data Fee & EV Filter (`crates/simulator/src/lib.rs`):**
+  - Added `get_code_at` check: when `CONTRACT_ADDRESS` is deployed, `eth_estimateGas` reverts reject the trade even in `DRY_RUN=true`; when undeployed in paper mode, uses deterministic `350_000` L2 gas + real Base `GasPriceOracle` (`0x420000000000000000000000000000000000000F`) `getL1Fee(calldata)` + Chainlink `ETH/USD` (`0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70`) * `USD_INR_RATE`.
+  - Added Expected-Value filter (`p_success * net_profit_inr - (1 - p_success) * total_gas_inr > 0`) and dynamic EIP-1559 priority fee bidding.
+- **Audit-Grade Ledger (`crates/shared/src/ledger.rs`):**
+  - Isolated `paper_trades` from live `vda_trades`, wrapped SQLite writes in `conn.transaction()`, stored money in integer paise (`i64`), added `record_revert_with_gas` (recording revert gas as a loss without reducing VDA tax liability), and reset TDS turnover per Indian Financial Year (`FY YYYY-YY`).
+- **Discovery & Repo Hygiene (`crates/discovery/src/lib.rs`, `crates/shared/src/config.rs`, `bot/src/main.rs`, `.gitignore`, `.env.example`, `README.md`):**
+  - Added V3 roundtrip honeypot/fee-on-transfer check so CL/V3-only pairs aren't dropped by the V2 reserve gate.
+  - Removed Anvil default key #0 from `.env.example` and refused `DRY_RUN=false` if `PRIVATE_KEY` matches it; changed `MAX_GAS_GWEI` to `f64` (`0.5`).
+  - Removed dead `bot/src/{config,logger,scanner,tax}.rs`, tracked `Cargo.lock` in git, and updated `README.md` fee-tier labels and risk wording.
+- **Verification:** `cargo test --workspace --offline` (`6 passed, 0 failed`: 2 in `monitor`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --offline` (`38.34s`, exit code `0`).
+
 ### Step 33: Latency Optimization (Pruned 30-bps V2/V3(3000) Routes & 2-Probe Coarse Scan)
 - Identified from live run logs that expanding to ~1,230 routes slowed each `Multicall3` scan from ~1.5s to ~6.5s (skipping ~300 blocks per 10 scans).
 - Pruned uncompetitive 30-bps V2/V3(3000)/AerodromeV2 routes on the 4 CL-dominated pairs in `crates/monitor/src/lib.rs`, reduced Stage 1 coarse probes to 2 sizes (`0.10` & `0.50 WETH`, `250` & `1000 USDC`) while letting Stage 2 dynamic sizing refine winning spreads, and tuned `MULTICALL_CHUNK_SIZE = 60`, `MAX_CONCURRENT_MULTICALLS = 6`, `40ms` pacing (~264 routes total).
@@ -285,3 +305,23 @@
 ### Step 40: Stopped Execution & Tagged Baseline Build as `main-1`
 - Verified `cryp-arb-bot` process stopped (`STOPPED`).
 - Created annotated git tag `main-1` marking this verified `22399a7`-based build as the baseline for QA sessions.
+
+### Step 41: Full QA Remediation (Security, Execution Wiring, Honest Simulator, Ledger, Discovery & Hygiene)
+- **Contract Security (`contracts/src/FlashArbExecutor.sol`, `contracts/test/FlashArbExecutor.t.sol`):**
+  - Added `_activeLoanHash` (`keccak256(abi.encode(_asset, _amount, userData))`) in-flight verification in `_launchFlashLoan` and `receiveFlashLoan` to block unsolicited `vault.flashLoan(executor, ...)` drain attacks.
+  - Added `approvedRouters` whitelist (`setApprovedRouter`) and `balanceOf` before/after delta accounting in `_executeSwap` (plus `forceApprove(leg.router, 0)` cleanup).
+  - Added `test_AttackerCannotDrainViaVaultFlashLoanWithFakeRouter` and `test_UnapprovedRouterReverts` to `FlashArbExecutor.t.sol`; removed orphaned `FlashLoanArbitrage.sol` and `FlashLoanArbitrage.t.sol`.
+  - Compiled `FlashArbExecutor.sol` with `solc 0.8.20 --optimize --via-ir` (`SOLC_EXIT:0`); note `forge test` could not run on this Windows host due to Foundry `os error 232` on the non-ASCII parent path.
+- **Full `SwapLeg` Execution Wiring (`crates/shared/src/types.rs`, `crates/monitor/src/lib.rs`, `crates/simulator/src/lib.rs`, `crates/executor/src/lib.rs`):**
+  - Replaced `first_router`/`second_router` in `ArbitrageSignal` with `leg1: SwapLegSpec` and `leg2: SwapLegSpec` (`DexKind`, `router`, `factory`, `fee_or_tick_spacing`, `stable`) and wired `executeArbitrageMulti` in both `simulator` and `executor`.
+  - Added `stable: false/true` Aerodrome V2 quoting, `IMulticall3::getBlockNumber()` atomic block-number capture, per-block/per-pair deduplication, elapsed-time-subtracted polling, and `shutdown_rx` pipeline termination on `MAX_DAILY_REVERTS`.
+- **Honest Simulation, Base L1 Data Fee & EV Filter (`crates/simulator/src/lib.rs`):**
+  - Added `get_code_at` check: when `CONTRACT_ADDRESS` is deployed, `eth_estimateGas` reverts reject the trade even in `DRY_RUN=true`; when undeployed in paper mode, uses deterministic `350_000` L2 gas + real Base `GasPriceOracle` (`0x420000000000000000000000000000000000000F`) `getL1Fee(calldata)` + Chainlink `ETH/USD` (`0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70`) * `USD_INR_RATE`.
+  - Added Expected-Value filter (`p_success * net_profit_inr - (1 - p_success) * total_gas_inr > 0`) and dynamic EIP-1559 priority fee bidding.
+- **Audit-Grade Ledger (`crates/shared/src/ledger.rs`):**
+  - Isolated `paper_trades` from live `vda_trades`, wrapped SQLite writes in `conn.transaction()`, stored money in integer paise (`i64`), added `record_revert_with_gas` (recording revert gas as a loss without reducing VDA tax liability), and reset TDS turnover per Indian Financial Year (`FY YYYY-YY`).
+- **Discovery & Repo Hygiene (`crates/discovery/src/lib.rs`, `crates/shared/src/config.rs`, `bot/src/main.rs`, `.gitignore`, `.env.example`, `README.md`):**
+  - Added V3 roundtrip honeypot/fee-on-transfer check so CL/V3-only pairs aren't dropped by the V2 reserve gate.
+  - Removed Anvil default key #0 from `.env.example` and refused `DRY_RUN=false` if `PRIVATE_KEY` matches it; changed `MAX_GAS_GWEI` to `f64` (`0.5`).
+  - Removed dead `bot/src/{config,logger,scanner,tax}.rs`, tracked `Cargo.lock` in git, and updated `README.md` fee-tier labels and risk wording.
+- **Verification:** `cargo test --workspace --offline` (`6 passed, 0 failed`: 2 in `monitor`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --offline` (`38.34s`, exit code `0`).

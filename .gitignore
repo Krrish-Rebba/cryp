@@ -5,7 +5,6 @@
 
 # Rust
 target/
-Cargo.lock
 
 # Foundry / Solidity
 out/
@@ -23,3 +22,7 @@ contracts/lib/
 # OS / Editor
 .DS_Store
 Thumbs.db
+
+#source
+m.pdf
+flash_loan_arbitrage_hydrogen_spec.json

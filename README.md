@@ -6,9 +6,9 @@
 
 ## Why `cryp`?
 
-1. **Zero Capital Risk via 0%-Fee Flash Loans:**
+1. **Flash-Loan Capital Efficiency (Not Risk-Free):**
    - Borrows working capital atomically from **Balancer V2 Vault** (`0%` flash-loan protocol fee on Base) and repays within the same transaction.
-   - If an arbitrage path is not profitable after swap fees and `minProfit`, the transaction reverts on-chain so no borrowed principal is ever at risk (only L2 gas if submitted live).
+   - If an arbitrage path is not profitable after swap fees and `minOnChainProfit`, the transaction reverts on-chain so borrowed principal is not lost—though **reverted transactions still burn L2 + L1 gas**, which is tracked as a loss in the ledger and factored into the Expected-Value (EV) filter.
 2. **Built-In Indian VDA Tax Math (Income-tax Act 2025):**
    - Naive bots count gross spread minus gas as profit—which loses money under Indian VDA tax rules where **gas fees, DEX swap fees, and flash-loan fees are non-deductible**.
    - `cryp` enforces the exact post-tax formula before approving any trade:
@@ -57,7 +57,7 @@
 | :--- | :--- |
 | `crates/shared` | Environment config (`SystemConfig`), Indian VDA tax math (`tax.rs`), SQLite/CSV ledger (`ledger.rs`), and shared types (`types.rs`). |
 | `crates/discovery` | Verifies active cross-DEX pairs for configured `TARGET_TOKENS` (`USDC`, `BRETT`, `DEGEN`, `TOSHI`, `AERO`, `cbBTC`, `VIRTUAL`, `AIXBT`, `MORPHO`, `WELL`). |
-| `crates/monitor` | Runs batched `IMulticall3.aggregate3` quoting (chunks of `80`, `Semaphore(4)` concurrency) across Uniswap V2, BaseSwap, Uniswap V3 (`100`/`500`/`3000` bps), Aerodrome V2, and Aerodrome Slipstream CL (`tickSpacing` `1`, `50`, `100`, `200`). |
+| `crates/monitor` | Runs batched `IMulticall3.aggregate3` quoting (chunks of `80`, `Semaphore(4)` concurrency) across Uniswap V2, BaseSwap, Uniswap V3 (`100` = `0.01%` / `1 bp`, `500` = `0.05%` / `5 bps`, `3000` = `0.30%` / `30 bps`), Aerodrome V2 (`stable: false/true`), and Aerodrome Slipstream CL (`tickSpacing` `1`, `50`, `100`, `200`). |
 | `crates/simulator` | Evaluates `ArbitrageSignal` candidates against `MIN_NET_PROFIT_INR`, `ETH_INR_RATE`, and gas cost (`eth_estimateGas` in live mode). |
 | `crates/executor` | Checks `MAX_GAS_GWEI` and `MAX_DAILY_REVERTS` circuit breakers; logs `SHADOW_*` paper trades when `DRY_RUN=true` or submits `executeArbitrageMulti` when `DRY_RUN=false`. |
 | `bot/` | `cryp-arb-bot` binary orchestrating all 4 workers via `tokio::sync::mpsc`. |

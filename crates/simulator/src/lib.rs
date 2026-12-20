@@ -1,36 +1,92 @@
 use alloy::network::EthereumWallet;
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{aliases::I24, Address, Bytes, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use anyhow::{Context, Result};
 use shared::config::SystemConfig;
-use shared::tax::evaluate_inr_profitability;
-use shared::types::{ArbitrageSignal, SimulatedTrade};
+use shared::tax::{evaluate_inr_profitability, wei_to_eth};
+use shared::types::{ArbitrageSignal, SimulatedTrade, SwapLegSpec};
 use std::str::FromStr;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
-const PAPER_FALLBACK_GAS_UNITS: u64 = 350_000;
+const PAPER_L2_GAS_UNITS: u64 = 350_000;
 
 sol! {
     #[sol(rpc)]
     interface IFlashArbExecutor {
-        function executeArbitrage(
+        struct SwapLeg {
+            uint8 kind;
+            address router;
+            address factory;
+            int24 feeOrTickSpacing;
+            bool stable;
+        }
+
+        function executeArbitrageMulti(
             address _asset,
             uint256 _amount,
-            address _routerA,
-            address _routerB,
+            SwapLeg calldata _leg1,
+            SwapLeg calldata _leg2,
             address _tokenOut,
             uint256 _minOnChainProfit
         ) external;
     }
+
+    #[sol(rpc)]
+    interface IGasPriceOracle {
+        function getL1Fee(bytes memory _data) external view returns (uint256);
+    }
+
+    #[sol(rpc)]
+    interface IAggregatorV3 {
+        function latestRoundData()
+            external
+            view
+            returns (
+                uint80 roundId,
+                int256 answer,
+                uint256 startedAt,
+                uint256 updatedAt,
+                uint80 answeredInRound
+            );
+    }
+}
+
+fn to_sol_leg(leg: SwapLegSpec) -> IFlashArbExecutor::SwapLeg {
+    IFlashArbExecutor::SwapLeg {
+        kind: leg.kind as u8,
+        router: leg.router,
+        factory: leg.factory,
+        feeOrTickSpacing: I24::try_from(leg.fee_or_tick_spacing).unwrap_or_default(),
+        stable: leg.stable,
+    }
+}
+
+pub fn compute_expected_value_inr(p_success: f64, net_profit_inr: f64, failed_tx_gas_inr: f64) -> f64 {
+    p_success * net_profit_inr - (1.0 - p_success) * failed_tx_gas_inr
+}
+
+pub fn compute_priority_fee_wei(
+    expected_gain_wei: u128,
+    gas_units: u64,
+    max_gas_wei: u128,
+) -> u128 {
+    if gas_units == 0 || expected_gain_wei == 0 {
+        return 0;
+    }
+    // Bid up to 10% of expected gross gain as priority fee, capped at half of max_gas_wei
+    let tip_budget = expected_gain_wei / 10;
+    let per_gas = tip_budget / (gas_units as u128);
+    per_gas.min(max_gas_wei / 2)
 }
 
 pub async fn run_simulator(
     cfg: SystemConfig,
     mut rx: mpsc::Receiver<ArbitrageSignal>,
     tx: mpsc::Sender<SimulatedTrade>,
+    p_success_rx: watch::Receiver<f64>,
 ) -> Result<()> {
     let signer: PrivateKeySigner = cfg.private_key.parse().context("Invalid PRIVATE_KEY")?;
     let wallet = EthereumWallet::from(signer);
@@ -41,60 +97,131 @@ pub async fn run_simulator(
         .on_http(url);
 
     let executor_addr = Address::from_str(&cfg.contract_address).context("Invalid CONTRACT_ADDRESS")?;
+    let oracle_addr = Address::from_str(&cfg.gas_price_oracle).context("Invalid GAS_PRICE_ORACLE")?;
     let executor = IFlashArbExecutor::new(executor_addr, &provider);
+    let oracle = IGasPriceOracle::new(oracle_addr, &provider);
+    let chainlink_feed = cfg
+        .chainlink_eth_usd
+        .as_deref()
+        .and_then(|s| Address::from_str(s).ok())
+        .map(|a| IAggregatorV3::new(a, &provider));
+
+    let has_deployed_contract = provider
+        .get_code_at(executor_addr)
+        .await
+        .map(|c| !c.is_empty())
+        .unwrap_or(false);
+
+    if !has_deployed_contract {
+        if !cfg.dry_run {
+            anyhow::bail!("CONTRACT_ADDRESS {executor_addr} has no deployed bytecode for live execution");
+        }
+        warn!(
+            contract = %executor_addr,
+            "CONTRACT_ADDRESS has no on-chain bytecode; dry-run using deterministic 350k L2 gas + real Base L1 GasPriceOracle"
+        );
+    }
+
+    let max_gas_wei = (cfg.max_gas_gwei * 1_000_000_000.0).round() as u128;
+    let mut cached_block_gas: (u64, u128) = (0, 0);
+    let mut cached_eth_inr: (u64, f64) = (0, cfg.eth_inr_rate);
 
     while let Some(signal) = rx.recv().await {
-        let gas_price_wei = match provider.get_gas_price().await {
-            Ok(gp) => gp,
-            Err(e) => {
-                warn!("Simulator failed to fetch gas price: {e}");
-                continue;
-            }
-        };
-
-        let flash_fee_wei = (signal.candidate_loan_wei * cfg.flash_loan_fee_bps) / 10_000;
-        let min_profit_wei_approx =
-            ((cfg.min_net_profit_inr / cfg.eth_inr_rate) * 1e18_f64) as u128;
-        let min_onchain_profit = U256::from(flash_fee_wei + min_profit_wei_approx);
-
-        let call = executor.executeArbitrage(
-            signal.pair.base_token,
-            U256::from(signal.candidate_loan_wei),
-            signal.first_router,
-            signal.second_router,
-            signal.pair.quote_token,
-            min_onchain_profit,
-        );
-
-        let estimated_gas_units = match call.estimate_gas().await {
-            Ok(g) => g,
-            Err(e) => {
-                if cfg.dry_run {
-                    PAPER_FALLBACK_GAS_UNITS
-                } else {
-                    warn!(
-                        block = signal.block_number,
-                        dir = signal.direction_label,
-                        "Simulator eth_estimateGas reverted: {e}"
-                    );
+        let gas_price_wei = if cached_block_gas.0 == signal.block_number && cached_block_gas.1 > 0 {
+            cached_block_gas.1
+        } else {
+            match provider.get_gas_price().await {
+                Ok(gp) => {
+                    cached_block_gas = (signal.block_number, gp);
+                    gp
+                }
+                Err(e) => {
+                    warn!("Simulator failed to fetch gas price: {e}");
                     continue;
                 }
             }
         };
 
-        let gas_cost_wei = estimated_gas_units as u128 * gas_price_wei;
+        if let Some(feed) = &chainlink_feed {
+            if cached_eth_inr.0 == 0 || signal.block_number >= cached_eth_inr.0 + 50 {
+                if let Ok(round) = feed.latestRoundData().call().await {
+                    let raw: i128 = round.answer.try_into().unwrap_or(0);
+                    if raw > 0 {
+                        let eth_usd = (raw as f64) / 1e8_f64;
+                        cached_eth_inr = (signal.block_number, eth_usd * cfg.usd_inr_rate);
+                    }
+                }
+            }
+        }
+        let eth_inr_rate = cached_eth_inr.1;
+
+        let flash_fee_wei = (signal.candidate_loan_wei * cfg.flash_loan_fee_bps) / 10_000;
+        let min_profit_wei_approx =
+            ((cfg.min_net_profit_inr / eth_inr_rate) * 1e18_f64) as u128;
+        let min_onchain_profit = U256::from(flash_fee_wei + min_profit_wei_approx);
+
+        let call = executor.executeArbitrageMulti(
+            signal.pair.base_token,
+            U256::from(signal.candidate_loan_wei),
+            to_sol_leg(signal.leg1),
+            to_sol_leg(signal.leg2),
+            signal.pair.quote_token,
+            min_onchain_profit,
+        );
+        let calldata_bytes: Bytes = call.calldata().clone();
+
+        // Honest simulation: if contract is deployed, eth_estimateGas MUST succeed even in dry_run
+        let estimated_gas_units = if has_deployed_contract {
+            match call.estimate_gas().await {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!(
+                        block = signal.block_number,
+                        dir = signal.direction_label,
+                        "Simulator eth_estimateGas reverted (rejected): {e}"
+                    );
+                    continue;
+                }
+            }
+        } else {
+            PAPER_L2_GAS_UNITS
+        };
+
+        // Read real Base OP-Stack L1 data fee from GasPriceOracle predeploy
+        let l1_data_fee_wei: u128 = oracle
+            .getL1Fee(calldata_bytes)
+            .call()
+            .await
+            .map(|r| r._0.try_into().unwrap_or(0))
+            .unwrap_or(0);
+
+        let expected_gain_wei = signal.expected_final_wei.saturating_sub(signal.candidate_loan_wei);
+        let priority_fee_wei = compute_priority_fee_wei(expected_gain_wei, estimated_gas_units, max_gas_wei);
+        let effective_gas_price_wei = gas_price_wei.saturating_add(priority_fee_wei);
+
+        let l2_gas_cost_wei = (estimated_gas_units as u128).saturating_mul(effective_gas_price_wei);
+        let total_gas_cost_wei = l2_gas_cost_wei.saturating_add(l1_data_fee_wei);
+        let l1_data_fee_inr = wei_to_eth(l1_data_fee_wei) * eth_inr_rate;
+
         let eval = evaluate_inr_profitability(
             signal.candidate_loan_wei,
             signal.expected_final_wei,
             cfg.flash_loan_fee_bps,
             true,
             cfg.dex_fee_bps,
-            gas_cost_wei,
-            cfg.eth_inr_rate,
+            total_gas_cost_wei,
+            eth_inr_rate,
             cfg.min_net_profit_inr,
         );
 
-        if !eval.meets_target {
+        let p_success = *p_success_rx.borrow();
+        let expected_value_inr = compute_expected_value_inr(
+            p_success,
+            eval.true_net_profit_inr,
+            eval.gas_cost_inr,
+        );
+
+        if !eval.meets_target || expected_value_inr <= 0.0 {
             continue;
         }
 
@@ -102,25 +229,33 @@ pub async fn run_simulator(
             block = signal.block_number,
             symbol = %signal.pair.symbol,
             dir = signal.direction_label,
+            eth_inr = format!("{eth_inr_rate:.0}"),
             gross_inr = format!("{:.2}", eval.gross_gain_inr),
             tax_inr = format!("{:.2}", eval.tax_liability_inr),
+            l1_inr = format!("{l1_data_fee_inr:.2}"),
             gas_inr = format!("{:.2}", eval.gas_cost_inr),
             net_inr = format!("{:.2}", eval.true_net_profit_inr),
-            "Simulator approved trade (>= INR {:.2} post-tax)",
-            cfg.min_net_profit_inr
+            ev_inr = format!("{expected_value_inr:.2}"),
+            p_ok = format!("{p_success:.2}"),
+            "Simulator approved trade"
         );
 
         let sim = SimulatedTrade {
             signal,
             estimated_gas_units,
-            gas_price_wei,
+            gas_price_wei: effective_gas_price_wei,
+            priority_fee_wei,
+            l1_data_fee_wei,
             min_onchain_profit_wei: min_onchain_profit,
+            eth_inr_rate,
             gross_gain_inr: eval.gross_gain_inr,
             tax_liability_inr: eval.tax_liability_inr,
             gas_cost_inr: eval.gas_cost_inr,
+            l1_data_fee_inr,
             dex_fees_inr: eval.dex_fees_inr,
             flash_loan_fee_inr: eval.flash_loan_fee_inr,
             true_net_profit_inr: eval.true_net_profit_inr,
+            expected_value_inr,
             tds_1_pct_inr: eval.tds_1_pct_inr,
         };
 
@@ -130,4 +265,24 @@ pub async fn run_simulator(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_expected_value_and_priority_fee() {
+        // 70% win rate: 0.7 * 10 - 0.3 * 1 = 6.7 INR > 0
+        let ev_good = compute_expected_value_inr(0.70, 10.0, 1.0);
+        assert!((ev_good - 6.7).abs() < 1e-9);
+
+        // 50% win rate with 1 INR gain and 2 INR revert gas: 0.5 * 1 - 0.5 * 2 = -0.5 < 0
+        let ev_bad = compute_expected_value_inr(0.50, 1.0, 2.0);
+        assert!(ev_bad < 0.0);
+
+        // Priority fee is 10% of expected gain / gas_units, capped at max_gas_wei / 2
+        let tip = compute_priority_fee_wei(10_000_000_000_000_000, 350_000, 500_000_000);
+        assert_eq!(tip, 250_000_000);
+    }
 }

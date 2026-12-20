@@ -26,6 +26,20 @@ sol! {
         function token1() external view returns (address);
         function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast);
     }
+
+    #[sol(rpc)]
+    interface IUniswapV3QuoterV2 {
+        struct QuoteExactInputSingleParams {
+            address tokenIn;
+            address tokenOut;
+            uint256 amountIn;
+            uint24 fee;
+            uint160 sqrtPriceLimitX96;
+        }
+        function quoteExactInputSingle(QuoteExactInputSingleParams memory params)
+            external
+            returns (uint256 amountOut, uint160 sqrtPriceX96After, uint32 initializedTicksCrossed, uint256 gasEstimate);
+    }
 }
 
 pub async fn discover_active_pairs(cfg: &SystemConfig) -> Result<Vec<WatchedPair>> {
@@ -61,7 +75,7 @@ pub async fn discover_active_pairs(cfg: &SystemConfig) -> Result<Vec<WatchedPair
             token,
             router_a,
             router_b,
-            cfg.uniswap_v3_quoter.is_some(),
+            cfg.uniswap_v3_quoter.as_deref().and_then(|s| Address::from_str(s).ok()),
             format!("CFG_{idx}"),
         )
         .await
@@ -119,7 +133,7 @@ pub async fn discover_active_pairs(cfg: &SystemConfig) -> Result<Vec<WatchedPair
                     other,
                     router_a,
                     router_b,
-                    cfg.uniswap_v3_quoter.is_some(),
+                    cfg.uniswap_v3_quoter.as_deref().and_then(|s| Address::from_str(s).ok()),
                     format!("LT_{idx}"),
                 )
                 .await
@@ -143,7 +157,7 @@ async fn validate_cross_dex_pair<P: alloy::providers::Provider<alloy::transports
     token: Address,
     router_a: Address,
     router_b: Address,
-    allow_single_v2_for_v3: bool,
+    v3_quoter_addr: Option<Address>,
     symbol: String,
 ) -> Option<WatchedPair> {
     let pair_a = factory_a
@@ -162,15 +176,16 @@ async fn validate_cross_dex_pair<P: alloy::providers::Provider<alloy::transports
     let ok_a = pair_a != Address::ZERO && has_min_weth_liquidity(provider, pair_a, weth).await;
     let ok_b = pair_b != Address::ZERO && has_min_weth_liquidity(provider, pair_b, weth).await;
 
-    if allow_single_v2_for_v3 {
-        if !ok_a && !ok_b {
-            return None;
-        }
-    } else if !ok_a || !ok_b {
+    let mut v3_ok = false;
+    if let Some(q_addr) = v3_quoter_addr {
+        v3_ok = passes_v3_roundtrip_check(provider, q_addr, weth, token).await;
+    }
+
+    if !ok_a && !ok_b && !v3_ok {
         return None;
     }
 
-    info!(symbol = %symbol, ?token, ?pair_a, ?pair_b, "Discovered active cross-DEX pair");
+    info!(symbol = %symbol, ?token, ?pair_a, ?pair_b, v3_ok, "Discovered active cross-DEX pair");
     Some(WatchedPair {
         symbol,
         base_token: weth,
@@ -178,6 +193,52 @@ async fn validate_cross_dex_pair<P: alloy::providers::Provider<alloy::transports
         router_a,
         router_b,
     })
+}
+
+async fn passes_v3_roundtrip_check<P: alloy::providers::Provider<alloy::transports::http::Http<alloy::transports::http::Client>>>(
+    provider: &P,
+    quoter_addr: Address,
+    weth: Address,
+    token: Address,
+) -> bool {
+    let quoter = IUniswapV3QuoterV2::new(quoter_addr, provider);
+    let probe = alloy::primitives::U256::from(10_000_000_000_000_000_u128); // 0.01 WETH
+    for fee in [100_u32, 500_u32, 3000_u32] {
+        let Ok(buy) = quoter
+            .quoteExactInputSingle(IUniswapV3QuoterV2::QuoteExactInputSingleParams {
+                tokenIn: weth,
+                tokenOut: token,
+                amountIn: probe,
+                fee: alloy::primitives::aliases::U24::from(fee),
+                sqrtPriceLimitX96: alloy::primitives::U160::ZERO,
+            })
+            .call()
+            .await
+        else {
+            continue;
+        };
+        if buy.amountOut.is_zero() {
+            continue;
+        }
+        if let Ok(sell) = quoter
+            .quoteExactInputSingle(IUniswapV3QuoterV2::QuoteExactInputSingleParams {
+                tokenIn: token,
+                tokenOut: weth,
+                amountIn: buy.amountOut,
+                fee: alloy::primitives::aliases::U24::from(fee),
+                sqrtPriceLimitX96: alloy::primitives::U160::ZERO,
+            })
+            .call()
+            .await
+        {
+            // Honeypot / extreme fee-on-transfer guard: roundtrip on same pool must return >= 95%
+            let min_return = (probe * alloy::primitives::U256::from(95)) / alloy::primitives::U256::from(100);
+            if sell.amountOut >= min_return {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 async fn has_min_weth_liquidity<P: alloy::providers::Provider<alloy::transports::http::Http<alloy::transports::http::Client>>>(

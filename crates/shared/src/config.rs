@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use std::env;
 
+pub const ANVIL_DEFAULT_KEY_0: &str =
+    "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+
 #[derive(Debug, Clone)]
 pub struct SystemConfig {
     pub rpc_url: String,
@@ -9,6 +12,7 @@ pub struct SystemConfig {
     pub contract_address: String,
     pub balancer_vault: String,
     pub multicall3: String,
+    pub gas_price_oracle: String,
     pub uniswap_v3_quoter: Option<String>,
     pub uniswap_v3_router: Option<String>,
     pub aerodrome_router: Option<String>,
@@ -27,8 +31,10 @@ pub struct SystemConfig {
     pub dex_fee_bps: u128,
     pub poll_interval_ms: u64,
     pub eth_inr_rate: f64,
+    pub usd_inr_rate: f64,
+    pub chainlink_eth_usd: Option<String>,
     pub min_net_profit_inr: f64,
-    pub max_gas_gwei: u64,
+    pub max_gas_gwei: f64,
     pub max_daily_reverts: u32,
     pub scale_out_target_inr: f64,
     pub tax_db_path: String,
@@ -94,10 +100,28 @@ impl SystemConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let dry_run = env_or("DRY_RUN", "true").eq_ignore_ascii_case("true");
+        let private_key = env::var("PRIVATE_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ANVIL_DEFAULT_KEY_0.to_string());
+
+        if !dry_run && private_key.eq_ignore_ascii_case(ANVIL_DEFAULT_KEY_0) {
+            anyhow::bail!(
+                "Refusing to start in live mode (DRY_RUN=false) with the public Anvil test private key"
+            );
+        }
+
+        let chainlink_eth_usd = env::var("CHAINLINK_ETH_USD")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         Ok(Self {
             rpc_url: required_env("RPC_URL")?,
             ws_url,
-            private_key: required_env("PRIVATE_KEY")?,
+            private_key,
             contract_address: required_env("CONTRACT_ADDRESS")?,
             balancer_vault: env_or(
                 "BALANCER_VAULT",
@@ -106,6 +130,10 @@ impl SystemConfig {
             multicall3: env_or(
                 "MULTICALL3",
                 "0xcA11bde05977b3631167028862bE2a173976CA11",
+            ),
+            gas_price_oracle: env_or(
+                "GAS_PRICE_ORACLE",
+                "0x420000000000000000000000000000000000000F",
             ),
             uniswap_v3_quoter,
             uniswap_v3_router,
@@ -139,10 +167,14 @@ impl SystemConfig {
             eth_inr_rate: env_or("ETH_INR_RATE", "300000.0")
                 .parse()
                 .context("Invalid ETH_INR_RATE")?,
-            min_net_profit_inr: env_or("MIN_NET_PROFIT_INR", "85.0")
+            usd_inr_rate: env_or("USD_INR_RATE", "85.0")
+                .parse()
+                .context("Invalid USD_INR_RATE")?,
+            chainlink_eth_usd,
+            min_net_profit_inr: env_or("MIN_NET_PROFIT_INR", "1.0")
                 .parse()
                 .context("Invalid MIN_NET_PROFIT_INR")?,
-            max_gas_gwei: env_or("MAX_GAS_GWEI", "2")
+            max_gas_gwei: env_or("MAX_GAS_GWEI", "0.5")
                 .parse()
                 .context("Invalid MAX_GAS_GWEI")?,
             max_daily_reverts: env_or("MAX_DAILY_REVERTS", "3")
@@ -153,7 +185,7 @@ impl SystemConfig {
                 .context("Invalid SCALE_OUT_TARGET_INR")?,
             tax_db_path: env_or("TAX_DB_PATH", "trades.db"),
             tax_csv_path: env_or("TAX_CSV_PATH", "trades_vda.csv"),
-            dry_run: env_or("DRY_RUN", "true").eq_ignore_ascii_case("true"),
+            dry_run,
         })
     }
 }
