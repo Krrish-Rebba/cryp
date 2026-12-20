@@ -208,6 +208,8 @@ struct CandidateRoute {
 const MULTICALL_RATE_LIMIT_SLEEP_MS: u64 = 120;
 const BLOCK_HEADER_QUEUE_CAPACITY: usize = 64;
 const MAX_RECOVERY_BLOCKS_PER_GAP: u64 = 3;
+const MAX_RECOVERY_RETRIES: u32 = 2;
+const RECOVERY_RETRY_DELAY_MS: u64 = 100;
 // Conservative lower-bound gas units for pre-filtering only (not an actual cost model).
 const PREFILTER_MIN_GAS_UNITS_FLOOR: u128 = 100_000;
 const PREFILTER_MIN_GAS_PRICE_WEI_FLOOR: u128 = 1_000_000; // 0.001 gwei
@@ -230,6 +232,13 @@ pub enum BlockDeliveryAction {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryFailureRecord {
+    pub block_number: u64,
+    pub attempts: u32,
+    pub error: String,
+}
+
 #[derive(Debug, Default)]
 pub struct BlockDeliveryTracker {
     pub last_seen_block: Option<u64>,
@@ -239,10 +248,34 @@ pub struct BlockDeliveryTracker {
     pub duplicates: u64,
     pub out_of_order: u64,
     pub realtime_scans: u64,
-    pub recovered_scans: u64,
+    pub recovery_attempts: u64,
+    pub recovery_successes: u64,
+    pub recovery_failures: u64,
+    pub failed_recovery_blocks: Vec<RecoveryFailureRecord>,
 }
 
 impl BlockDeliveryTracker {
+    pub fn record_recovery_attempt(&mut self) {
+        self.recovery_attempts += 1;
+    }
+
+    pub fn record_recovery_success(&mut self) {
+        self.recovery_successes += 1;
+    }
+
+    pub fn record_recovery_exhausted(&mut self, block_number: u64, attempts: u32, error: String) {
+        self.recovery_failures += 1;
+        self.unrecovered_blocks_total += 1;
+        if self.failed_recovery_blocks.len() >= 100 {
+            self.failed_recovery_blocks.remove(0);
+        }
+        self.failed_recovery_blocks.push(RecoveryFailureRecord {
+            block_number,
+            attempts,
+            error,
+        });
+    }
+
     pub fn on_header(&mut self, block_number: u64) -> BlockDeliveryAction {
         match self.last_seen_block {
             None => {
@@ -277,13 +310,63 @@ impl BlockDeliveryTracker {
                 let missed_blocks: Vec<u64> = (recover_start..block_number).collect();
                 let unrecovered_count = gap.saturating_sub(missed_blocks.len() as u64);
                 self.last_seen_block = Some(block_number);
-                self.recovered_scans += missed_blocks.len() as u64;
                 self.realtime_scans += 1;
                 BlockDeliveryAction::RecoverAndProcess {
                     missed_blocks,
                     unrecovered_count,
                 }
             }
+        }
+    }
+}
+
+async fn recover_missed_blocks_with<F, Fut>(
+    tracker: &mut BlockDeliveryTracker,
+    missed_blocks: &[u64],
+    telemetry: Option<&TelemetrySink>,
+    mut scan_fn: F,
+) where
+    F: FnMut(u64, BlockId) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    for &missed in missed_blocks {
+        let exact_block_id = BlockId::number(missed);
+        let mut attempt = 0_u32;
+        let mut last_err: Option<String> = None;
+        let mut succeeded = false;
+        while attempt <= MAX_RECOVERY_RETRIES {
+            attempt += 1;
+            tracker.record_recovery_attempt();
+            match scan_fn(missed, exact_block_id).await {
+                Ok(()) => {
+                    tracker.record_recovery_success();
+                    succeeded = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(format!("{e:#}"));
+                    if attempt <= MAX_RECOVERY_RETRIES {
+                        sleep(Duration::from_millis(RECOVERY_RETRY_DELAY_MS * attempt as u64)).await;
+                    }
+                }
+            }
+        }
+        if !succeeded {
+            let err_msg = last_err.unwrap_or_else(|| "unknown recovery error".to_string());
+            tracker.record_recovery_exhausted(missed, attempt, err_msg.clone());
+            warn!(
+                block = missed,
+                attempts = attempt,
+                error = %err_msg,
+                "Historical block recovery exhausted retries"
+            );
+            emit_telemetry(telemetry, PipelineTelemetryEvent::BlockDeliveryIssue {
+                kind: "RECOVERY_FAILED",
+                block_number: missed,
+                expected_block: missed,
+                missing_count: 1,
+                unrecovered_count: 1,
+            });
         }
     }
 }
@@ -509,7 +592,6 @@ async fn run_ws_monitor(
                     continue;
                 }
                 let consumed_at = Instant::now();
-                let _ = latest_block_tx.send(ev.block_number);
 
                 match delivery.on_header(ev.block_number) {
                     BlockDeliveryAction::IgnoreDuplicate => {
@@ -530,8 +612,11 @@ async fn run_ws_monitor(
                             missing_count: 0,
                             unrecovered_count: 0,
                         });
+                        // Never scan an out-of-order header against latest state.
+                        continue;
                     }
                     BlockDeliveryAction::RecoverAndProcess { missed_blocks, unrecovered_count } => {
+                        let _ = latest_block_tx.send(ev.block_number);
                         warn!(
                             block = ev.block_number,
                             recovering = ?missed_blocks,
@@ -545,11 +630,12 @@ async fn run_ws_monitor(
                             missing_count: missed_blocks.len() as u64 + unrecovered_count,
                             unrecovered_count,
                         });
-                        for missed in missed_blocks {
-                            let _ = scan_watchlist(
-                                &http_provider,
-                                missed,
-                                Some(BlockId::number(missed)),
+                        let http_ref = &http_provider;
+                        recover_missed_blocks_with(&mut delivery, &missed_blocks, telemetry, |blk, bid| async move {
+                            scan_watchlist(
+                                http_ref,
+                                blk,
+                                Some(bid),
                                 None,
                                 true,
                                 cfg,
@@ -557,10 +643,14 @@ async fn run_ws_monitor(
                                 tx,
                                 telemetry,
                             )
-                            .await;
-                        }
+                            .await
+                            .map(|_| ())
+                        })
+                        .await;
                     }
-                    BlockDeliveryAction::ProcessRealtime => {}
+                    BlockDeliveryAction::ProcessRealtime => {
+                        let _ = latest_block_tx.send(ev.block_number);
+                    }
                 }
 
                 blocks_seen += 1;
@@ -589,6 +679,10 @@ async fn run_ws_monitor(
                                 block = blk,
                                 blocks_seen,
                                 gaps = delivery.gaps,
+                                rec_ok = delivery.recovery_successes,
+                                rec_fail = delivery.recovery_failures,
+                                unrec = delivery.unrecovered_blocks_total,
+                                ooo = delivery.out_of_order,
                                 dropped_headers = block_queue_dropped.load(Ordering::Relaxed),
                                 best_pair = %best_label,
                                 best_spread_bps = format!("{best_spread_bps:.2}"),
@@ -1190,6 +1284,77 @@ mod tests {
         assert_eq!(tracker.gaps, 2);
         assert_eq!(tracker.missing_blocks_total, 7);
         assert_eq!(tracker.unrecovered_blocks_total, 2);
-        assert_eq!(tracker.recovered_scans, 5);
+        // Recovery successes remain 0 until actual recovery scans succeed; last_seen_block stays monotonic (110)
+        assert_eq!(tracker.recovery_attempts, 0);
+        assert_eq!(tracker.recovery_successes, 0);
+        assert_eq!(tracker.last_seen_block, Some(110));
+
+        // Out-of-order header must NEVER move last_seen_block backwards
+        assert_eq!(tracker.on_header(105), BlockDeliveryAction::ProcessOutOfOrder);
+        assert_eq!(tracker.last_seen_block, Some(110));
+        assert_eq!(tracker.out_of_order, 2);
+    }
+
+    #[tokio::test]
+    async fn test_recovery_retries_failures_and_exact_block_id() {
+        // 1. Failed recovery does not increment recovery_successes, retains error, and emits RECOVERY_FAILED
+        let mut fail_tracker = BlockDeliveryTracker::default();
+        let (telem_tx, mut telem_rx) = mpsc::channel::<PipelineTelemetryEvent>(16);
+        let counters = Arc::new(TelemetryCounters::default());
+        let sink: TelemetrySink = (telem_tx, counters);
+
+        let mut seen_block_ids = Vec::new();
+        recover_missed_blocks_with(&mut fail_tracker, &[500], Some(&sink), |blk, bid| {
+            seen_block_ids.push((blk, bid));
+            async move { Err(anyhow::anyhow!("RPC timeout on block {blk}")) }
+        })
+        .await;
+
+        assert_eq!(seen_block_ids, vec![(500, BlockId::number(500)); 3]);
+        assert_eq!(fail_tracker.recovery_attempts, 3);
+        assert_eq!(fail_tracker.recovery_successes, 0);
+        assert_eq!(fail_tracker.recovery_failures, 1);
+        assert_eq!(fail_tracker.unrecovered_blocks_total, 1);
+        assert_eq!(fail_tracker.failed_recovery_blocks.len(), 1);
+        assert_eq!(fail_tracker.failed_recovery_blocks[0].block_number, 500);
+        assert!(fail_tracker.failed_recovery_blocks[0].error.contains("RPC timeout"));
+
+        let ev = telem_rx.try_recv().unwrap();
+        match ev {
+            PipelineTelemetryEvent::BlockDeliveryIssue {
+                kind,
+                block_number,
+                unrecovered_count,
+                ..
+            } => {
+                assert_eq!(kind, "RECOVERY_FAILED");
+                assert_eq!(block_number, 500);
+                assert_eq!(unrecovered_count, 1);
+            }
+            other => panic!("Unexpected telemetry event: {other:?}"),
+        }
+
+        // 2. Transient failure followed by successful retry increments recovery_successes exactly once
+        let mut retry_tracker = BlockDeliveryTracker::default();
+        let mut call_num = 0_u32;
+        recover_missed_blocks_with(&mut retry_tracker, &[600], None, |_blk, bid| {
+            assert_eq!(bid, BlockId::number(600));
+            call_num += 1;
+            let cur = call_num;
+            async move {
+                if cur == 1 {
+                    Err(anyhow::anyhow!("transient 429"))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(retry_tracker.recovery_attempts, 2);
+        assert_eq!(retry_tracker.recovery_successes, 1);
+        assert_eq!(retry_tracker.recovery_failures, 0);
+        assert_eq!(retry_tracker.unrecovered_blocks_total, 0);
+        assert!(retry_tracker.failed_recovery_blocks.is_empty());
     }
 }

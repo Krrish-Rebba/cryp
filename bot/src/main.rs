@@ -89,6 +89,7 @@ impl LatencyTelemetryAggregator {
                     "DUPLICATE_HEADER" => self.duplicate_headers += 1,
                     "OUT_OF_ORDER_HEADER" => self.out_of_order_headers += 1,
                     "QUEUE_OVERFLOW_DROPPED" => self.overflow_dropped_headers += missing_count,
+                    "RECOVERY_FAILED" => self.unrecovered_blocks += unrecovered_count,
                     _ => {}
                 }
                 false
