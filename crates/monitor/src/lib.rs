@@ -15,17 +15,18 @@ use shared::types::{
     ArbitrageSignal, DexKind, PipelineTelemetryEvent, ScanMode, SwapLegSpec, TelemetryCounters,
     WatchedPair,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch, Mutex, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Semaphore, SemaphorePermit};
 use tokio::time::{sleep, sleep_until};
 use tracing::{error, info, warn};
 
 const MULTICALL_CHUNK_SIZE: usize = 80;
 const RECOVERY_QUEUE_CAPACITY: usize = 256;
+const MAX_SCANNED_RETAIN: usize = 10_000;
 
 sol! {
     #[sol(rpc)]
@@ -325,10 +326,12 @@ async fn recover_missed_blocks_with<F, Fut>(
     missed_blocks: &[u64],
     telemetry: Option<&TelemetrySink>,
     mut scan_fn: F,
-) where
+) -> Vec<(u64, bool)>
+where
     F: FnMut(u64, BlockId) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
+    let mut outcomes = Vec::with_capacity(missed_blocks.len());
     for &missed in missed_blocks {
         let exact_block_id = BlockId::number(missed);
         let mut attempt = 0_u32;
@@ -378,7 +381,9 @@ async fn recover_missed_blocks_with<F, Fut>(
                 succeeded: false,
             });
         }
+        outcomes.push((missed, succeeded));
     }
+    outcomes
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,6 +499,10 @@ pub async fn run_monitor(
 
     let url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
     let provider = ProviderBuilder::new().on_http(url);
+    let rpc_scheduler = Arc::new(GlobalRpcScheduler::new(
+        cfg.multicall_max_concurrent,
+        cfg.multicall_pace_ms,
+    ));
     info!(
         rpc = %cfg.rpc_url,
         pairs = watchlist.len(),
@@ -509,7 +518,7 @@ pub async fn run_monitor(
         }
         poll_count += 1;
         let started = Instant::now();
-        match scan_watchlist(&provider, 0, None, None, false, ScanMode::LatestState, &cfg, &watchlist, &tx, telemetry.as_ref()).await {
+        match scan_watchlist(&provider, 0, None, None, false, ScanMode::LatestState, &cfg, &watchlist, &tx, telemetry.as_ref(), &rpc_scheduler).await {
             Ok((blk, best_spread_bps, best_label)) => {
                 if blk > 0 {
                     let _ = latest_block_tx.send(blk);
@@ -560,8 +569,11 @@ async fn run_ws_monitor(
 
     let (blk_tx, mut blk_rx) = mpsc::channel::<BlockHeaderEvent>(BLOCK_HEADER_QUEUE_CAPACITY);
     let (rec_tx, mut rec_rx) = mpsc::channel::<u64>(RECOVERY_QUEUE_CAPACITY);
-    let rec_pending = Arc::new(Mutex::new(HashSet::<u64>::new()));
-    let rec_scanned = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let rec_coord = Arc::new(RecoveryCoordinator::new(MAX_SCANNED_RETAIN));
+    let rpc_scheduler = Arc::new(GlobalRpcScheduler::new(
+        cfg.multicall_max_concurrent,
+        cfg.multicall_pace_ms,
+    ));
 
     // Independent bounded historical recovery worker (never blocks the WS real-time loop)
     let rec_http = http_provider.clone();
@@ -569,8 +581,8 @@ async fn run_ws_monitor(
     let rec_watchlist = watchlist.to_vec();
     let rec_tx_sig = tx.clone();
     let rec_telem = telemetry.cloned();
-    let rec_pending_worker = Arc::clone(&rec_pending);
-    let rec_scanned_worker = Arc::clone(&rec_scanned);
+    let rec_coord_worker = Arc::clone(&rec_coord);
+    let rec_sched_worker = Arc::clone(&rpc_scheduler);
     let mut rec_shutdown = shutdown_rx.clone();
     let rec_handle = tokio::spawn(async move {
         let mut rec_delivery = BlockDeliveryTracker::default();
@@ -585,17 +597,7 @@ async fn run_ws_monitor(
                     let Some(missed) = maybe_blk else {
                         break;
                     };
-                    let backlog = {
-                        let mut p = rec_pending_worker.lock().await;
-                        p.remove(&missed);
-                        p.len()
-                    };
-                    emit_telemetry(rec_telem.as_ref(), PipelineTelemetryEvent::RecoveryBacklogUpdated {
-                        enqueued_block: None,
-                        dropped_block: None,
-                        backlog,
-                    });
-                    if rec_scanned_worker.lock().await.contains(&missed) {
+                    if !rec_coord_worker.try_start_work(missed, rec_telem.as_ref()).await {
                         continue;
                     }
                     let http_ref = &rec_http;
@@ -603,7 +605,8 @@ async fn run_ws_monitor(
                     let wl_ref = &rec_watchlist;
                     let sig_tx_ref = &rec_tx_sig;
                     let telem_ref = rec_telem.as_ref();
-                    recover_missed_blocks_with(&mut rec_delivery, &[missed], telem_ref, |blk, bid| async move {
+                    let sched_ref = &rec_sched_worker;
+                    let outcomes = recover_missed_blocks_with(&mut rec_delivery, &[missed], telem_ref, |blk, bid| async move {
                         scan_watchlist(
                             http_ref,
                             blk,
@@ -615,12 +618,14 @@ async fn run_ws_monitor(
                             wl_ref,
                             sig_tx_ref,
                             telem_ref,
+                            sched_ref,
                         )
                         .await
                         .map(|_| ())
                     })
                     .await;
-                    rec_scanned_worker.lock().await.insert(missed);
+                    let succeeded = outcomes.first().map(|&(_, ok)| ok).unwrap_or(false);
+                    rec_coord_worker.finish_work(missed, succeeded, rec_telem.as_ref()).await;
                 }
             }
         }
@@ -727,35 +732,7 @@ async fn run_ws_monitor(
                             unrecovered_count,
                         });
                         for &missed in &missed_blocks {
-                            let already_done = rec_scanned.lock().await.contains(&missed);
-                            if already_done {
-                                continue;
-                            }
-                            let mut p = rec_pending.lock().await;
-                            if p.contains(&missed) {
-                                continue;
-                            }
-                            match rec_tx.try_send(missed) {
-                                Ok(()) => {
-                                    p.insert(missed);
-                                    let backlog = p.len();
-                                    drop(p);
-                                    emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
-                                        enqueued_block: Some(missed),
-                                        dropped_block: None,
-                                        backlog,
-                                    });
-                                }
-                                Err(_) => {
-                                    let backlog = p.len();
-                                    drop(p);
-                                    emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
-                                        enqueued_block: None,
-                                        dropped_block: Some(missed),
-                                        backlog,
-                                    });
-                                }
-                            }
+                            rec_coord.try_enqueue(missed, &rec_tx, telemetry).await;
                         }
                     }
                     BlockDeliveryAction::ProcessRealtime => {
@@ -779,11 +756,12 @@ async fn run_ws_monitor(
                     watchlist,
                     tx,
                     telemetry,
+                    &rpc_scheduler,
                 )
                 .await
                 {
                     Ok((blk, best_spread_bps, best_label)) => {
-                        rec_scanned.lock().await.insert(ev.block_number);
+                        rec_coord.mark_realtime_scanned(ev.block_number).await;
                         if blk > ev.block_number {
                             let _ = latest_block_tx.send(blk);
                         }
@@ -835,64 +813,196 @@ fn coalesce_to_latest_header(
 }
 
 #[derive(Default)]
+struct RecoveryState {
+    pending: HashSet<u64>,
+    in_flight: HashSet<u64>,
+    scanned: BTreeSet<u64>,
+}
+
+impl RecoveryState {
+    fn insert_scanned(&mut self, blk: u64, max_retain: usize) {
+        self.scanned.insert(blk);
+        while self.scanned.len() > max_retain {
+            if let Some(&oldest) = self.scanned.iter().next() {
+                self.scanned.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Coordinates bounded, deduplicated historical recovery state across WS and recovery worker.
+struct RecoveryCoordinator {
+    state: Mutex<RecoveryState>,
+    max_scanned_retain: usize,
+}
+
+impl RecoveryCoordinator {
+    fn new(max_scanned_retain: usize) -> Self {
+        Self {
+            state: Mutex::new(RecoveryState::default()),
+            max_scanned_retain: max_scanned_retain.max(1),
+        }
+    }
+
+    async fn try_enqueue(
+        &self,
+        blk: u64,
+        tx: &mpsc::Sender<u64>,
+        telemetry: Option<&TelemetrySink>,
+    ) -> bool {
+        let mut st = self.state.lock().await;
+        if st.scanned.contains(&blk) || st.pending.contains(&blk) || st.in_flight.contains(&blk) {
+            return false;
+        }
+        match tx.try_send(blk) {
+            Ok(()) => {
+                st.pending.insert(blk);
+                let queued = st.pending.len();
+                let in_flight = st.in_flight.len();
+                drop(st);
+                emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                    enqueued_block: Some(blk),
+                    dropped_block: None,
+                    queued,
+                    in_flight,
+                    backlog_total: queued + in_flight,
+                });
+                true
+            }
+            Err(_) => {
+                let queued = st.pending.len();
+                let in_flight = st.in_flight.len();
+                drop(st);
+                emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                    enqueued_block: None,
+                    dropped_block: Some(blk),
+                    queued,
+                    in_flight,
+                    backlog_total: queued + in_flight,
+                });
+                false
+            }
+        }
+    }
+
+    async fn try_start_work(&self, blk: u64, telemetry: Option<&TelemetrySink>) -> bool {
+        let mut st = self.state.lock().await;
+        st.pending.remove(&blk);
+        if st.scanned.contains(&blk) || st.in_flight.contains(&blk) {
+            let queued = st.pending.len();
+            let in_flight = st.in_flight.len();
+            drop(st);
+            emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                enqueued_block: None,
+                dropped_block: None,
+                queued,
+                in_flight,
+                backlog_total: queued + in_flight,
+            });
+            return false;
+        }
+        st.in_flight.insert(blk);
+        let queued = st.pending.len();
+        let in_flight = st.in_flight.len();
+        drop(st);
+        emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
+            enqueued_block: None,
+            dropped_block: None,
+            queued,
+            in_flight,
+            backlog_total: queued + in_flight,
+        });
+        true
+    }
+
+    async fn finish_work(&self, blk: u64, succeeded: bool, telemetry: Option<&TelemetrySink>) {
+        let mut st = self.state.lock().await;
+        st.in_flight.remove(&blk);
+        if succeeded {
+            st.insert_scanned(blk, self.max_scanned_retain);
+        }
+        let queued = st.pending.len();
+        let in_flight = st.in_flight.len();
+        drop(st);
+        emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
+            enqueued_block: None,
+            dropped_block: None,
+            queued,
+            in_flight,
+            backlog_total: queued + in_flight,
+        });
+    }
+
+    async fn mark_realtime_scanned(&self, blk: u64) {
+        let mut st = self.state.lock().await;
+        st.insert_scanned(blk, self.max_scanned_retain);
+    }
+}
+
+#[derive(Default)]
 struct PacerState {
     next_allowed: Option<Instant>,
     last_actual_start: Option<Instant>,
 }
 
-/// Controls request-start frequency independently of the concurrency semaphore.
-/// Never holds a semaphore permit while sleeping.
-struct RequestStartPacer {
+/// Global RPC scheduler shared across realtime and recovery paths.
+/// Coordinates concurrency (`Semaphore`) and request-start pacing (`Mutex<PacerState>`)
+/// without ever holding a semaphore permit during a pacing sleep or allowing post-semaphore bursts.
+struct GlobalRpcScheduler {
+    sem: Semaphore,
     pace: Duration,
-    state: Mutex<PacerState>,
+    pacer: Mutex<PacerState>,
 }
 
-impl RequestStartPacer {
-    fn new(pace_ms: u64) -> Self {
+impl GlobalRpcScheduler {
+    fn new(max_concurrent: usize, pace_ms: u64) -> Self {
         Self {
+            sem: Semaphore::new(max_concurrent.max(1)),
             pace: Duration::from_millis(pace_ms),
-            state: Mutex::new(PacerState::default()),
+            pacer: Mutex::new(PacerState::default()),
         }
     }
 
-    async fn wait_for_start_slot(&self) -> (u64, Option<u64>) {
-        let target = {
-            let mut st = self.state.lock().await;
-            let now = Instant::now();
-            let target = match st.next_allowed {
-                Some(next) if next > now => next,
-                _ => now,
-            };
-            st.next_allowed = if self.pace.is_zero() {
-                None
-            } else {
-                Some(target + self.pace)
-            };
-            target
-        };
+    async fn acquire_rpc_slot(&self) -> (Option<SemaphorePermit<'_>>, u64, u64, Option<u64>) {
+        let mut total_sleep_us = 0_u64;
+        let mut total_sem_wait_us = 0_u64;
+        loop {
+            let sem_started = Instant::now();
+            let permit = self.sem.acquire().await.ok();
+            total_sem_wait_us =
+                total_sem_wait_us.saturating_add(sem_started.elapsed().as_micros() as u64);
 
-        let sleep_us = {
-            let now = Instant::now();
-            if target > now {
+            let wait_until = {
+                let mut st = self.pacer.lock().await;
+                let now = Instant::now();
+                match st.next_allowed {
+                    Some(next) if next > now => Some(next),
+                    _ => {
+                        let interval_us = st
+                            .last_actual_start
+                            .map(|prev| now.saturating_duration_since(prev).as_micros() as u64);
+                        st.last_actual_start = Some(now);
+                        st.next_allowed = if self.pace.is_zero() {
+                            None
+                        } else {
+                            Some(now + self.pace)
+                        };
+                        return (permit, total_sleep_us, total_sem_wait_us, interval_us);
+                    }
+                }
+            };
+
+            // Release concurrency permit BEFORE sleeping so permits are never held while pacing
+            drop(permit);
+            if let Some(target) = wait_until {
                 let sleep_started = Instant::now();
                 sleep_until(tokio::time::Instant::from_std(target)).await;
-                sleep_started.elapsed().as_micros() as u64
-            } else {
-                0
+                total_sleep_us =
+                    total_sleep_us.saturating_add(sleep_started.elapsed().as_micros() as u64);
             }
-        };
-
-        let interval_us = {
-            let mut st = self.state.lock().await;
-            let actual = Instant::now();
-            let iv = st
-                .last_actual_start
-                .map(|prev| actual.saturating_duration_since(prev).as_micros() as u64);
-            st.last_actual_start = Some(actual);
-            iv
-        };
-
-        (sleep_us, interval_us)
+        }
     }
 }
 
@@ -912,7 +1022,7 @@ async fn execute_multicall_chunks<T, P>(
     calls: Vec<IMulticall3::Call3>,
     block_id: Option<BlockId>,
     pace_ms: u64,
-    max_concurrent: usize,
+    scheduler: &GlobalRpcScheduler,
     telemetry: Option<&TelemetrySink>,
 ) -> Result<BatchExecStats>
 where
@@ -927,12 +1037,8 @@ where
         .collect();
 
     let mc = IMulticall3::new(multicall_addr, provider);
-    let sem = Arc::new(Semaphore::new(max_concurrent.max(1)));
-    let pacer = Arc::new(RequestStartPacer::new(pace_ms));
     let futs = chunks.into_iter().map(|chunk| {
         let mc_ref = &mc;
-        let sem_ref = Arc::clone(&sem);
-        let pacer_ref = Arc::clone(&pacer);
         async move {
             let mut total_rpc_us = 0_u64;
             let mut total_sleep_us = 0_u64;
@@ -945,17 +1051,14 @@ where
             let mut attempt = 0_u32;
 
             let res = loop {
-                // 1. Pace request start outside the concurrency semaphore
-                let (slot_sleep_us, interval_us) = pacer_ref.wait_for_start_slot().await;
+                // Global semaphore + request-start pacing (never holds permit during sleep)
+                let (permit, slot_sleep_us, sem_wait_us, interval_us) =
+                    scheduler.acquire_rpc_slot().await;
                 total_sleep_us = total_sleep_us.saturating_add(slot_sleep_us);
+                total_sem_wait_us = total_sem_wait_us.saturating_add(sem_wait_us);
                 if let Some(iv) = interval_us {
                     intervals.push(iv);
                 }
-
-                // 2. Acquire concurrency permit ONLY for the in-flight RPC call
-                let sem_started = Instant::now();
-                let permit = sem_ref.acquire().await.ok();
-                total_sem_wait_us = total_sem_wait_us.saturating_add(sem_started.elapsed().as_micros() as u64);
 
                 req_count += 1;
                 let rpc_started = Instant::now();
@@ -1067,6 +1170,7 @@ where
     T: Transport + Clone,
     P: Provider<T>,
 {
+    let scheduler = GlobalRpcScheduler::new(cfg.multicall_max_concurrent, cfg.multicall_pace_ms);
     scan_watchlist_inner(
         provider,
         block_number,
@@ -1077,6 +1181,7 @@ where
         cfg,
         watchlist,
         None,
+        &scheduler,
     )
     .await
 }
@@ -1093,6 +1198,7 @@ async fn scan_watchlist<T, P>(
     watchlist: &[WatchedPair],
     tx: &mpsc::Sender<ArbitrageSignal>,
     telemetry: Option<&TelemetrySink>,
+    scheduler: &GlobalRpcScheduler,
 ) -> Result<(u64, f64, String)>
 where
     T: Transport + Clone,
@@ -1108,18 +1214,25 @@ where
         cfg,
         watchlist,
         telemetry,
+        scheduler,
     )
     .await?;
     for signal in signals {
         let cap = tx.max_capacity();
         let depth = cap.saturating_sub(tx.capacity());
         let backpressure = tx.capacity() == 0;
+        let send_started = Instant::now();
+        let send_res = tx.send(signal).await;
+        let send_wait_us = send_started.elapsed().as_micros() as u64;
+        let send_failed = send_res.is_err();
         emit_telemetry(telemetry, PipelineTelemetryEvent::SignalQueued {
             queue_depth: depth,
             queue_capacity: cap,
             backpressure,
+            send_wait_us,
+            send_failed,
         });
-        if tx.send(signal).await.is_err() {
+        if send_failed {
             break;
         }
     }
@@ -1163,6 +1276,7 @@ async fn scan_watchlist_inner<T, P>(
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
     telemetry: Option<&TelemetrySink>,
+    scheduler: &GlobalRpcScheduler,
 ) -> Result<(u64, f64, String, Vec<ArbitrageSignal>)>
 where
     T: Transport + Clone,
@@ -1308,14 +1422,13 @@ where
     }
 
     let pace_ms = cfg.multicall_pace_ms;
-    let max_concurrent = cfg.multicall_max_concurrent.max(1);
     let leg1_stats = execute_multicall_chunks(
         provider,
         multicall_addr,
         leg1_calls,
         block_id,
         pace_ms,
-        max_concurrent,
+        scheduler,
         telemetry,
     )
     .await?;
@@ -1410,7 +1523,7 @@ where
         leg2_calls,
         block_id,
         pace_ms,
-        max_concurrent,
+        scheduler,
         telemetry,
     )
     .await?;
@@ -1840,38 +1953,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_request_start_pacer_and_semaphore_concurrency_no_sleep_under_permit() {
-        let pacer = Arc::new(RequestStartPacer::new(40));
-        let sem = Arc::new(Semaphore::new(2));
+    async fn test_recovery_coordinator_outcomes_and_deduplication() {
+        let coord = RecoveryCoordinator::new(3);
+        let (tx, mut rx) = mpsc::channel::<u64>(8);
+
+        // 1. All recovery attempts fail -> block is NOT marked scanned, remains eligible
+        assert!(coord.try_enqueue(100, &tx, None).await);
+        assert_eq!(rx.recv().await.unwrap(), 100);
+        assert!(coord.try_start_work(100, None).await);
+        // Duplicate enqueue while in-flight is rejected
+        assert!(!coord.try_enqueue(100, &tx, None).await);
+        coord.finish_work(100, false, None).await;
+        // Because it failed, it can be retried later and eventually succeed
+        assert!(coord.try_enqueue(100, &tx, None).await);
+        assert_eq!(rx.recv().await.unwrap(), 100);
+        assert!(coord.try_start_work(100, None).await);
+        coord.finish_work(100, true, None).await;
+        // Now scanned -> duplicate enqueue rejected
+        assert!(!coord.try_enqueue(100, &tx, None).await);
+
+        // 2. Duplicate enqueue while pending -> only one active operation
+        assert!(coord.try_enqueue(300, &tx, None).await);
+        assert!(!coord.try_enqueue(300, &tx, None).await);
+        assert_eq!(rx.recv().await.unwrap(), 300);
+
+        // 3. Realtime scan succeeds while 200 is pending -> recovery skips duplicate scan
+        assert!(coord.try_enqueue(200, &tx, None).await);
+        assert_eq!(rx.recv().await.unwrap(), 200);
+        coord.mark_realtime_scanned(200).await;
+        assert!(!coord.try_start_work(200, None).await);
+
+        // 4. Bounded retention (max_scanned_retain=3): 100, 200, 400, 500 -> retains 3 newest
+        coord.mark_realtime_scanned(400).await;
+        coord.mark_realtime_scanned(500).await;
+        let st = coord.state.lock().await;
+        assert_eq!(st.scanned.len(), 3);
+        assert!(!st.scanned.contains(&100));
+        assert!(st.scanned.contains(&500));
+    }
+
+    #[tokio::test]
+    async fn test_global_rpc_scheduler_shared_concurrency_and_pacing() {
+        let scheduler = Arc::new(GlobalRpcScheduler::new(2, 40));
         let in_flight = Arc::new(AtomicU64::new(0));
         let max_seen = Arc::new(AtomicU64::new(0));
         let intervals = Arc::new(Mutex::new(Vec::new()));
 
-        let futs = (0..4).map(|_| {
-            let pacer = Arc::clone(&pacer);
-            let sem = Arc::clone(&sem);
+        // Simulate 2 realtime requests (one slow/blocked holding 1 permit, one normal)
+        // plus 2 recovery requests (including a retry) sharing the same scheduler.
+        let mut handles = Vec::new();
+        for task_idx in 0..4 {
+            let sched = Arc::clone(&scheduler);
             let in_flight = Arc::clone(&in_flight);
             let max_seen = Arc::clone(&max_seen);
             let intervals = Arc::clone(&intervals);
-            async move {
-                let (_sleep_us, iv) = pacer.wait_for_start_slot().await;
-                if let Some(iv_us) = iv {
-                    intervals.lock().await.push(iv_us);
+            handles.push(tokio::spawn(async move {
+                let attempts = if task_idx == 3 { 2 } else { 1 };
+                for _ in 0..attempts {
+                    let (permit, _sleep_us, _sem_wait_us, iv) = sched.acquire_rpc_slot().await;
+                    if let Some(iv_us) = iv {
+                        intervals.lock().await.push(iv_us);
+                    }
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_seen.fetch_max(cur, Ordering::SeqCst);
+                    let hold_ms = if task_idx == 0 { 90 } else { 15 };
+                    sleep(Duration::from_millis(hold_ms)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    drop(permit);
                 }
-                let _permit = sem.acquire().await.unwrap();
-                let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                max_seen.fetch_max(cur, Ordering::SeqCst);
-                sleep(Duration::from_millis(15)).await;
-                in_flight.fetch_sub(1, Ordering::SeqCst);
-            }
-        });
-        join_all(futs).await;
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
 
+        // Combined in-flight across realtime + recovery never exceeded 2
         assert!(max_seen.load(Ordering::SeqCst) <= 2);
+        // 5 total RPC starts (4 initial + 1 retry) -> 4 actual start intervals >= 30ms
         let ivs = intervals.lock().await;
-        assert_eq!(ivs.len(), 3);
+        assert_eq!(ivs.len(), 4);
         for &iv_us in ivs.iter() {
-            assert!(iv_us >= 30_000, "expected request-start spacing >= 30ms, got {}us", iv_us);
+            assert!(iv_us >= 30_000, "expected global actual start spacing >= 30ms, got {}us", iv_us);
         }
     }
 

@@ -112,7 +112,9 @@ pub enum PipelineTelemetryEvent {
     RecoveryBacklogUpdated {
         enqueued_block: Option<u64>,
         dropped_block: Option<u64>,
-        backlog: usize,
+        queued: usize,
+        in_flight: usize,
+        backlog_total: usize,
     },
     RpcBatchResult {
         rpc_errors: u64,
@@ -131,6 +133,8 @@ pub enum PipelineTelemetryEvent {
         queue_depth: usize,
         queue_capacity: usize,
         backpressure: bool,
+        send_wait_us: u64,
+        send_failed: bool,
     },
     SignalStale {
         block_number: u64,

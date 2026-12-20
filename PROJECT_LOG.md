@@ -575,3 +575,18 @@
   - Added `leg1_calls_total`, `leg1_calls_ok`, `leg2_calls_total`, `leg2_calls_ok`, `usable_routes`, `prefiltered_candidates`, `semaphore_wait_us`, `leg1_batch_wall_us`, `leg2_batch_wall_us`, `total_scan_wall_us`, `rpc_request_count`, and `rpc_request_start_interval_us`.
   - Fixed telemetry snapshot ordering so recovery-triggered snapshots fire on `RecoveryOutcome` rather than mid-flight on `BlockScanned { is_recovery: true }`.
 - **Verification:** `cargo test --workspace --locked --offline` (`35 passed, 0 failed`: 7 in `main.rs`, 15 in `mev_evidence.rs`, 9 in `monitor`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --locked --offline` (`33.59s`, exit code `0`). `DRY_RUN=true`, ₹0 deployed capital.
+
+
+### Step 66: Phase 0.6.3.1 — Recovery Correctness, Queue-Drop Reconciliation, Global RPC Scheduling, and Signal Backpressure
+- **Recovery Outcome Handling (`crates/monitor/src/lib.rs`):**
+  - `recover_missed_blocks_with` now returns `Vec<(u64, bool)>`.
+  - Added `RecoveryCoordinator` (`pending`, `in_flight`, bounded `scanned` `BTreeSet<u64>` capped at `MAX_SCANNED_RETAIN = 10_000`) so failed recoveries are never marked scanned, duplicate concurrent recovery attempts for the same block are prevented, and blocks scanned by real-time are skipped by recovery.
+- **Recovery Queue-Drop Reconciliation & Backlog Visibility (`crates/shared/src/types.rs`, `bot/src/main.rs`):**
+  - Updated `RecoveryBacklogUpdated` to report `queued`, `in_flight`, and `backlog_total` (`queued + in_flight`), plus `enqueued_block` / `dropped_block`.
+  - `LatencyTelemetryAggregator` tracks `recovery_queue_dropped_blocks: HashSet<u64>` (distinct from `recovery_failed_blocks`), inserts dropped blocks into `permanently_unrecovered_blocks` unless already scanned/recovered, and removes them if subsequently recovered or exact-scanned.
+- **Global RPC Scheduling (`crates/monitor/src/lib.rs`):**
+  - Replaced per-batch `Semaphore` and `RequestStartPacer` with one shared `GlobalRpcScheduler` across real-time and recovery paths.
+  - `acquire_rpc_slot()` acquires a `Semaphore` permit, checks the global pacer, and **drops the permit before sleeping** if the pacing interval has not elapsed; `last_actual_start` is recorded immediately before `aggregate3`, preventing post-semaphore bursts and measuring true global request-start intervals (including retries).
+- **Signal Channel Backpressure (`crates/monitor/src/lib.rs`, `crates/shared/src/types.rs`, `bot/src/main.rs`):**
+  - `scan_watchlist` measures `send_wait_us` and `send_failed` around `tx.send(signal).await` without discarding viable signals, reporting `sig_send_fail` and `sig_send_wait` in telemetry.
+- **Verification:** `cargo test --workspace --locked --offline` (`37 passed, 0 failed`: 8 in `main.rs`, 15 in `mev_evidence.rs`, 10 in `monitor`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --locked --offline` (`31.37s`, exit code `0`). `DRY_RUN=true`, ₹0 deployed capital.
