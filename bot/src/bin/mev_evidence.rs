@@ -220,7 +220,7 @@ fn classify_swap_structure(v2_swaps: u64, v3_swaps: u64, distinct_pool_count: us
 /// - `l1_oracle_errors == 0` (no `GasPriceOracle.getL1Fee` call failed)
 /// - `rpc_errors == 0` (no Aave reserve-parameter or other RPC error occurred)
 /// - `skipped_txs == 0` (no candidate tx was skipped, including due to missing receipt `block_number` or `transaction_index`)
-/// - `registry_failed_lookups == 0` (when `--swap-scope registry` is used, every factory lookup succeeded)
+/// - `registry_ok`: when `--swap-scope registry` is used, `registry_attempted_lookups > 0 && registry_failed_lookups == 0`
 ///
 /// Note: An unavailable `actual_l1_fee_wei` (receipt `l1Fee` absent) is NOT fatal by itself
 /// when a valid, explicitly labelled `estimated_l1_data_fee_wei` (`ORACLE_GETL1FEE_CALLDATA_ESTIMATE`)
@@ -233,8 +233,12 @@ fn compute_completeness_status(
     l1_oracle_errors: u64,
     rpc_errors: u64,
     skipped_txs: u64,
+    use_registry_scope: bool,
+    registry_attempted_lookups: u64,
     registry_failed_lookups: u64,
 ) -> &'static str {
+    let registry_ok = !use_registry_scope
+        || (registry_attempted_lookups > 0 && registry_failed_lookups == 0);
     if failed_log_ranges.is_empty()
         && failed_receipt_lookups == 0
         && missing_blocks == 0
@@ -242,7 +246,7 @@ fn compute_completeness_status(
         && l1_oracle_errors == 0
         && rpc_errors == 0
         && skipped_txs == 0
-        && registry_failed_lookups == 0
+        && registry_ok
     {
         "COMPLETE"
     } else {
@@ -1761,7 +1765,9 @@ async fn main() -> Result<()> {
         l1_oracle_errors,
         rpc_errors,
         skipped_txs,
-        if use_registry_scope { registry_failed_lookups } else { 0 },
+        use_registry_scope,
+        registry_state.total_attempted(),
+        registry_failed_lookups,
     );
 
     let aave_param_completeness = compute_aave_param_completeness(
@@ -2048,16 +2054,18 @@ mod tests {
 
     #[test]
     fn test_completeness_status_fails_closed_and_category_stats_stay_separate() {
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, 0), "COMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, false, 0, 0), "COMPLETE");
         // Every completeness input tested independently
-        assert_eq!(compute_completeness_status(&["Swap:1-100".into()], 0, 0, 0, 0, 0, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 1, 0, 0, 0, 0, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 1, 0, 0, 0, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 0, 0, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 1, 0, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 1, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 1, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, 1), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&["Swap:1-100".into()], 0, 0, 0, 0, 0, 0, false, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 1, 0, 0, 0, 0, 0, false, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 1, 0, 0, 0, 0, false, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 0, 0, 0, false, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 1, 0, 0, false, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 1, 0, false, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 1, false, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, true, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, true, 1, 1), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, true, 1, 0), "COMPLETE");
 
         // Missing required receipt block/index fields must be rejected
         assert_eq!(extract_required_receipt_coords(None, Some(1)), None);
@@ -2314,7 +2322,7 @@ mod tests {
         assert_eq!(r1.estimated_l1_data_fee_wei, None);
         assert!(!r1.l1_oracle_error);
         assert!(!r1.l1_fee_incomplete);
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, 0), "COMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, false, 0, 0), "COMPLETE");
 
         // 2. Actual fee absent, estimate succeeds -> complete and explicitly labelled estimated
         let r2 = resolve_l1_fee_accounting(None, Some(Ok(9_999)));
@@ -2323,7 +2331,7 @@ mod tests {
         assert_eq!(r2.estimated_l1_data_fee_wei, Some(9_999));
         assert!(!r2.l1_oracle_error);
         assert!(!r2.l1_fee_incomplete);
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, 0), "COMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, false, 0, 0), "COMPLETE");
 
         // 3. Both unavailable -> fee evidence is incomplete
         let r3 = resolve_l1_fee_accounting(None, None);
@@ -2331,14 +2339,14 @@ mod tests {
         assert_eq!(r3.l1_for_total, None);
         assert!(!r3.l1_oracle_error);
         assert!(r3.l1_fee_incomplete);
-        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 0, 0, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 0, 0, 0, false, 0, 0), "INCOMPLETE");
 
         // 4. Actual fee absent, oracle call fails -> oracle error + incomplete fee -> INCOMPLETE
         let r4 = resolve_l1_fee_accounting(None, Some(Err(())));
         assert_eq!(r4.l1_fee_method, "UNAVAILABLE");
         assert!(r4.l1_oracle_error);
         assert!(r4.l1_fee_incomplete);
-        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 1, 0, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 1, 0, 0, false, 0, 0), "INCOMPLETE");
     }
 
     #[test]
@@ -2628,7 +2636,18 @@ mod tests {
         assert_eq!(failed.total_failed(), 1);
         assert_eq!(failed.completeness_status(true), "INCOMPLETE");
         assert_eq!(
-            compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, failed.total_failed()),
+            compute_completeness_status(
+                &[],
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                true,
+                failed.total_attempted(),
+                failed.total_failed(),
+            ),
             "INCOMPLETE"
         );
 
@@ -2653,6 +2672,27 @@ mod tests {
         assert_eq!(proto, "Aerodrome Slipstream CL");
         assert_eq!(params_col, "tickSpacing=100");
         assert!(err_msg.contains("429"));
+
+        // Case D: Zero attempted lookups in registry mode -> BOTH registry and overall completeness are INCOMPLETE
+        let empty_reg = RegistryDiscoveryState::default();
+        assert_eq!(empty_reg.total_attempted(), 0);
+        assert_eq!(empty_reg.total_failed(), 0);
+        assert_eq!(empty_reg.completeness_status(true), "INCOMPLETE");
+        assert_eq!(
+            compute_completeness_status(
+                &[],
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                true,
+                empty_reg.total_attempted(),
+                empty_reg.total_failed(),
+            ),
+            "INCOMPLETE"
+        );
 
         let _ = std::fs::remove_file(&db);
     }
