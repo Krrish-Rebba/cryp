@@ -6,8 +6,11 @@ use alloy::sol;
 use anyhow::{Context, Result};
 use shared::config::SystemConfig;
 use shared::tax::{evaluate_inr_profitability, wei_to_eth};
-use shared::types::{ArbitrageSignal, PipelineTelemetryEvent, SimulatedTrade, SwapLegSpec};
+use shared::types::{
+    ArbitrageSignal, PipelineTelemetryEvent, SimulatedTrade, SwapLegSpec, TelemetryCounters,
+};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
@@ -83,13 +86,26 @@ pub fn compute_priority_fee_wei(
     per_gas.min(max_gas_wei / 2)
 }
 
+fn emit_telemetry(
+    sink: Option<&(mpsc::Sender<PipelineTelemetryEvent>, Arc<TelemetryCounters>)>,
+    ev: PipelineTelemetryEvent,
+) {
+    if let Some((tx, counters)) = sink {
+        counters.record_attempt();
+        match tx.try_send(ev) {
+            Ok(()) => counters.record_delivered(),
+            Err(_) => counters.record_dropped(),
+        }
+    }
+}
+
 pub async fn run_simulator(
     cfg: SystemConfig,
     mut rx: mpsc::Receiver<ArbitrageSignal>,
     tx: mpsc::Sender<SimulatedTrade>,
     p_success_rx: watch::Receiver<f64>,
     latest_block_rx: watch::Receiver<u64>,
-    telemetry_tx: Option<mpsc::Sender<PipelineTelemetryEvent>>,
+    telemetry: Option<(mpsc::Sender<PipelineTelemetryEvent>, Arc<TelemetryCounters>)>,
 ) -> Result<()> {
     let signer: PrivateKeySigner = cfg.private_key.parse().context("Invalid PRIVATE_KEY")?;
     let wallet = EthereumWallet::from(signer);
@@ -131,6 +147,9 @@ pub async fn run_simulator(
 
     while let Some(signal) = rx.recv().await {
         let sim_started = Instant::now();
+        let signal_queue_wait_us = sim_started
+            .saturating_duration_since(signal.detected_at)
+            .as_micros() as u64;
         let latest_blk = *latest_block_rx.borrow();
         if latest_blk > signal.block_number.saturating_add(cfg.max_signal_age_blocks) {
             warn!(
@@ -139,6 +158,11 @@ pub async fn run_simulator(
                 max_age = cfg.max_signal_age_blocks,
                 "Simulator dropped stale signal"
             );
+            emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalStale {
+                block_number: signal.block_number,
+                latest_block: latest_blk,
+                reason: "STALE_BLOCK_AGE",
+            });
             continue;
         }
 
@@ -274,23 +298,22 @@ pub async fn run_simulator(
         );
 
         let sim_us = sim_started.elapsed().as_micros() as u64;
-        let end_to_end_us = signal
-            .ingest_to_detect_us
-            .saturating_add(signal.detected_at.elapsed().as_micros() as u64);
+        let total_header_to_sim_us = signal
+            .ingest_to_candidate_us
+            .map(|ingest| ingest.saturating_add(signal_queue_wait_us).saturating_add(sim_us));
         let approved = eval.meets_target && expected_value_inr > 0.0;
 
-        if let Some(telem) = &telemetry_tx {
-            let _ = telem.try_send(PipelineTelemetryEvent::SignalSimulated {
-                block_number: signal.block_number,
-                symbol: signal.pair.symbol.clone(),
-                approved,
-                net_inr: eval.true_net_profit_inr,
-                ev_inr: expected_value_inr,
-                ingest_to_detect_us: signal.ingest_to_detect_us,
-                sim_us,
-                end_to_end_us,
-            });
-        }
+        emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimulated {
+            block_number: signal.block_number,
+            symbol: signal.pair.symbol.clone(),
+            approved,
+            net_inr: eval.true_net_profit_inr,
+            ev_inr: expected_value_inr,
+            ingest_to_candidate_us: signal.ingest_to_candidate_us,
+            signal_queue_wait_us,
+            sim_us,
+            total_header_to_sim_us,
+        });
 
         if !approved {
             continue;
@@ -308,9 +331,10 @@ pub async fn run_simulator(
             net_inr = format!("{:.2}", eval.true_net_profit_inr),
             ev_inr = format!("{expected_value_inr:.2}"),
             p_ok = format!("{p_success:.2}"),
-            ingest_us = signal.ingest_to_detect_us,
+            ingest_us = ?signal.ingest_to_candidate_us,
+            queue_us = signal_queue_wait_us,
             sim_us,
-            e2e_us = end_to_end_us,
+            total_us = ?total_header_to_sim_us,
             "Simulator approved trade"
         );
 

@@ -1,5 +1,6 @@
 use alloy::primitives::{Address, U256};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,7 +40,14 @@ pub struct ArbitrageSignal {
     pub candidate_loan_wei: u128,
     pub expected_final_wei: u128,
     pub detected_at: Instant,
-    pub ingest_to_detect_us: u64,
+    pub ws_rx_to_consume_us: Option<u64>,
+    pub consume_to_scan_start_us: u64,
+    pub rpc_quote_us: u64,
+    pub rate_limit_sleep_us: u64,
+    pub route_compute_us: u64,
+    pub prefilter_us: u64,
+    pub ingest_to_candidate_us: Option<u64>,
+    pub is_recovery: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -47,17 +55,41 @@ pub enum PipelineTelemetryEvent {
     BlockScanned {
         block_number: u64,
         pairs: usize,
-        scan_us: u64,
+        is_recovery: bool,
+        ws_rx_to_consume_us: Option<u64>,
+        consume_to_scan_start_us: u64,
+        rpc_quote_us: u64,
+        rate_limit_sleep_us: u64,
+        route_compute_us: u64,
+        prefilter_us: u64,
         raw_candidates: usize,
         prefiltered_candidates: usize,
         best_spread_bps: f64,
     },
+    BlockDeliveryIssue {
+        kind: &'static str,
+        block_number: u64,
+        expected_block: u64,
+        missing_count: u64,
+        unrecovered_count: u64,
+    },
     SignalFilteredOut {
         block_number: u64,
         symbol: String,
+        reason: &'static str,
         gross_wei: u128,
         min_cost_floor_wei: u128,
         prefilter_us: u64,
+    },
+    SignalQueued {
+        queue_depth: usize,
+        queue_capacity: usize,
+        backpressure: bool,
+    },
+    SignalStale {
+        block_number: u64,
+        latest_block: u64,
+        reason: &'static str,
     },
     SignalSimulated {
         block_number: u64,
@@ -65,10 +97,32 @@ pub enum PipelineTelemetryEvent {
         approved: bool,
         net_inr: f64,
         ev_inr: f64,
-        ingest_to_detect_us: u64,
+        ingest_to_candidate_us: Option<u64>,
+        signal_queue_wait_us: u64,
         sim_us: u64,
-        end_to_end_us: u64,
+        total_header_to_sim_us: Option<u64>,
     },
+}
+
+#[derive(Debug, Default)]
+pub struct TelemetryCounters {
+    pub attempted: AtomicU64,
+    pub delivered: AtomicU64,
+    pub dropped: AtomicU64,
+}
+
+impl TelemetryCounters {
+    pub fn record_attempt(&self) {
+        self.attempted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_delivered(&self) {
+        self.delivered.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_dropped(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone)]

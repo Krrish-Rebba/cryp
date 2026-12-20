@@ -10,9 +10,13 @@ use alloy::transports::Transport;
 use anyhow::{Context, Result};
 use futures::future::join_all;
 use shared::config::SystemConfig;
-use shared::types::{ArbitrageSignal, DexKind, PipelineTelemetryEvent, SwapLegSpec, WatchedPair};
+use shared::tax::POST_TAX_RETENTION;
+use shared::types::{
+    ArbitrageSignal, DexKind, PipelineTelemetryEvent, SwapLegSpec, TelemetryCounters, WatchedPair,
+};
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Semaphore};
@@ -201,29 +205,153 @@ struct CandidateRoute {
     loan_wei: u128,
 }
 
-/// Cheap in-memory pre-filter executed before RPC-heavy simulation (`eth_estimateGas` / L1 oracle).
-/// Eliminates zero-edge or sub-gas candidates in <1us without blocking the detection path.
-pub fn passes_cheap_prefilter(
+const MULTICALL_RATE_LIMIT_SLEEP_MS: u64 = 120;
+const BLOCK_HEADER_QUEUE_CAPACITY: usize = 64;
+const MAX_RECOVERY_BLOCKS_PER_GAP: u64 = 3;
+// Conservative lower-bound gas units for pre-filtering only (not an actual cost model).
+const PREFILTER_MIN_GAS_UNITS_FLOOR: u128 = 100_000;
+const PREFILTER_MIN_GAS_PRICE_WEI_FLOOR: u128 = 1_000_000; // 0.001 gwei
+
+#[derive(Debug, Clone)]
+pub struct BlockHeaderEvent {
+    pub block_number: u64,
+    pub provider_timestamp_secs: Option<u64>,
+    pub ws_received_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockDeliveryAction {
+    ProcessRealtime,
+    IgnoreDuplicate,
+    ProcessOutOfOrder,
+    RecoverAndProcess {
+        missed_blocks: Vec<u64>,
+        unrecovered_count: u64,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct BlockDeliveryTracker {
+    pub last_seen_block: Option<u64>,
+    pub gaps: u64,
+    pub missing_blocks_total: u64,
+    pub unrecovered_blocks_total: u64,
+    pub duplicates: u64,
+    pub out_of_order: u64,
+    pub realtime_scans: u64,
+    pub recovered_scans: u64,
+}
+
+impl BlockDeliveryTracker {
+    pub fn on_header(&mut self, block_number: u64) -> BlockDeliveryAction {
+        match self.last_seen_block {
+            None => {
+                self.last_seen_block = Some(block_number);
+                self.realtime_scans += 1;
+                BlockDeliveryAction::ProcessRealtime
+            }
+            Some(prev) if block_number == prev => {
+                self.duplicates += 1;
+                BlockDeliveryAction::IgnoreDuplicate
+            }
+            Some(prev) if block_number < prev => {
+                self.out_of_order += 1;
+                BlockDeliveryAction::ProcessOutOfOrder
+            }
+            Some(prev) if block_number == prev + 1 => {
+                self.last_seen_block = Some(block_number);
+                self.realtime_scans += 1;
+                BlockDeliveryAction::ProcessRealtime
+            }
+            Some(prev) => {
+                let gap = block_number - prev - 1;
+                self.gaps += 1;
+                self.missing_blocks_total += gap;
+                let recover_start = if gap > MAX_RECOVERY_BLOCKS_PER_GAP {
+                    let unrec = gap - MAX_RECOVERY_BLOCKS_PER_GAP;
+                    self.unrecovered_blocks_total += unrec;
+                    block_number - MAX_RECOVERY_BLOCKS_PER_GAP
+                } else {
+                    prev + 1
+                };
+                let missed_blocks: Vec<u64> = (recover_start..block_number).collect();
+                let unrecovered_count = gap.saturating_sub(missed_blocks.len() as u64);
+                self.last_seen_block = Some(block_number);
+                self.recovered_scans += missed_blocks.len() as u64;
+                self.realtime_scans += 1;
+                BlockDeliveryAction::RecoverAndProcess {
+                    missed_blocks,
+                    unrecovered_count,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefilterDecision {
+    pub passed: bool,
+    pub reason: &'static str,
+    pub gross_wei: u128,
+    pub min_cost_floor_wei: u128,
+}
+
+/// Deliberately permissive lower-bound pre-filter executed before RPC-heavy simulation.
+/// Uses `shared::tax::POST_TAX_RETENTION` and never rejects if optional `eth_inr_rate` is unavailable.
+/// This is NOT a full transaction-cost model; the simulator performs full L2/L1/flash/tax evaluation.
+pub fn evaluate_cheap_prefilter(
     loan_wei: u128,
     expected_final_wei: u128,
     min_net_profit_inr: f64,
-    eth_inr_rate: f64,
+    eth_inr_rate: Option<f64>,
+    min_gas_units_floor: u128,
     min_gas_price_wei_floor: u128,
-) -> (bool, u128, u128) {
+) -> PrefilterDecision {
     if expected_final_wei <= loan_wei {
-        return (false, 0, 0);
+        return PrefilterDecision {
+            passed: false,
+            reason: "ZERO_OR_NEGATIVE_GROSS",
+            gross_wei: 0,
+            min_cost_floor_wei: 0,
+        };
     }
     let gross_wei = expected_final_wei - loan_wei;
-    let l2_floor_wei = 150_000_u128.saturating_mul(min_gas_price_wei_floor);
-    let post_tax_factor = 1.0 / (1.0 - 0.312);
-    let min_gross_eth = if eth_inr_rate > 0.0 {
-        (min_net_profit_inr.max(0.0) * post_tax_factor) / eth_inr_rate
-    } else {
-        0.0
+    let l2_floor_wei = min_gas_units_floor.saturating_mul(min_gas_price_wei_floor);
+    let min_net_floor_wei = match eth_inr_rate {
+        Some(rate) if rate > 0.0 && min_net_profit_inr > 0.0 => {
+            let min_gross_eth = (min_net_profit_inr / POST_TAX_RETENTION) / rate;
+            (min_gross_eth * 1e18_f64).round() as u128
+        }
+        _ => 0,
     };
-    let min_net_floor_wei = (min_gross_eth * 1e18_f64).round() as u128;
     let min_cost_floor_wei = l2_floor_wei.saturating_add(min_net_floor_wei);
-    (gross_wei >= min_cost_floor_wei, gross_wei, min_cost_floor_wei)
+    if gross_wei >= min_cost_floor_wei {
+        PrefilterDecision {
+            passed: true,
+            reason: "PASSED",
+            gross_wei,
+            min_cost_floor_wei,
+        }
+    } else {
+        PrefilterDecision {
+            passed: false,
+            reason: "BELOW_LOWER_BOUND_FLOOR",
+            gross_wei,
+            min_cost_floor_wei,
+        }
+    }
+}
+
+pub type TelemetrySink = (mpsc::Sender<PipelineTelemetryEvent>, Arc<TelemetryCounters>);
+
+fn emit_telemetry(sink: Option<&TelemetrySink>, ev: PipelineTelemetryEvent) {
+    if let Some((tx, counters)) = sink {
+        counters.record_attempt();
+        match tx.try_send(ev) {
+            Ok(()) => counters.record_delivered(),
+            Err(_) => counters.record_dropped(),
+        }
+    }
 }
 
 pub async fn run_monitor(
@@ -232,7 +360,7 @@ pub async fn run_monitor(
     tx: mpsc::Sender<ArbitrageSignal>,
     mut shutdown_rx: watch::Receiver<bool>,
     latest_block_tx: watch::Sender<u64>,
-    telemetry_tx: Option<mpsc::Sender<PipelineTelemetryEvent>>,
+    telemetry: Option<TelemetrySink>,
 ) -> Result<()> {
     if let Some(ws_url) = &cfg.ws_url {
         let mut consecutive_short_disconnects: u32 = 0;
@@ -248,7 +376,7 @@ pub async fn run_monitor(
                 &tx,
                 &mut shutdown_rx,
                 &latest_block_tx,
-                telemetry_tx.as_ref(),
+                telemetry.as_ref(),
             )
             .await
             {
@@ -288,7 +416,7 @@ pub async fn run_monitor(
         }
         poll_count += 1;
         let started = Instant::now();
-        match scan_watchlist(&provider, 0, None, &cfg, &watchlist, &tx, telemetry_tx.as_ref()).await {
+        match scan_watchlist(&provider, 0, None, None, false, &cfg, &watchlist, &tx, telemetry.as_ref()).await {
             Ok((blk, best_spread_bps, best_label)) => {
                 if blk > 0 {
                     let _ = latest_block_tx.send(blk);
@@ -320,7 +448,7 @@ async fn run_ws_monitor(
     tx: &mpsc::Sender<ArbitrageSignal>,
     shutdown_rx: &mut watch::Receiver<bool>,
     latest_block_tx: &watch::Sender<u64>,
-    telemetry_tx: Option<&mpsc::Sender<PipelineTelemetryEvent>>,
+    telemetry: Option<&TelemetrySink>,
 ) -> Result<()> {
     let provider = ProviderBuilder::new()
         .on_ws(WsConnect::new(ws_url))
@@ -337,13 +465,34 @@ async fn run_ws_monitor(
 
     info!(ws = %ws_url, rpc = %cfg.rpc_url, pairs = watchlist.len(), "Monitor subscribed to live L2 blocks");
 
-    let (blk_tx, mut blk_rx) = watch::channel::<u64>(0);
+    let (blk_tx, mut blk_rx) = mpsc::channel::<BlockHeaderEvent>(BLOCK_HEADER_QUEUE_CAPACITY);
+    let block_queue_dropped = Arc::new(AtomicU64::new(0));
+    let dropped_ref = Arc::clone(&block_queue_dropped);
+    let telem_clone = telemetry.cloned();
+
     let recv_handle = tokio::spawn(async move {
         while let Ok(header) = sub.recv().await {
-            let _ = blk_tx.send(header.number);
+            let ev = BlockHeaderEvent {
+                block_number: header.number,
+                provider_timestamp_secs: Some(header.timestamp),
+                ws_received_at: Instant::now(),
+            };
+            if blk_tx.try_send(ev).is_err() {
+                dropped_ref.fetch_add(1, Ordering::Relaxed);
+                if let Some(t) = &telem_clone {
+                    emit_telemetry(Some(t), PipelineTelemetryEvent::BlockDeliveryIssue {
+                        kind: "QUEUE_OVERFLOW_DROPPED",
+                        block_number: header.number,
+                        expected_block: header.number,
+                        missing_count: 1,
+                        unrecovered_count: 1,
+                    });
+                }
+            }
         }
     });
 
+    let mut delivery = BlockDeliveryTracker::default();
     let mut blocks_seen: u64 = 0;
     loop {
         tokio::select! {
@@ -352,33 +501,102 @@ async fn run_ws_monitor(
                     break;
                 }
             }
-            changed = blk_rx.changed() => {
-                if changed.is_err() {
+            maybe_ev = blk_rx.recv() => {
+                let Some(ev) = maybe_ev else {
                     break;
-                }
-                let block_num = *blk_rx.borrow_and_update();
-                if block_num == 0 {
+                };
+                if ev.block_number == 0 {
                     continue;
                 }
-                let ingested_at = Instant::now();
-                let _ = latest_block_tx.send(block_num);
+                let consumed_at = Instant::now();
+                let _ = latest_block_tx.send(ev.block_number);
+
+                match delivery.on_header(ev.block_number) {
+                    BlockDeliveryAction::IgnoreDuplicate => {
+                        emit_telemetry(telemetry, PipelineTelemetryEvent::BlockDeliveryIssue {
+                            kind: "DUPLICATE_HEADER",
+                            block_number: ev.block_number,
+                            expected_block: ev.block_number + 1,
+                            missing_count: 0,
+                            unrecovered_count: 0,
+                        });
+                        continue;
+                    }
+                    BlockDeliveryAction::ProcessOutOfOrder => {
+                        emit_telemetry(telemetry, PipelineTelemetryEvent::BlockDeliveryIssue {
+                            kind: "OUT_OF_ORDER_HEADER",
+                            block_number: ev.block_number,
+                            expected_block: delivery.last_seen_block.unwrap_or(ev.block_number) + 1,
+                            missing_count: 0,
+                            unrecovered_count: 0,
+                        });
+                    }
+                    BlockDeliveryAction::RecoverAndProcess { missed_blocks, unrecovered_count } => {
+                        warn!(
+                            block = ev.block_number,
+                            recovering = ?missed_blocks,
+                            unrecovered_count,
+                            "Block gap detected; running bounded historical recovery"
+                        );
+                        emit_telemetry(telemetry, PipelineTelemetryEvent::BlockDeliveryIssue {
+                            kind: "BLOCK_GAP",
+                            block_number: ev.block_number,
+                            expected_block: ev.block_number.saturating_sub(missed_blocks.len() as u64 + unrecovered_count),
+                            missing_count: missed_blocks.len() as u64 + unrecovered_count,
+                            unrecovered_count,
+                        });
+                        for missed in missed_blocks {
+                            let _ = scan_watchlist(
+                                &http_provider,
+                                missed,
+                                Some(BlockId::number(missed)),
+                                None,
+                                true,
+                                cfg,
+                                watchlist,
+                                tx,
+                                telemetry,
+                            )
+                            .await;
+                        }
+                    }
+                    BlockDeliveryAction::ProcessRealtime => {}
+                }
+
                 blocks_seen += 1;
-                match scan_watchlist(&http_provider, block_num, Some(ingested_at), cfg, watchlist, tx, telemetry_tx).await {
+                let ws_rx_to_consume_us = consumed_at
+                    .saturating_duration_since(ev.ws_received_at)
+                    .as_micros() as u64;
+                match scan_watchlist(
+                    &http_provider,
+                    ev.block_number,
+                    None,
+                    Some((ev.ws_received_at, ws_rx_to_consume_us, consumed_at)),
+                    false,
+                    cfg,
+                    watchlist,
+                    tx,
+                    telemetry,
+                )
+                .await
+                {
                     Ok((blk, best_spread_bps, best_label)) => {
-                        if blk > block_num {
+                        if blk > ev.block_number {
                             let _ = latest_block_tx.send(blk);
                         }
                         if blocks_seen == 1 || blocks_seen % 5 == 0 {
                             info!(
                                 block = blk,
                                 blocks_seen,
+                                gaps = delivery.gaps,
+                                dropped_headers = block_queue_dropped.load(Ordering::Relaxed),
                                 best_pair = %best_label,
                                 best_spread_bps = format!("{best_spread_bps:.2}"),
                                 "Monitor WS heartbeat"
                             );
                         }
                     }
-                    Err(e) => error!(block = block_num, "Monitor block scan error: {e:#}"),
+                    Err(e) => error!(block = ev.block_number, "Monitor block scan error: {e:#}"),
                 }
             }
         }
@@ -392,7 +610,7 @@ async fn execute_multicall_chunks<T, P>(
     multicall_addr: Address,
     calls: Vec<IMulticall3::Call3>,
     block_id: Option<BlockId>,
-) -> Result<Vec<IMulticall3::Result>>
+) -> Result<(Vec<IMulticall3::Result>, u64, u64)>
 where
     T: Transport + Clone,
     P: Provider<T>,
@@ -409,22 +627,30 @@ where
         let sem_ref = Arc::clone(&sem);
         async move {
             let _permit = sem_ref.acquire().await.ok();
+            let rpc_started = Instant::now();
             let call = mc_ref.aggregate3(chunk);
             let res = match block_id {
                 Some(bid) => call.block(bid).call().await.map(|r| r.returnData),
                 None => call.call().await.map(|r| r.returnData),
             };
-            sleep(Duration::from_millis(120)).await;
-            res
+            let rpc_us = rpc_started.elapsed().as_micros() as u64;
+            let sleep_started = Instant::now();
+            sleep(Duration::from_millis(MULTICALL_RATE_LIMIT_SLEEP_MS)).await;
+            let sleep_us = sleep_started.elapsed().as_micros() as u64;
+            (res, rpc_us, sleep_us)
         }
     });
 
     let chunk_results = join_all(futs).await;
     let mut flat = Vec::new();
-    for res in chunk_results {
+    let mut total_rpc_us = 0_u64;
+    let mut total_sleep_us = 0_u64;
+    for (res, rpc_us, sleep_us) in chunk_results {
+        total_rpc_us = total_rpc_us.max(rpc_us);
+        total_sleep_us = total_sleep_us.max(sleep_us);
         flat.extend(res?);
     }
-    Ok(flat)
+    Ok((flat, total_rpc_us, total_sleep_us))
 }
 
 pub async fn scan_watchlist_at_block<T, P>(
@@ -442,6 +668,7 @@ where
         block_number,
         Some(BlockId::number(block_number)),
         None,
+        false,
         cfg,
         watchlist,
         None,
@@ -449,22 +676,42 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn scan_watchlist<T, P>(
     provider: &P,
     ws_block_hint: u64,
-    ingested_at: Option<Instant>,
+    block_id: Option<BlockId>,
+    ws_timing: Option<(Instant, u64, Instant)>,
+    is_recovery: bool,
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
     tx: &mpsc::Sender<ArbitrageSignal>,
-    telemetry_tx: Option<&mpsc::Sender<PipelineTelemetryEvent>>,
+    telemetry: Option<&TelemetrySink>,
 ) -> Result<(u64, f64, String)>
 where
     T: Transport + Clone,
     P: Provider<T>,
 {
-    let (blk, best_bps, best_label, signals) =
-        scan_watchlist_inner(provider, ws_block_hint, None, ingested_at, cfg, watchlist, telemetry_tx).await?;
+    let (blk, best_bps, best_label, signals) = scan_watchlist_inner(
+        provider,
+        ws_block_hint,
+        block_id,
+        ws_timing,
+        is_recovery,
+        cfg,
+        watchlist,
+        telemetry,
+    )
+    .await?;
     for signal in signals {
+        let cap = tx.max_capacity();
+        let depth = cap.saturating_sub(tx.capacity());
+        let backpressure = tx.capacity() == 0;
+        emit_telemetry(telemetry, PipelineTelemetryEvent::SignalQueued {
+            queue_depth: depth,
+            queue_capacity: cap,
+            backpressure,
+        });
         if tx.send(signal).await.is_err() {
             break;
         }
@@ -472,20 +719,30 @@ where
     Ok((blk, best_bps, best_label))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn scan_watchlist_inner<T, P>(
     provider: &P,
     ws_block_hint: u64,
     block_id: Option<BlockId>,
-    ingested_at: Option<Instant>,
+    ws_timing: Option<(Instant, u64, Instant)>,
+    is_recovery: bool,
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
-    telemetry_tx: Option<&mpsc::Sender<PipelineTelemetryEvent>>,
+    telemetry: Option<&TelemetrySink>,
 ) -> Result<(u64, f64, String, Vec<ArbitrageSignal>)>
 where
     T: Transport + Clone,
     P: Provider<T>,
 {
     let scan_started = Instant::now();
+    let (ws_rx_to_consume_us, consume_to_scan_start_us, ws_received_at) = match ws_timing {
+        Some((ws_rx, rx_to_consume, consumed_at)) => (
+            Some(rx_to_consume),
+            scan_started.saturating_duration_since(consumed_at).as_micros() as u64,
+            Some(ws_rx),
+        ),
+        None => (None, 0, None),
+    };
     let multicall_addr = Address::from_str(&cfg.multicall3).context("Invalid MULTICALL3")?;
     let v3_quoter = cfg.uniswap_v3_quoter.as_deref().and_then(|s| Address::from_str(s).ok());
     let v3_router = cfg
@@ -617,7 +874,8 @@ where
         });
     }
 
-    let mut leg1_res = execute_multicall_chunks(provider, multicall_addr, leg1_calls, block_id).await?;
+    let (mut leg1_res, rpc1_us, sleep1_us) =
+        execute_multicall_chunks(provider, multicall_addr, leg1_calls, block_id).await?;
     let block_number = if let Some(blk_res) = leg1_res.first() {
         if blk_res.success {
             IMulticall3::getBlockNumberCall::abi_decode_returns(&blk_res.returnData, false)
@@ -635,6 +893,7 @@ where
     }
 
     // Batch 2: All successful Leg 2 quotes via Multicall3
+    let cpu_leg1_started = Instant::now();
     let mut leg2_indices = Vec::new();
     let mut leg2_calls = Vec::new();
     for (idx, res) in leg1_res.into_iter().enumerate() {
@@ -656,13 +915,32 @@ where
             callData: call_data,
         });
     }
+    let cpu_leg1_us = cpu_leg1_started.elapsed().as_micros() as u64;
 
     if leg2_calls.is_empty() {
+        emit_telemetry(telemetry, PipelineTelemetryEvent::BlockScanned {
+            block_number,
+            pairs: watchlist.len(),
+            is_recovery,
+            ws_rx_to_consume_us,
+            consume_to_scan_start_us,
+            rpc_quote_us: rpc1_us,
+            rate_limit_sleep_us: sleep1_us,
+            route_compute_us: cpu_leg1_us,
+            prefilter_us: 0,
+            raw_candidates: 0,
+            prefiltered_candidates: 0,
+            best_spread_bps: 0.0,
+        });
         return Ok((block_number, 0.0, String::from("none"), Vec::new()));
     }
 
-    let leg2_res = execute_multicall_chunks(provider, multicall_addr, leg2_calls, block_id).await?;
+    let (leg2_res, rpc2_us, sleep2_us) =
+        execute_multicall_chunks(provider, multicall_addr, leg2_calls, block_id).await?;
+    let rpc_quote_us = rpc1_us.saturating_add(rpc2_us);
+    let rate_limit_sleep_us = sleep1_us.saturating_add(sleep2_us);
 
+    let cpu_leg2_started = Instant::now();
     let mut best_spread_bps: f64 = f64::NEG_INFINITY;
     let mut best_label = String::from("none");
     // Deduplicate to only the single highest-gain (route, loan_size) per pair per block
@@ -692,10 +970,6 @@ where
                 .map(|(best_gain, _)| gain > *best_gain)
                 .unwrap_or(true);
             if replace {
-                let now = Instant::now();
-                let ingest_to_detect_us = ingested_at
-                    .map(|t| now.saturating_duration_since(t).as_micros() as u64)
-                    .unwrap_or(0);
                 let signal = ArbitrageSignal {
                     block_number,
                     pair: rt.pair.clone(),
@@ -704,54 +978,77 @@ where
                     direction_label: rt.dir_label,
                     candidate_loan_wei: rt.loan_wei,
                     expected_final_wei: final_wei,
-                    detected_at: now,
-                    ingest_to_detect_us,
+                    detected_at: Instant::now(),
+                    ws_rx_to_consume_us,
+                    consume_to_scan_start_us,
+                    rpc_quote_us,
+                    rate_limit_sleep_us,
+                    route_compute_us: 0,
+                    prefilter_us: 0,
+                    ingest_to_candidate_us: None,
+                    is_recovery,
                 };
                 best_per_pair.insert(key, (gain, signal));
             }
         }
     }
+    let route_compute_us = cpu_leg1_us.saturating_add(cpu_leg2_started.elapsed().as_micros() as u64);
 
+    let prefilter_started = Instant::now();
     let raw_candidates = best_per_pair.len();
     let mut signals = Vec::with_capacity(raw_candidates);
-    for (_, (_, sig)) in best_per_pair {
-        let pre_started = Instant::now();
-        // Base L2 gas price floor ~0.001 gwei (1_000_000 wei)
-        let (ok, gross_wei, floor_wei) = passes_cheap_prefilter(
+    let eth_rate_opt = if cfg.eth_inr_rate > 0.0 { Some(cfg.eth_inr_rate) } else { None };
+    for (_, (_, mut sig)) in best_per_pair {
+        let single_pre_started = Instant::now();
+        let dec = evaluate_cheap_prefilter(
             sig.candidate_loan_wei,
             sig.expected_final_wei,
             cfg.min_net_profit_inr,
-            cfg.eth_inr_rate,
-            1_000_000,
+            eth_rate_opt,
+            PREFILTER_MIN_GAS_UNITS_FLOOR,
+            PREFILTER_MIN_GAS_PRICE_WEI_FLOOR,
         );
-        if ok {
+        let single_pre_us = single_pre_started.elapsed().as_micros() as u64;
+        if dec.passed {
+            let ready_at = Instant::now();
+            sig.detected_at = ready_at;
+            sig.route_compute_us = route_compute_us;
+            sig.prefilter_us = single_pre_us;
+            sig.ingest_to_candidate_us = ws_received_at
+                .map(|ws_rx| ready_at.saturating_duration_since(ws_rx).as_micros() as u64);
             signals.push(sig);
-        } else if let Some(telem) = telemetry_tx {
-            let _ = telem.try_send(PipelineTelemetryEvent::SignalFilteredOut {
+        } else {
+            emit_telemetry(telemetry, PipelineTelemetryEvent::SignalFilteredOut {
                 block_number,
                 symbol: sig.pair.symbol,
-                gross_wei,
-                min_cost_floor_wei: floor_wei,
-                prefilter_us: pre_started.elapsed().as_micros() as u64,
+                reason: dec.reason,
+                gross_wei: dec.gross_wei,
+                min_cost_floor_wei: dec.min_cost_floor_wei,
+                prefilter_us: single_pre_us,
             });
         }
     }
+    let total_prefilter_us = prefilter_started.elapsed().as_micros() as u64;
 
     let final_spread = if best_spread_bps.is_finite() {
         best_spread_bps
     } else {
         0.0
     };
-    if let Some(telem) = telemetry_tx {
-        let _ = telem.try_send(PipelineTelemetryEvent::BlockScanned {
-            block_number,
-            pairs: watchlist.len(),
-            scan_us: scan_started.elapsed().as_micros() as u64,
-            raw_candidates,
-            prefiltered_candidates: signals.len(),
-            best_spread_bps: final_spread,
-        });
-    }
+    emit_telemetry(telemetry, PipelineTelemetryEvent::BlockScanned {
+        block_number,
+        pairs: watchlist.len(),
+        is_recovery,
+        ws_rx_to_consume_us,
+        consume_to_scan_start_us,
+        rpc_quote_us,
+        rate_limit_sleep_us,
+        route_compute_us,
+        prefilter_us: total_prefilter_us,
+        raw_candidates,
+        prefiltered_candidates: signals.len(),
+        best_spread_bps: final_spread,
+    });
 
     Ok((
         block_number,
@@ -819,32 +1116,80 @@ mod tests {
     }
 
     #[test]
-    fn test_cheap_prefilter_eliminates_sub_cost_noise() {
-        // Zero or negative spread -> rejected immediately
-        let (ok, gross, _) = passes_cheap_prefilter(1_000_000, 1_000_000, 0.5, 200_000.0, 1_000_000);
-        assert!(!ok);
-        assert_eq!(gross, 0);
+    fn test_cheap_prefilter_boundaries_and_missing_optional_inputs() {
+        // 1. Zero or negative gross spread -> rejected with ZERO_OR_NEGATIVE_GROSS
+        let d0 = evaluate_cheap_prefilter(1_000_000, 1_000_000, 0.5, Some(200_000.0), 100_000, 1_000_000);
+        assert!(!d0.passed);
+        assert_eq!(d0.reason, "ZERO_OR_NEGATIVE_GROSS");
 
-        // Tiny 10_000 wei gain cannot cover 150k gas * 1_000_000 wei/gas + INR 0.50 floor
-        let (ok2, _, floor2) = passes_cheap_prefilter(
+        // 2. Tiny 10_000 wei gain below lower-bound floor -> BELOW_LOWER_BOUND_FLOOR
+        let d1 = evaluate_cheap_prefilter(
             1_000_000_000_000_000_000,
             1_000_000_000_000_010_000,
             0.5,
-            200_000.0,
+            Some(200_000.0),
+            100_000,
             1_000_000,
         );
-        assert!(!ok2);
-        assert!(floor2 > 10_000);
+        assert!(!d1.passed);
+        assert_eq!(d1.reason, "BELOW_LOWER_BOUND_FLOOR");
+        assert!(d1.min_cost_floor_wei > 10_000);
 
-        // Substantial 0.01 ETH gain easily passes cheap pre-filter to reach simulator
-        let (ok3, gross3, floor3) = passes_cheap_prefilter(
+        // 3. Missing optional eth_inr_rate (None) -> never rejects on INR floor; only checks L2 lower bound
+        let d2 = evaluate_cheap_prefilter(
+            1_000_000_000_000_000_000,
+            1_000_000_200_000_000_000, // 200e9 wei > 100k * 1_000_000 = 100e9 wei
+            100.0,
+            None,
+            100_000,
+            1_000_000,
+        );
+        assert!(d2.passed);
+        assert_eq!(d2.reason, "PASSED");
+
+        // 4. Boundary viable candidate -> passes cheap filter to reach full simulator
+        let d3 = evaluate_cheap_prefilter(
             1_000_000_000_000_000_000,
             1_010_000_000_000_000_000,
             0.5,
-            200_000.0,
+            Some(200_000.0),
+            100_000,
             1_000_000,
         );
-        assert!(ok3);
-        assert!(gross3 > floor3);
+        assert!(d3.passed);
+        assert_eq!(d3.reason, "PASSED");
+    }
+
+    #[test]
+    fn test_block_delivery_tracker_ordering_gaps_and_bounded_recovery() {
+        let mut tracker = BlockDeliveryTracker::default();
+        assert_eq!(tracker.on_header(100), BlockDeliveryAction::ProcessRealtime);
+        assert_eq!(tracker.on_header(101), BlockDeliveryAction::ProcessRealtime);
+        assert_eq!(tracker.on_header(101), BlockDeliveryAction::IgnoreDuplicate);
+        assert_eq!(tracker.on_header(99), BlockDeliveryAction::ProcessOutOfOrder);
+
+        // Small gap (101 -> 104): recovers 102, 103 with 0 unrecovered
+        assert_eq!(
+            tracker.on_header(104),
+            BlockDeliveryAction::RecoverAndProcess {
+                missed_blocks: vec![102, 103],
+                unrecovered_count: 0,
+            }
+        );
+
+        // Large gap (104 -> 110, missing 5 blocks): recovers bounded last 3 (107,108,109), 2 unrecovered
+        assert_eq!(
+            tracker.on_header(110),
+            BlockDeliveryAction::RecoverAndProcess {
+                missed_blocks: vec![107, 108, 109],
+                unrecovered_count: 2,
+            }
+        );
+        assert_eq!(tracker.duplicates, 1);
+        assert_eq!(tracker.out_of_order, 1);
+        assert_eq!(tracker.gaps, 2);
+        assert_eq!(tracker.missing_blocks_total, 7);
+        assert_eq!(tracker.unrecovered_blocks_total, 2);
+        assert_eq!(tracker.recovered_scans, 5);
     }
 }

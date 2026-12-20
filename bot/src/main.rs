@@ -1,73 +1,184 @@
 use anyhow::Result;
 use shared::config::SystemConfig;
 use shared::ledger::VirtualLedger;
-use shared::types::{ArbitrageSignal, PipelineTelemetryEvent, SimulatedTrade};
+use shared::types::{ArbitrageSignal, PipelineTelemetryEvent, SimulatedTrade, TelemetryCounters};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PercentileStats {
+    n: usize,
+    p50: u64,
+    p90: u64,
+    p95: u64,
+    p99: u64,
+    max: u64,
+}
+
 #[derive(Default)]
 struct LatencyTelemetryAggregator {
-    blocks_scanned: u64,
-    scan_us_samples: Vec<u64>,
-    ingest_us_samples: Vec<u64>,
-    sim_us_samples: Vec<u64>,
-    e2e_us_samples: Vec<u64>,
+    blocks_scanned_realtime: u64,
+    blocks_scanned_recovery: u64,
+    ws_rx_to_consume_us: Vec<u64>,
+    consume_to_scan_start_us: Vec<u64>,
+    rpc_quote_us: Vec<u64>,
+    rate_limit_sleep_us: Vec<u64>,
+    route_compute_us: Vec<u64>,
+    prefilter_us: Vec<u64>,
+    signal_queue_wait_us: Vec<u64>,
+    sim_us: Vec<u64>,
+    total_header_to_sim_us: Vec<u64>,
     raw_candidates: u64,
     filtered_out: u64,
+    stale_signals: u64,
     simulated_total: u64,
     simulated_approved: u64,
+    block_gaps: u64,
+    unrecovered_blocks: u64,
+    duplicate_headers: u64,
+    out_of_order_headers: u64,
+    overflow_dropped_headers: u64,
+    signal_backpressure_events: u64,
+    max_signal_queue_depth: usize,
 }
 
 impl LatencyTelemetryAggregator {
     fn record(&mut self, ev: PipelineTelemetryEvent) -> bool {
         match ev {
             PipelineTelemetryEvent::BlockScanned {
-                scan_us,
+                is_recovery,
+                ws_rx_to_consume_us,
+                consume_to_scan_start_us,
+                rpc_quote_us,
+                rate_limit_sleep_us,
+                route_compute_us,
+                prefilter_us,
                 raw_candidates,
                 ..
             } => {
-                self.blocks_scanned += 1;
+                if is_recovery {
+                    self.blocks_scanned_recovery += 1;
+                } else {
+                    self.blocks_scanned_realtime += 1;
+                }
                 self.raw_candidates += raw_candidates as u64;
-                Self::push_capped(&mut self.scan_us_samples, scan_us);
-                self.blocks_scanned == 1 || self.blocks_scanned % 20 == 0
+                if let Some(ws_us) = ws_rx_to_consume_us {
+                    Self::push_capped(&mut self.ws_rx_to_consume_us, ws_us);
+                }
+                Self::push_capped(&mut self.consume_to_scan_start_us, consume_to_scan_start_us);
+                Self::push_capped(&mut self.rpc_quote_us, rpc_quote_us);
+                Self::push_capped(&mut self.rate_limit_sleep_us, rate_limit_sleep_us);
+                Self::push_capped(&mut self.route_compute_us, route_compute_us);
+                Self::push_capped(&mut self.prefilter_us, prefilter_us);
+                let total = self.blocks_scanned_realtime + self.blocks_scanned_recovery;
+                total == 1 || total % 20 == 0
             }
-            PipelineTelemetryEvent::SignalFilteredOut { .. } => {
+            PipelineTelemetryEvent::BlockDeliveryIssue {
+                kind,
+                unrecovered_count,
+                missing_count,
+                ..
+            } => {
+                match kind {
+                    "BLOCK_GAP" => {
+                        self.block_gaps += 1;
+                        self.unrecovered_blocks += unrecovered_count;
+                    }
+                    "DUPLICATE_HEADER" => self.duplicate_headers += 1,
+                    "OUT_OF_ORDER_HEADER" => self.out_of_order_headers += 1,
+                    "QUEUE_OVERFLOW_DROPPED" => self.overflow_dropped_headers += missing_count,
+                    _ => {}
+                }
+                false
+            }
+            PipelineTelemetryEvent::SignalFilteredOut { prefilter_us, .. } => {
                 self.filtered_out += 1;
+                Self::push_capped(&mut self.prefilter_us, prefilter_us);
+                false
+            }
+            PipelineTelemetryEvent::SignalQueued {
+                queue_depth,
+                backpressure,
+                ..
+            } => {
+                if queue_depth > self.max_signal_queue_depth {
+                    self.max_signal_queue_depth = queue_depth;
+                }
+                if backpressure {
+                    self.signal_backpressure_events += 1;
+                }
+                false
+            }
+            PipelineTelemetryEvent::SignalStale { .. } => {
+                self.stale_signals += 1;
                 false
             }
             PipelineTelemetryEvent::SignalSimulated {
                 approved,
-                ingest_to_detect_us,
+                signal_queue_wait_us,
                 sim_us,
-                end_to_end_us,
+                total_header_to_sim_us,
                 ..
             } => {
                 self.simulated_total += 1;
                 if approved {
                     self.simulated_approved += 1;
                 }
-                Self::push_capped(&mut self.ingest_us_samples, ingest_to_detect_us);
-                Self::push_capped(&mut self.sim_us_samples, sim_us);
-                Self::push_capped(&mut self.e2e_us_samples, end_to_end_us);
+                Self::push_capped(&mut self.signal_queue_wait_us, signal_queue_wait_us);
+                Self::push_capped(&mut self.sim_us, sim_us);
+                if let Some(tot) = total_header_to_sim_us {
+                    Self::push_capped(&mut self.total_header_to_sim_us, tot);
+                }
                 false
             }
         }
     }
 
     fn push_capped(buf: &mut Vec<u64>, val: u64) {
-        if buf.len() >= 200 {
+        if buf.len() >= 500 {
             buf.remove(0);
         }
         buf.push(val);
     }
 
-    fn p50_p90_max(samples: &[u64]) -> (u64, u64, u64) {
-        if samples.is_empty() {
-            return (0, 0, 0);
+    /// Nearest-rank percentile calculation: `idx = ceil(p/100 * n) - 1`, safe for any `n >= 1`.
+    /// Returns `None` when `samples` is empty so missing measurements are never confused with `0`.
+    fn percentiles_u64(samples: &[u64]) -> Option<PercentileStats> {
+        let n = samples.len();
+        if n == 0 {
+            return None;
         }
         let mut s = samples.to_vec();
         s.sort_unstable();
-        (s[s.len() / 2], s[(s.len() * 9) / 10], s[s.len() - 1])
+        let rank = |p: usize| -> u64 {
+            let idx = ((p * n + 99) / 100).saturating_sub(1).min(n - 1);
+            s[idx]
+        };
+        Some(PercentileStats {
+            n,
+            p50: rank(50),
+            p90: rank(90),
+            p95: rank(95),
+            p99: rank(99),
+            max: s[n - 1],
+        })
+    }
+
+    fn fmt_stats(samples: &[u64]) -> String {
+        match Self::percentiles_u64(samples) {
+            None => "n=0 (UNAVAILABLE)".to_string(),
+            Some(st) => format!(
+                "n={} p50={:.2} p90={:.2} p95={:.2} p99={:.2} max={:.2}ms",
+                st.n,
+                st.p50 as f64 / 1000.0,
+                st.p90 as f64 / 1000.0,
+                st.p95 as f64 / 1000.0,
+                st.p99 as f64 / 1000.0,
+                st.max as f64 / 1000.0
+            ),
+        }
     }
 }
 
@@ -113,6 +224,8 @@ async fn main() -> Result<()> {
     let (sig_tx, sig_rx) = mpsc::channel::<ArbitrageSignal>(128);
     let (sim_tx, sim_rx) = mpsc::channel::<SimulatedTrade>(64);
     let (telem_tx, mut telem_rx) = mpsc::channel::<PipelineTelemetryEvent>(512);
+    let telem_counters = Arc::new(TelemetryCounters::default());
+    let telemetry = (telem_tx, Arc::clone(&telem_counters));
     let (p_success_tx, p_success_rx) = tokio::sync::watch::channel(ledger.live_fill_rate(cfg.prior_win_rate));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (latest_block_tx, latest_block_rx) = tokio::sync::watch::channel(0_u64);
@@ -122,22 +235,31 @@ async fn main() -> Result<()> {
         let mut agg = LatencyTelemetryAggregator::default();
         while let Some(ev) = telem_rx.recv().await {
             if agg.record(ev) {
-                let (scan_p50, scan_p90, scan_max) =
-                    LatencyTelemetryAggregator::p50_p90_max(&agg.scan_us_samples);
-                let (sim_p50, sim_p90, sim_max) =
-                    LatencyTelemetryAggregator::p50_p90_max(&agg.sim_us_samples);
-                let (e2e_p50, e2e_p90, e2e_max) =
-                    LatencyTelemetryAggregator::p50_p90_max(&agg.e2e_us_samples);
                 info!(
-                    blocks = agg.blocks_scanned,
+                    realtime_blocks = agg.blocks_scanned_realtime,
+                    recovered_blocks = agg.blocks_scanned_recovery,
+                    gaps = agg.block_gaps,
+                    unrecovered_blocks = agg.unrecovered_blocks,
+                    dups = agg.duplicate_headers,
+                    ooo = agg.out_of_order_headers,
+                    hdr_dropped = agg.overflow_dropped_headers,
                     raw = agg.raw_candidates,
-                    prefiltered_out = agg.filtered_out,
+                    filtered_out = agg.filtered_out,
+                    stale = agg.stale_signals,
                     sim_total = agg.simulated_total,
                     sim_ok = agg.simulated_approved,
-                    scan_ms = format!("{:.1}/{:.1}/{:.1}", scan_p50 as f64 / 1000.0, scan_p90 as f64 / 1000.0, scan_max as f64 / 1000.0),
-                    sim_ms = format!("{:.1}/{:.1}/{:.1}", sim_p50 as f64 / 1000.0, sim_p90 as f64 / 1000.0, sim_max as f64 / 1000.0),
-                    e2e_ms = format!("{:.1}/{:.1}/{:.1}", e2e_p50 as f64 / 1000.0, e2e_p90 as f64 / 1000.0, e2e_max as f64 / 1000.0),
-                    "Pipeline latency telemetry (p50/p90/max)"
+                    sig_q_max = agg.max_signal_queue_depth,
+                    sig_backpressure = agg.signal_backpressure_events,
+                    telem_attempted = telem_counters.attempted.load(Ordering::Relaxed),
+                    telem_delivered = telem_counters.delivered.load(Ordering::Relaxed),
+                    telem_dropped = telem_counters.dropped.load(Ordering::Relaxed),
+                    cpu_route = %LatencyTelemetryAggregator::fmt_stats(&agg.route_compute_us),
+                    cpu_prefilter = %LatencyTelemetryAggregator::fmt_stats(&agg.prefilter_us),
+                    rpc_quote = %LatencyTelemetryAggregator::fmt_stats(&agg.rpc_quote_us),
+                    rate_sleep = %LatencyTelemetryAggregator::fmt_stats(&agg.rate_limit_sleep_us),
+                    sim = %LatencyTelemetryAggregator::fmt_stats(&agg.sim_us),
+                    total_ws = %LatencyTelemetryAggregator::fmt_stats(&agg.total_header_to_sim_us),
+                    "Pipeline integrity & stage latency telemetry"
                 );
             }
         }
@@ -145,7 +267,7 @@ async fn main() -> Result<()> {
 
     // Worker 2: Monitor
     let mon_cfg = cfg.clone();
-    let mon_telem = Some(telem_tx.clone());
+    let mon_telem = Some(telemetry.clone());
     let mon_handle = tokio::spawn(async move {
         if let Err(e) = monitor::run_monitor(mon_cfg, watchlist, sig_tx, shutdown_rx, latest_block_tx, mon_telem).await {
             error!("Monitor worker exited: {e:#}");
@@ -155,7 +277,7 @@ async fn main() -> Result<()> {
     // Worker 3: Simulator
     let sim_cfg = cfg.clone();
     let sim_blk_rx = latest_block_rx.clone();
-    let sim_telem = Some(telem_tx);
+    let sim_telem = Some(telemetry);
     let sim_handle = tokio::spawn(async move {
         if let Err(e) = simulator::run_simulator(sim_cfg, sig_rx, sim_tx, p_success_rx, sim_blk_rx, sim_telem).await {
             error!("Simulator worker exited: {e:#}");
@@ -179,39 +301,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_latency_telemetry_aggregator_tracks_stages_and_percentiles() {
+    fn test_percentiles_small_and_empty_samples() {
+        assert_eq!(LatencyTelemetryAggregator::percentiles_u64(&[]), None);
+
+        let one = LatencyTelemetryAggregator::percentiles_u64(&[420]).unwrap();
+        assert_eq!(
+            one,
+            PercentileStats {
+                n: 1,
+                p50: 420,
+                p90: 420,
+                p95: 420,
+                p99: 420,
+                max: 420,
+            }
+        );
+
+        let vals: Vec<u64> = (1..=100).collect();
+        let st = LatencyTelemetryAggregator::percentiles_u64(&vals).unwrap();
+        assert_eq!(st.n, 100);
+        assert_eq!(st.p50, 50);
+        assert_eq!(st.p90, 90);
+        assert_eq!(st.p95, 95);
+        assert_eq!(st.p99, 99);
+        assert_eq!(st.max, 100);
+    }
+
+    #[test]
+    fn test_telemetry_drop_accounting_and_stage_aggregation() {
+        // 1-slot bounded channel drops 2nd event without blocking
+        let (tx, _rx) = mpsc::channel::<PipelineTelemetryEvent>(1);
+        let counters = Arc::new(TelemetryCounters::default());
+        let ev = PipelineTelemetryEvent::SignalStale {
+            block_number: 100,
+            latest_block: 105,
+            reason: "STALE_BLOCK_AGE",
+        };
+        for e in [ev.clone(), ev] {
+            counters.record_attempt();
+            if tx.try_send(e).is_ok() {
+                counters.record_delivered();
+            } else {
+                counters.record_dropped();
+            }
+        }
+        assert_eq!(counters.attempted.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.delivered.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.dropped.load(Ordering::Relaxed), 1);
+
         let mut agg = LatencyTelemetryAggregator::default();
         assert!(agg.record(PipelineTelemetryEvent::BlockScanned {
             block_number: 100,
             pairs: 4,
-            scan_us: 12_000,
+            is_recovery: false,
+            ws_rx_to_consume_us: None, // HTTP mode -> missing, not 0
+            consume_to_scan_start_us: 10,
+            rpc_quote_us: 25_000,
+            rate_limit_sleep_us: 120_000,
+            route_compute_us: 450,
+            prefilter_us: 5,
             raw_candidates: 2,
             prefiltered_candidates: 1,
             best_spread_bps: -1.5,
         }));
-        assert!(!agg.record(PipelineTelemetryEvent::SignalFilteredOut {
+        assert_eq!(agg.ws_rx_to_consume_us.len(), 0);
+        assert_eq!(LatencyTelemetryAggregator::percentiles_u64(&agg.ws_rx_to_consume_us), None);
+        assert_eq!(LatencyTelemetryAggregator::percentiles_u64(&agg.route_compute_us).unwrap().p50, 450);
+
+        agg.record(PipelineTelemetryEvent::SignalStale {
             block_number: 100,
-            symbol: "CFG_0".into(),
-            gross_wei: 100,
-            min_cost_floor_wei: 1000,
-            prefilter_us: 1,
-        }));
-        assert!(!agg.record(PipelineTelemetryEvent::SignalSimulated {
-            block_number: 100,
-            symbol: "CFG_1".into(),
-            approved: true,
-            net_inr: 2.5,
-            ev_inr: 1.2,
-            ingest_to_detect_us: 500,
-            sim_us: 8_000,
-            end_to_end_us: 8_500,
-        }));
-        assert_eq!(agg.blocks_scanned, 1);
-        assert_eq!(agg.raw_candidates, 2);
-        assert_eq!(agg.filtered_out, 1);
-        assert_eq!(agg.simulated_total, 1);
-        assert_eq!(agg.simulated_approved, 1);
-        assert_eq!(LatencyTelemetryAggregator::p50_p90_max(&agg.scan_us_samples), (12_000, 12_000, 12_000));
-        assert_eq!(LatencyTelemetryAggregator::p50_p90_max(&agg.e2e_us_samples), (8_500, 8_500, 8_500));
+            latest_block: 104,
+            reason: "STALE_BLOCK_AGE",
+        });
+        agg.record(PipelineTelemetryEvent::SignalQueued {
+            queue_depth: 128,
+            queue_capacity: 128,
+            backpressure: true,
+        });
+        assert_eq!(agg.stale_signals, 1);
+        assert_eq!(agg.signal_backpressure_events, 1);
+        assert_eq!(agg.max_signal_queue_depth, 128);
     }
 }
