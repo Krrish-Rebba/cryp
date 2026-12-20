@@ -238,6 +238,9 @@
 - Verified git history contains no Alchemy API key (`git log -S "alch_" --oneline` returned 0 matches) and `.env` remains gitignored.
 - Changed `https://github.com/Krrish-Rebba/cryp` visibility to `PUBLIC` via `gh repo edit Krrish-Rebba/cryp --visibility public --accept-visibility-change-consequences` and verified `{"url":"https://github.com/Krrish-Rebba/cryp","visibility":"PUBLIC"}`.
 
+### Step 38: Updated `README.md`
+- Rewrote `README.md` to accurately document the current `22399a7` 4-worker Rust pipeline (`discovery`, `monitor`, `simulator`, `executor`, `shared`, `bot`), `FlashArbExecutor.sol`, Indian VDA tax equations (`31.2%` + `1% TDS`), verified Base Mainnet contract addresses, and setup/paper-trading instructions.
+
 ### Step 33: Latency Optimization (Pruned 30-bps V2/V3(3000) Routes & 2-Probe Coarse Scan)
 - Identified from live run logs that expanding to ~1,230 routes slowed each `Multicall3` scan from ~1.5s to ~6.5s (skipping ~300 blocks per 10 scans).
 - Pruned uncompetitive 30-bps V2/V3(3000)/AerodromeV2 routes on the 4 CL-dominated pairs in `crates/monitor/src/lib.rs`, reduced Stage 1 coarse probes to 2 sizes (`0.10` & `0.50 WETH`, `250` & `1000 USDC`) while letting Stage 2 dynamic sizing refine winning spreads, and tuned `MULTICALL_CHUNK_SIZE = 60`, `MAX_CONCURRENT_MULTICALLS = 6`, `40ms` pacing (~264 routes total).
@@ -263,3 +266,6 @@
 ### Step 37: Made GitHub Repository Public
 - Verified git history contains no Alchemy API key (`git log -S "alch_" --oneline` returned 0 matches) and `.env` remains gitignored.
 - Changed `https://github.com/Krrish-Rebba/cryp` visibility to `PUBLIC` via `gh repo edit Krrish-Rebba/cryp --visibility public --accept-visibility-change-consequences` and verified `{"url":"https://github.com/Krrish-Rebba/cryp","visibility":"PUBLIC"}`.
+
+### Step 38: Updated `README.md`
+- Rewrote `README.md` to accurately document the current `22399a7` 4-worker Rust pipeline (`discovery`, `monitor`, `simulator`, `executor`, `shared`, `bot`), `FlashArbExecutor.sol`, Indian VDA tax equations (`31.2%` + `1% TDS`), verified Base Mainnet contract addresses, and setup/paper-trading instructions.
