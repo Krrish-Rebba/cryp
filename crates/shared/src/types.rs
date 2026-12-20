@@ -50,12 +50,28 @@ pub struct ArbitrageSignal {
     pub is_recovery: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanMode {
+    ExactBlock,
+    LatestState,
+}
+
+impl ScanMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ScanMode::ExactBlock => "EXACT_BLOCK",
+            ScanMode::LatestState => "LATEST_STATE",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PipelineTelemetryEvent {
     BlockScanned {
         block_number: u64,
         pairs: usize,
         is_recovery: bool,
+        scan_mode: ScanMode,
         ws_rx_to_consume_us: Option<u64>,
         consume_to_scan_start_us: u64,
         rpc_quote_us: u64,
@@ -65,6 +81,10 @@ pub enum PipelineTelemetryEvent {
         raw_candidates: usize,
         prefiltered_candidates: usize,
         best_spread_bps: f64,
+    },
+    HeadersCoalesced {
+        skipped_count: u64,
+        latest_block_number: u64,
     },
     BlockDeliveryIssue {
         kind: &'static str,
@@ -119,6 +139,7 @@ pub struct TelemetryCounters {
     pub delivered: AtomicU64,
     pub dropped: AtomicU64,
     pub ws_headers_received: AtomicU64,
+    pub ws_headers_enqueued: AtomicU64,
 }
 
 impl TelemetryCounters {

@@ -1,7 +1,9 @@
 use anyhow::Result;
 use shared::config::SystemConfig;
 use shared::ledger::VirtualLedger;
-use shared::types::{ArbitrageSignal, PipelineTelemetryEvent, SimulatedTrade, TelemetryCounters};
+use shared::types::{
+    ArbitrageSignal, PipelineTelemetryEvent, ScanMode, SimulatedTrade, TelemetryCounters,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -22,8 +24,11 @@ struct PercentileStats {
 struct LatencyTelemetryAggregator {
     blocks_scanned_realtime: u64,
     blocks_scanned_recovery: u64,
-    unique_blocks_ok: HashSet<u64>,
+    exact_block_scans_ok: u64,
+    latest_state_scans_ok: u64,
+    unique_exact_blocks_ok: HashSet<u64>,
     block_scan_failures: u64,
+    headers_coalesced_skipped: u64,
     ws_rx_to_consume_us: Vec<u64>,
     consume_to_scan_start_us: Vec<u64>,
     rpc_quote_us: Vec<u64>,
@@ -55,6 +60,7 @@ impl LatencyTelemetryAggregator {
             PipelineTelemetryEvent::BlockScanned {
                 block_number,
                 is_recovery,
+                scan_mode,
                 ws_rx_to_consume_us,
                 consume_to_scan_start_us,
                 rpc_quote_us,
@@ -69,7 +75,15 @@ impl LatencyTelemetryAggregator {
                 } else {
                     self.blocks_scanned_realtime += 1;
                 }
-                self.unique_blocks_ok.insert(block_number);
+                match scan_mode {
+                    ScanMode::ExactBlock => {
+                        self.exact_block_scans_ok += 1;
+                        self.unique_exact_blocks_ok.insert(block_number);
+                    }
+                    ScanMode::LatestState => {
+                        self.latest_state_scans_ok += 1;
+                    }
+                }
                 self.raw_candidates += raw_candidates as u64;
                 if let Some(ws_us) = ws_rx_to_consume_us {
                     Self::push_capped(&mut self.ws_rx_to_consume_us, ws_us);
@@ -81,6 +95,10 @@ impl LatencyTelemetryAggregator {
                 Self::push_capped(&mut self.prefilter_us, prefilter_us);
                 let total = self.blocks_scanned_realtime + self.blocks_scanned_recovery;
                 total == 1 || total % 20 == 0
+            }
+            PipelineTelemetryEvent::HeadersCoalesced { skipped_count, .. } => {
+                self.headers_coalesced_skipped += skipped_count;
+                false
             }
             PipelineTelemetryEvent::BlockDeliveryIssue {
                 kind,
@@ -95,7 +113,10 @@ impl LatencyTelemetryAggregator {
                     }
                     "DUPLICATE_HEADER" => self.duplicate_headers += 1,
                     "OUT_OF_ORDER_HEADER" => self.out_of_order_headers += 1,
-                    "QUEUE_OVERFLOW_DROPPED" => self.overflow_dropped_headers += missing_count,
+                    "QUEUE_OVERFLOW_DROPPED" => {
+                        self.overflow_dropped_headers += missing_count;
+                        self.unrecovered_blocks += unrecovered_count;
+                    }
                     "RECOVERY_FAILED" => self.unrecovered_blocks += unrecovered_count,
                     _ => {}
                 }
@@ -252,14 +273,20 @@ async fn main() -> Result<()> {
         let mut agg = LatencyTelemetryAggregator::default();
         while let Some(ev) = telem_rx.recv().await {
             if agg.record(ev) {
+                let total_skipped = agg.unrecovered_blocks + agg.headers_coalesced_skipped;
                 info!(
                     ws_headers_rx = telem_counters.ws_headers_received.load(Ordering::Relaxed),
+                    ws_headers_enqueued = telem_counters.ws_headers_enqueued.load(Ordering::Relaxed),
+                    coalesced_skipped = agg.headers_coalesced_skipped,
                     realtime_blocks = agg.blocks_scanned_realtime,
                     recovered_blocks = agg.blocks_scanned_recovery,
-                    unique_blocks_ok = agg.unique_blocks_ok.len(),
+                    exact_scans_ok = agg.exact_block_scans_ok,
+                    latest_scans_ok = agg.latest_state_scans_ok,
+                    unique_exact_blocks_ok = agg.unique_exact_blocks_ok.len(),
                     scan_failures = agg.block_scan_failures,
                     gaps = agg.block_gaps,
                     unrecovered_blocks = agg.unrecovered_blocks,
+                    permanently_skipped = total_skipped,
                     dups = agg.duplicate_headers,
                     ooo = agg.out_of_order_headers,
                     hdr_dropped = agg.overflow_dropped_headers,
@@ -377,6 +404,7 @@ mod tests {
             block_number: 100,
             pairs: 4,
             is_recovery: false,
+            scan_mode: ScanMode::LatestState,
             ws_rx_to_consume_us: None, // HTTP mode -> missing, not 0
             consume_to_scan_start_us: 10,
             rpc_quote_us: 25_000,
@@ -387,9 +415,27 @@ mod tests {
             prefiltered_candidates: 1,
             best_spread_bps: -1.5,
         }));
+        assert_eq!(agg.exact_block_scans_ok, 0);
+        assert_eq!(agg.latest_state_scans_ok, 1);
+        assert_eq!(agg.unique_exact_blocks_ok.len(), 0);
         assert_eq!(agg.ws_rx_to_consume_us.len(), 0);
         assert_eq!(LatencyTelemetryAggregator::percentiles_u64(&agg.ws_rx_to_consume_us), None);
         assert_eq!(LatencyTelemetryAggregator::percentiles_u64(&agg.route_compute_us).unwrap().p50, 450);
+
+        agg.record(PipelineTelemetryEvent::BlockDeliveryIssue {
+            kind: "QUEUE_OVERFLOW_DROPPED",
+            block_number: 101,
+            expected_block: 101,
+            missing_count: 1,
+            unrecovered_count: 1,
+        });
+        agg.record(PipelineTelemetryEvent::HeadersCoalesced {
+            skipped_count: 3,
+            latest_block_number: 105,
+        });
+        assert_eq!(agg.overflow_dropped_headers, 1);
+        assert_eq!(agg.unrecovered_blocks, 1);
+        assert_eq!(agg.headers_coalesced_skipped, 3);
 
         agg.record(PipelineTelemetryEvent::SignalStale {
             block_number: 100,

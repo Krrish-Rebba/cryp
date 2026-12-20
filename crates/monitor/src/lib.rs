@@ -12,7 +12,8 @@ use futures::future::join_all;
 use shared::config::SystemConfig;
 use shared::tax::POST_TAX_RETENTION;
 use shared::types::{
-    ArbitrageSignal, DexKind, PipelineTelemetryEvent, SwapLegSpec, TelemetryCounters, WatchedPair,
+    ArbitrageSignal, DexKind, PipelineTelemetryEvent, ScanMode, SwapLegSpec, TelemetryCounters,
+    WatchedPair,
 };
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -24,7 +25,7 @@ use tokio::time::sleep;
 use tracing::{error, info, warn};
 
 const MULTICALL_CHUNK_SIZE: usize = 80;
-const MAX_CONCURRENT_MULTICALLS: usize = 4;
+const MAX_CONCURRENT_MULTICALLS: usize = 8;
 
 sol! {
     #[sol(rpc)]
@@ -499,7 +500,7 @@ pub async fn run_monitor(
         }
         poll_count += 1;
         let started = Instant::now();
-        match scan_watchlist(&provider, 0, None, None, false, &cfg, &watchlist, &tx, telemetry.as_ref()).await {
+        match scan_watchlist(&provider, 0, None, None, false, ScanMode::LatestState, &cfg, &watchlist, &tx, telemetry.as_ref()).await {
             Ok((blk, best_spread_bps, best_label)) => {
                 if blk > 0 {
                     let _ = latest_block_tx.send(blk);
@@ -563,7 +564,11 @@ async fn run_ws_monitor(
                 provider_timestamp_secs: Some(header.timestamp),
                 ws_received_at: Instant::now(),
             };
-            if blk_tx.try_send(ev).is_err() {
+            if blk_tx.try_send(ev).is_ok() {
+                if let Some(t) = &telem_clone {
+                    t.1.ws_headers_enqueued.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
                 dropped_ref.fetch_add(1, Ordering::Relaxed);
                 if let Some(t) = &telem_clone {
                     emit_telemetry(Some(t), PipelineTelemetryEvent::BlockDeliveryIssue {
@@ -588,9 +593,17 @@ async fn run_ws_monitor(
                 }
             }
             maybe_ev = blk_rx.recv() => {
-                let Some(ev) = maybe_ev else {
+                let Some(first_ev) = maybe_ev else {
                     break;
                 };
+                // Coalesce to the newest queued header so we never scan a stale queued block
+                let (ev, coalesced_skipped) = coalesce_to_latest_header(first_ev, &mut blk_rx);
+                if coalesced_skipped > 0 {
+                    emit_telemetry(telemetry, PipelineTelemetryEvent::HeadersCoalesced {
+                        skipped_count: coalesced_skipped,
+                        latest_block_number: ev.block_number,
+                    });
+                }
                 if ev.block_number == 0 {
                     continue;
                 }
@@ -641,6 +654,7 @@ async fn run_ws_monitor(
                                 Some(bid),
                                 None,
                                 true,
+                                ScanMode::ExactBlock,
                                 cfg,
                                 watchlist,
                                 tx,
@@ -660,12 +674,14 @@ async fn run_ws_monitor(
                 let ws_rx_to_consume_us = consumed_at
                     .saturating_duration_since(ev.ws_received_at)
                     .as_micros() as u64;
+                // Pin WS real-time scan to the exact header block number (never LatestState)
                 match scan_watchlist(
                     &http_provider,
                     ev.block_number,
-                    None,
+                    Some(BlockId::number(ev.block_number)),
                     Some((ev.ws_received_at, ws_rx_to_consume_us, consumed_at)),
                     false,
+                    ScanMode::ExactBlock,
                     cfg,
                     watchlist,
                     tx,
@@ -708,11 +724,27 @@ async fn run_ws_monitor(
     Ok(())
 }
 
+fn coalesce_to_latest_header(
+    first: BlockHeaderEvent,
+    rx: &mut mpsc::Receiver<BlockHeaderEvent>,
+) -> (BlockHeaderEvent, u64) {
+    let mut latest = first;
+    let mut skipped = 0_u64;
+    while let Ok(next) = rx.try_recv() {
+        skipped += 1;
+        if next.block_number >= latest.block_number {
+            latest = next;
+        }
+    }
+    (latest, skipped)
+}
+
 async fn execute_multicall_chunks<T, P>(
     provider: &P,
     multicall_addr: Address,
     calls: Vec<IMulticall3::Call3>,
     block_id: Option<BlockId>,
+    pace_ms: u64,
 ) -> Result<(Vec<IMulticall3::Result>, u64, u64)>
 where
     T: Transport + Clone,
@@ -737,9 +769,13 @@ where
                 None => call.call().await.map(|r| r.returnData),
             };
             let rpc_us = rpc_started.elapsed().as_micros() as u64;
-            let sleep_started = Instant::now();
-            sleep(Duration::from_millis(MULTICALL_RATE_LIMIT_SLEEP_MS)).await;
-            let sleep_us = sleep_started.elapsed().as_micros() as u64;
+            let sleep_us = if pace_ms > 0 {
+                let sleep_started = Instant::now();
+                sleep(Duration::from_millis(pace_ms)).await;
+                sleep_started.elapsed().as_micros() as u64
+            } else {
+                0
+            };
             (res, rpc_us, sleep_us)
         }
     });
@@ -772,6 +808,7 @@ where
         Some(BlockId::number(block_number)),
         None,
         false,
+        ScanMode::ExactBlock,
         cfg,
         watchlist,
         None,
@@ -786,6 +823,7 @@ async fn scan_watchlist<T, P>(
     block_id: Option<BlockId>,
     ws_timing: Option<(Instant, u64, Instant)>,
     is_recovery: bool,
+    scan_mode: ScanMode,
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
     tx: &mpsc::Sender<ArbitrageSignal>,
@@ -801,6 +839,7 @@ where
         block_id,
         ws_timing,
         is_recovery,
+        scan_mode,
         cfg,
         watchlist,
         telemetry,
@@ -829,6 +868,7 @@ async fn scan_watchlist_inner<T, P>(
     block_id: Option<BlockId>,
     ws_timing: Option<(Instant, u64, Instant)>,
     is_recovery: bool,
+    scan_mode: ScanMode,
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
     telemetry: Option<&TelemetrySink>,
@@ -977,8 +1017,13 @@ where
         });
     }
 
+    let pace_ms = if cfg.rpc_url.contains("mainnet.base.org") {
+        MULTICALL_RATE_LIMIT_SLEEP_MS
+    } else {
+        0
+    };
     let (mut leg1_res, rpc1_us, sleep1_us) =
-        execute_multicall_chunks(provider, multicall_addr, leg1_calls, block_id).await?;
+        execute_multicall_chunks(provider, multicall_addr, leg1_calls, block_id, pace_ms).await?;
     let block_number = if let Some(blk_res) = leg1_res.first() {
         if blk_res.success {
             IMulticall3::getBlockNumberCall::abi_decode_returns(&blk_res.returnData, false)
@@ -1025,6 +1070,7 @@ where
             block_number,
             pairs: watchlist.len(),
             is_recovery,
+            scan_mode,
             ws_rx_to_consume_us,
             consume_to_scan_start_us,
             rpc_quote_us: rpc1_us,
@@ -1039,7 +1085,7 @@ where
     }
 
     let (leg2_res, rpc2_us, sleep2_us) =
-        execute_multicall_chunks(provider, multicall_addr, leg2_calls, block_id).await?;
+        execute_multicall_chunks(provider, multicall_addr, leg2_calls, block_id, pace_ms).await?;
     let rpc_quote_us = rpc1_us.saturating_add(rpc2_us);
     let rate_limit_sleep_us = sleep1_us.saturating_add(sleep2_us);
 
@@ -1142,6 +1188,7 @@ where
         block_number,
         pairs: watchlist.len(),
         is_recovery,
+        scan_mode,
         ws_rx_to_consume_us,
         consume_to_scan_start_us,
         rpc_quote_us,
@@ -1365,5 +1412,19 @@ mod tests {
         assert_eq!(retry_tracker.recovery_failures, 0);
         assert_eq!(retry_tracker.unrecovered_blocks_total, 0);
         assert!(retry_tracker.failed_recovery_blocks.is_empty());
+    }
+
+    #[test]
+    fn test_coalesce_to_latest_header_drains_stale_headers() {
+        let (tx, mut rx) = mpsc::channel::<BlockHeaderEvent>(8);
+        let t0 = Instant::now();
+        let first = BlockHeaderEvent { block_number: 100, provider_timestamp_secs: None, ws_received_at: t0 };
+        tx.try_send(BlockHeaderEvent { block_number: 101, provider_timestamp_secs: None, ws_received_at: t0 }).unwrap();
+        tx.try_send(BlockHeaderEvent { block_number: 102, provider_timestamp_secs: None, ws_received_at: t0 }).unwrap();
+        tx.try_send(BlockHeaderEvent { block_number: 103, provider_timestamp_secs: None, ws_received_at: t0 }).unwrap();
+
+        let (latest, skipped) = coalesce_to_latest_header(first, &mut rx);
+        assert_eq!(latest.block_number, 103);
+        assert_eq!(skipped, 3);
     }
 }

@@ -531,3 +531,10 @@
   - **Detection & Economics:** `raw=16`, `filtered_out=16`, `stale=0`, `sim_total=0`, `sim_ok=0`, `sim_fail=0`, `paper_trades=0`. All 16 positive-gross candidates fell below the permissive lower-bound floor (`100k gas * 0.001 gwei + INR 1.0` pre-tax).
   - **Latencies (`16:50:39Z`):** `cpu_route` (`n=340 p50=1.06 p90=1.46 p95=1.59 p99=1.82 max=2.51ms`), `cpu_prefilter` (`n=356 p50=0.00 p99=0.01 max=0.01ms`), `rpc_quote` (`n=340 p50=671.88 p90=694.37 p95=715.61 p99=984.12 max=1236.43ms`), `rate_sleep` (`n=340 p50=269.88 p90=273.02 p95=273.98 p99=279.12 max=281.01ms`), `sig_q_wait/sim/total_ws = n=0 (UNAVAILABLE)`.
   - **Telemetry:** `telem_attempted=4762`, `telem_delivered=4762`, `telem_dropped=0`.
+
+
+### Step 62: Phase 0.6.1 — Ingestion, Exact Block Scan Semantics, and Accounting Repair (`shared`, `monitor`, `bot`)
+- **Explicit Scan Semantics (`crates/shared/src/types.rs`, `crates/monitor/src/lib.rs`):** Added `ScanMode` (`ExactBlock` vs `LatestState`). WebSocket scans now pin `BlockId::number(ev.block_number)` (`ScanMode::ExactBlock`), while HTTP polling uses `ScanMode::LatestState`.
+- **Header Coalescing & Reduced Work per Block (`crates/monitor/src/lib.rs`):** Added `coalesce_to_latest_header()` to drain stale queued headers to the newest header (emitting `HeadersCoalesced`), raised `MAX_CONCURRENT_MULTICALLS` to `8`, and removed the fixed 120ms multicall pacing sleep when using a keyed RPC (`!rpc_url.contains("mainnet.base.org")`).
+- **Repaired Accounting (`bot/src/main.rs`):** Fixed `QUEUE_OVERFLOW_DROPPED` to increment `unrecovered_blocks` as well as `overflow_dropped_headers`, and separated `ws_headers_rx`, `ws_headers_enqueued`, `coalesced_skipped`, `exact_scans_ok`, `latest_scans_ok`, `unique_exact_blocks_ok`, `recovered_blocks`, `unrecovered_blocks`, and `permanently_skipped` without double-counting.
+- **Verification:** `cargo test --workspace --locked --offline` (`27 passed, 0 failed`: 6 in `monitor`, 2 in `main.rs`, 15 in `mev_evidence.rs`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --locked --offline` (`40.29s`, exit code `0`). `DRY_RUN=true`, ₹0 deployed capital.
