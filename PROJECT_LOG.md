@@ -474,3 +474,9 @@
   - Saved **12 `MULTI_SWAP_TX`** (11 `MULTIPLE_DISTINCT_POOLS`, 1 `MULTIPLE_SWAP_EVENTS_SAME_POOL`; 0 Aave liquidations, 0 Balancer flash loans).
   - Observed priority fees (n=12): `min=0.0001`, `med=0.0010`, `p90=0.0020`, `max=0.0604` gwei (`11/12 < 0.01 gwei`). Actual `RECEIPT_L1_FEE` present for all 12/12 (`701,775,797` to `19,442,227,535` wei).
 - **Verification:** `cargo test --workspace --locked --offline` (`20 passed, 0 failed`: 14 in `mev_evidence.rs`, 2 in `monitor`, 3 in `shared`, 1 in `simulator`), `cargo build --release --workspace --locked --offline` (`13.93s`).
+
+
+### Step 55: Phase 0.3.1 — Registry Discovery Completeness Audit (`bot/src/bin/mev_evidence.rs`)
+- **Per-Protocol Factory Lookup Tracking:** Added `RegistryDiscoveryState`, `RegistryProtocolStats`, and `RegistryLookupFailure` to track attempted, succeeded, and failed factory lookups separately across `Uniswap V2`, `Uniswap V3`, `Aerodrome V2`, and `Aerodrome Slipstream CL`.
+- **Fail-Closed Registry & Overall Completeness:** Added `registry_completeness_status` (`COMPLETE`, `INCOMPLETE`, or `NOT_APPLICABLE` for `--swap-scope all`), `registry_attempted_lookups`, `registry_succeeded_lookups`, and `registry_failed_lookups` to `collection_runs`, plus a new `registry_discovery_failures` table (`CURRENT_SCHEMA_VERSION = 7`) persisting protocol, token pair, fee/stable/tickSpacing params, and RPC error message. In `--swap-scope registry`, any failed factory lookup after retries marks both `registry_completeness_status` and overall `completeness_status` as `INCOMPLETE`.
+- **Verification:** `cargo test --workspace --locked --offline` (`21 passed, 0 failed`: 15 in `mev_evidence.rs` including `test_registry_discovery_completeness_and_persistence`, 2 in `monitor`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --locked --offline` (`20.64s`, exit code `0`). Existing `mev_evidence.db` and 500-block CSVs were left unmodified.

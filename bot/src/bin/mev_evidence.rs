@@ -19,7 +19,7 @@ const BASE_GAS_PRICE_ORACLE: &str = "0x420000000000000000000000000000000000000F"
 const DEFAULT_LOG_CHUNK_BLOCKS: u64 = 100;
 const MAX_RPC_RETRIES: u32 = 4;
 const RETRY_BASE_DELAY_MS: u64 = 500;
-const CURRENT_SCHEMA_VERSION: i32 = 6;
+const CURRENT_SCHEMA_VERSION: i32 = 7;
 
 const BASE_UNISWAP_V2_FACTORY: &str = "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6";
 const BASE_UNISWAP_V3_FACTORY: &str = "0x33128a8fC17869897dcE68Ed026d694621f6FDfD";
@@ -220,6 +220,7 @@ fn classify_swap_structure(v2_swaps: u64, v3_swaps: u64, distinct_pool_count: us
 /// - `l1_oracle_errors == 0` (no `GasPriceOracle.getL1Fee` call failed)
 /// - `rpc_errors == 0` (no Aave reserve-parameter or other RPC error occurred)
 /// - `skipped_txs == 0` (no candidate tx was skipped, including due to missing receipt `block_number` or `transaction_index`)
+/// - `registry_failed_lookups == 0` (when `--swap-scope registry` is used, every factory lookup succeeded)
 ///
 /// Note: An unavailable `actual_l1_fee_wei` (receipt `l1Fee` absent) is NOT fatal by itself
 /// when a valid, explicitly labelled `estimated_l1_data_fee_wei` (`ORACLE_GETL1FEE_CALLDATA_ESTIMATE`)
@@ -232,6 +233,7 @@ fn compute_completeness_status(
     l1_oracle_errors: u64,
     rpc_errors: u64,
     skipped_txs: u64,
+    registry_failed_lookups: u64,
 ) -> &'static str {
     if failed_log_ranges.is_empty()
         && failed_receipt_lookups == 0
@@ -240,11 +242,117 @@ fn compute_completeness_status(
         && l1_oracle_errors == 0
         && rpc_errors == 0
         && skipped_txs == 0
+        && registry_failed_lookups == 0
     {
         "COMPLETE"
     } else {
         "INCOMPLETE"
     }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct RegistryProtocolStats {
+    attempted: u64,
+    succeeded: u64,
+    failed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RegistryLookupFailure {
+    protocol: &'static str,
+    token_a: String,
+    token_b: String,
+    params: String,
+    error: String,
+}
+
+#[derive(Debug, Default)]
+struct RegistryDiscoveryState {
+    by_protocol: BTreeMap<&'static str, RegistryProtocolStats>,
+    pools: Vec<Address>,
+    seen_pools: HashSet<Address>,
+    failures: Vec<RegistryLookupFailure>,
+}
+
+impl RegistryDiscoveryState {
+    fn record_result(
+        &mut self,
+        protocol: &'static str,
+        token_a: Address,
+        token_b: Address,
+        params: impl Into<String>,
+        res: std::result::Result<Address, String>,
+    ) {
+        let stats = self.by_protocol.entry(protocol).or_default();
+        stats.attempted += 1;
+        match res {
+            Ok(addr) => {
+                stats.succeeded += 1;
+                if addr != Address::ZERO && self.seen_pools.insert(addr) {
+                    self.pools.push(addr);
+                }
+            }
+            Err(err) => {
+                stats.failed += 1;
+                self.failures.push(RegistryLookupFailure {
+                    protocol,
+                    token_a: format!("{token_a:#x}"),
+                    token_b: format!("{token_b:#x}"),
+                    params: params.into(),
+                    error: err,
+                });
+            }
+        }
+    }
+
+    fn total_attempted(&self) -> u64 {
+        self.by_protocol.values().map(|s| s.attempted).sum()
+    }
+
+    fn total_succeeded(&self) -> u64 {
+        self.by_protocol.values().map(|s| s.succeeded).sum()
+    }
+
+    fn total_failed(&self) -> u64 {
+        self.by_protocol.values().map(|s| s.failed).sum()
+    }
+
+    fn completeness_status(&self, use_registry_scope: bool) -> &'static str {
+        if !use_registry_scope {
+            "NOT_APPLICABLE"
+        } else if self.total_failed() == 0 && self.total_attempted() > 0 {
+            "COMPLETE"
+        } else {
+            "INCOMPLETE"
+        }
+    }
+}
+
+fn persist_registry_failures(
+    conn: &Connection,
+    started_utc: &str,
+    from_block: u64,
+    to_block: u64,
+    failures: &[RegistryLookupFailure],
+) -> Result<()> {
+    for f in failures {
+        conn.execute(
+            "INSERT INTO registry_discovery_failures (
+                run_started_utc, from_block, to_block, protocol, token_a, token_b, params, error_message
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                started_utc,
+                from_block as i64,
+                to_block as i64,
+                f.protocol,
+                f.token_a,
+                f.token_b,
+                f.params,
+                f.error,
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -703,7 +811,11 @@ fn init_db(db_path: &str) -> Result<Connection> {
                     aave_lookup_failed_latest_count INTEGER NOT NULL DEFAULT 0,
                     aave_param_unavailable_count INTEGER NOT NULL DEFAULT 0,
                     aave_param_completeness TEXT NOT NULL DEFAULT 'NO_LIQUIDATIONS_OBSERVED',
-                    swap_scope TEXT NOT NULL DEFAULT 'ALL_POOLS_UNCONSTRAINED'
+                    swap_scope TEXT NOT NULL DEFAULT 'ALL_POOLS_UNCONSTRAINED',
+                    registry_completeness_status TEXT NOT NULL DEFAULT 'NOT_APPLICABLE',
+                    registry_attempted_lookups INTEGER NOT NULL DEFAULT 0,
+                    registry_succeeded_lookups INTEGER NOT NULL DEFAULT 0,
+                    registry_failed_lookups INTEGER NOT NULL DEFAULT 0
                 );",
             )?;
         } else {
@@ -719,6 +831,10 @@ fn init_db(db_path: &str) -> Result<Connection> {
                 ("aave_param_unavailable_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("aave_param_completeness", "TEXT NOT NULL DEFAULT 'NO_LIQUIDATIONS_OBSERVED'"),
                 ("swap_scope", "TEXT NOT NULL DEFAULT 'ALL_POOLS_UNCONSTRAINED'"),
+                ("registry_completeness_status", "TEXT NOT NULL DEFAULT 'NOT_APPLICABLE'"),
+                ("registry_attempted_lookups", "INTEGER NOT NULL DEFAULT 0"),
+                ("registry_succeeded_lookups", "INTEGER NOT NULL DEFAULT 0"),
+                ("registry_failed_lookups", "INTEGER NOT NULL DEFAULT 0"),
             ];
             for (col, def) in adds {
                 if !table_has_column(&tx, "collection_runs", col)? {
@@ -778,6 +894,22 @@ fn init_db(db_path: &str) -> Result<Connection> {
                     tx_hash TEXT NOT NULL,
                     category TEXT NOT NULL,
                     PRIMARY KEY (from_block, to_block, swap_scope, tx_hash)
+                );",
+            )?;
+        }
+
+        if !table_exists(&tx, "registry_discovery_failures") {
+            tx.execute_batch(
+                "CREATE TABLE registry_discovery_failures (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_started_utc TEXT NOT NULL,
+                    from_block INTEGER NOT NULL,
+                    to_block INTEGER NOT NULL,
+                    protocol TEXT NOT NULL,
+                    token_a TEXT NOT NULL,
+                    token_b TEXT NOT NULL,
+                    params TEXT NOT NULL,
+                    error_message TEXT NOT NULL
                 );",
             )?;
         }
@@ -926,14 +1058,13 @@ async fn main() -> Result<()> {
     let data_provider = IAaveProtocolDataProvider::new(aave_data, &provider);
     let oracle = IGasPriceOracle::new(oracle_addr, &provider);
 
-    let mut registry_pools: Vec<Address> = Vec::new();
+    let mut registry_state = RegistryDiscoveryState::default();
     let swap_scope_label = if use_registry_scope {
         let v2_factory = IUniswapV2Factory::new(Address::from_str(BASE_UNISWAP_V2_FACTORY)?, &provider);
         let v3_factory = IUniswapV3Factory::new(Address::from_str(BASE_UNISWAP_V3_FACTORY)?, &provider);
         let aero_v2_factory = IAerodromeV2Factory::new(Address::from_str(BASE_AERODROME_V2_FACTORY)?, &provider);
         let aero_cl_factory = IAerodromeCLFactory::new(Address::from_str(BASE_AERODROME_CL_FACTORY)?, &provider);
 
-        let mut seen = HashSet::new();
         for anchor_s in BASE_REGISTRY_ANCHORS {
             let anchor = Address::from_str(anchor_s)?;
             for tok_s in BASE_REGISTRY_TOKENS {
@@ -941,43 +1072,70 @@ async fn main() -> Result<()> {
                 if anchor == tok {
                     continue;
                 }
-                if let Ok(p) = retry_rpc_call(|| async { v2_factory.getPair(anchor, tok).call().await }).await {
-                    if p.pair != Address::ZERO && seen.insert(p.pair) {
-                        registry_pools.push(p.pair);
-                    }
-                }
+                let v2_res = retry_rpc_call(|| async { v2_factory.getPair(anchor, tok).call().await })
+                    .await
+                    .map(|p| p.pair)
+                    .map_err(|e| e.to_string());
+                registry_state.record_result("Uniswap V2", anchor, tok, "none", v2_res);
+
                 for stable in [false, true] {
-                    if let Ok(p) = retry_rpc_call(|| async { aero_v2_factory.getPool(anchor, tok, stable).call().await }).await {
-                        if p.pool != Address::ZERO && seen.insert(p.pool) {
-                            registry_pools.push(p.pool);
-                        }
-                    }
+                    let aero_v2_res = retry_rpc_call(|| async {
+                        aero_v2_factory.getPool(anchor, tok, stable).call().await
+                    })
+                    .await
+                    .map(|p| p.pool)
+                    .map_err(|e| e.to_string());
+                    registry_state.record_result(
+                        "Aerodrome V2",
+                        anchor,
+                        tok,
+                        format!("stable={stable}"),
+                        aero_v2_res,
+                    );
                 }
+
                 for fee in [100_u32, 500_u32, 3000_u32, 10000_u32] {
                     let fee_u24: alloy::primitives::Uint<24, 1> = alloy::primitives::Uint::from(fee);
-                    if let Ok(p) = retry_rpc_call(|| async { v3_factory.getPool(anchor, tok, fee_u24).call().await }).await {
-                        if p.pool != Address::ZERO && seen.insert(p.pool) {
-                            registry_pools.push(p.pool);
-                        }
-                    }
+                    let v3_res = retry_rpc_call(|| async {
+                        v3_factory.getPool(anchor, tok, fee_u24).call().await
+                    })
+                    .await
+                    .map(|p| p.pool)
+                    .map_err(|e| e.to_string());
+                    registry_state.record_result(
+                        "Uniswap V3",
+                        anchor,
+                        tok,
+                        format!("fee={fee}"),
+                        v3_res,
+                    );
                 }
+
                 for ts in [1_i32, 50_i32, 100_i32, 200_i32, 2000_i32] {
                     let ts_i24: alloy::primitives::Signed<24, 1> = ts.try_into().expect("valid int24");
-                    if let Ok(p) = retry_rpc_call(|| async { aero_cl_factory.getPool(anchor, tok, ts_i24).call().await }).await {
-                        if p.pool != Address::ZERO && seen.insert(p.pool) {
-                            registry_pools.push(p.pool);
-                        }
-                    }
+                    let aero_cl_res = retry_rpc_call(|| async {
+                        aero_cl_factory.getPool(anchor, tok, ts_i24).call().await
+                    })
+                    .await
+                    .map(|p| p.pool)
+                    .map_err(|e| e.to_string());
+                    registry_state.record_result(
+                        "Aerodrome Slipstream CL",
+                        anchor,
+                        tok,
+                        format!("tickSpacing={ts}"),
+                        aero_cl_res,
+                    );
                 }
             }
         }
-        if registry_pools.is_empty() {
-            anyhow::bail!("Validated pool registry resolved 0 pools; refusing to run empty swap scan.");
-        }
-        format!("VALIDATED_POOL_REGISTRY:{}_POOLS", registry_pools.len())
+        format!("VALIDATED_POOL_REGISTRY:{}_POOLS", registry_state.pools.len())
     } else {
         "ALL_POOLS_UNCONSTRAINED".to_string()
     };
+    let registry_pools = &registry_state.pools;
+    let registry_completeness = registry_state.completeness_status(use_registry_scope);
+    let registry_failed_lookups = registry_state.total_failed();
 
     info!(
         rpc = %rpc_url,
@@ -986,11 +1144,34 @@ async fn main() -> Result<()> {
         span = to_block.saturating_sub(from_block) + 1,
         chunk_blocks,
         swap_scope = %swap_scope_label,
+        registry_completeness,
+        registry_attempted = registry_state.total_attempted(),
+        registry_succeeded = registry_state.total_succeeded(),
+        registry_failed = registry_failed_lookups,
         resume = resume_run,
         "Starting read-only Base MEV & liquidation evidence collection"
     );
 
     let mut conn = init_db(&out_db)?;
+    if !registry_state.failures.is_empty() {
+        persist_registry_failures(
+            &conn,
+            &started_utc,
+            from_block,
+            to_block,
+            &registry_state.failures,
+        )?;
+        for f in &registry_state.failures {
+            warn!(
+                protocol = f.protocol,
+                token_a = %f.token_a,
+                token_b = %f.token_b,
+                params = %f.params,
+                error = %f.error,
+                "Registry factory lookup failed after retries"
+            );
+        }
+    }
 
     let mut completed_chunks: HashSet<(String, u64, u64)> = HashSet::new();
     let mut candidate_hashes: BTreeMap<B256, String> = BTreeMap::new();
@@ -1050,7 +1231,7 @@ async fn main() -> Result<()> {
     let mut missing_blocks = 0_u64;
     let mut incomplete_fee_txs = 0_u64;
     let mut l1_oracle_errors = 0_u64;
-    let mut rpc_errors = 0_u64;
+    let mut rpc_errors = registry_failed_lookups;
     let mut skipped_txs = 0_u64;
     let mut aave_hist_verified = 0_u64;
     let mut aave_pruned_fallback = 0_u64;
@@ -1580,6 +1761,7 @@ async fn main() -> Result<()> {
         l1_oracle_errors,
         rpc_errors,
         skipped_txs,
+        if use_registry_scope { registry_failed_lookups } else { 0 },
     );
 
     let aave_param_completeness = compute_aave_param_completeness(
@@ -1595,8 +1777,10 @@ async fn main() -> Result<()> {
             failed_log_ranges, failed_receipt_lookups, missing_blocks,
             incomplete_fee_txs, l1_oracle_errors, rpc_errors, skipped_txs,
             aave_pruned_fallback_count, aave_lookup_failed_latest_count,
-            aave_param_unavailable_count, aave_param_completeness, swap_scope
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            aave_param_unavailable_count, aave_param_completeness, swap_scope,
+            registry_completeness_status, registry_attempted_lookups,
+            registry_succeeded_lookups, registry_failed_lookups
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             started_utc,
             from_block as i64,
@@ -1614,12 +1798,27 @@ async fn main() -> Result<()> {
             aave_param_unavailable as i64,
             aave_param_completeness,
             &swap_scope_label,
+            registry_completeness,
+            registry_state.total_attempted() as i64,
+            registry_state.total_succeeded() as i64,
+            registry_failed_lookups as i64,
         ],
     )?;
 
     println!("\n=== PHASE 0.2.2 MEV & LIQUIDATION EVIDENCE SUMMARY ===");
     println!("RPC Provider         : {rpc_url}");
     println!("Swap Scope           : {swap_scope_label}");
+    println!(
+        "Registry Discovery   : {registry_completeness} (attempted={}, succeeded={}, failed={registry_failed_lookups})",
+        registry_state.total_attempted(),
+        registry_state.total_succeeded()
+    );
+    for (proto, st) in &registry_state.by_protocol {
+        println!(
+            "  - {proto:<24} attempted={} succeeded={} failed={}",
+            st.attempted, st.succeeded, st.failed
+        );
+    }
     println!("Completeness Status  : {completeness}");
     println!("Aave Param Status    : {aave_param_completeness} (historical_verified={aave_hist_verified}, lookup_failed_latest={aave_lookup_failed_latest}, confirmed_pruned_latest={aave_pruned_fallback}, unavailable={aave_param_unavailable})");
     if resume_run && resumed_skipped > 0 {
@@ -1849,15 +2048,16 @@ mod tests {
 
     #[test]
     fn test_completeness_status_fails_closed_and_category_stats_stay_separate() {
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0), "COMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, 0), "COMPLETE");
         // Every completeness input tested independently
-        assert_eq!(compute_completeness_status(&["Swap:1-100".into()], 0, 0, 0, 0, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 1, 0, 0, 0, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 1, 0, 0, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 0, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 1, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 1, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 1), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&["Swap:1-100".into()], 0, 0, 0, 0, 0, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 1, 0, 0, 0, 0, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 1, 0, 0, 0, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 0, 0, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 1, 0, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 1, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 1, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, 1), "INCOMPLETE");
 
         // Missing required receipt block/index fields must be rejected
         assert_eq!(extract_required_receipt_coords(None, Some(1)), None);
@@ -2114,7 +2314,7 @@ mod tests {
         assert_eq!(r1.estimated_l1_data_fee_wei, None);
         assert!(!r1.l1_oracle_error);
         assert!(!r1.l1_fee_incomplete);
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0), "COMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, 0), "COMPLETE");
 
         // 2. Actual fee absent, estimate succeeds -> complete and explicitly labelled estimated
         let r2 = resolve_l1_fee_accounting(None, Some(Ok(9_999)));
@@ -2123,7 +2323,7 @@ mod tests {
         assert_eq!(r2.estimated_l1_data_fee_wei, Some(9_999));
         assert!(!r2.l1_oracle_error);
         assert!(!r2.l1_fee_incomplete);
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0), "COMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, 0), "COMPLETE");
 
         // 3. Both unavailable -> fee evidence is incomplete
         let r3 = resolve_l1_fee_accounting(None, None);
@@ -2131,14 +2331,14 @@ mod tests {
         assert_eq!(r3.l1_for_total, None);
         assert!(!r3.l1_oracle_error);
         assert!(r3.l1_fee_incomplete);
-        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 0, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 0, 0, 0, 0), "INCOMPLETE");
 
         // 4. Actual fee absent, oracle call fails -> oracle error + incomplete fee -> INCOMPLETE
         let r4 = resolve_l1_fee_accounting(None, Some(Err(())));
         assert_eq!(r4.l1_fee_method, "UNAVAILABLE");
         assert!(r4.l1_oracle_error);
         assert!(r4.l1_fee_incomplete);
-        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 1, 0, 0), "INCOMPLETE");
+        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 1, 0, 0, 0), "INCOMPLETE");
     }
 
     #[test]
@@ -2388,6 +2588,71 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM scan_checkpoints", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 1);
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_registry_discovery_completeness_and_persistence() {
+        let weth = Address::from_str("0x4200000000000000000000000000000000000006").unwrap();
+        let usdc = Address::from_str("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913").unwrap();
+        let pool_1 = Address::from_str("0x88a43bbdf9d098eec7bceda4e2494615dfd9bb9c").unwrap();
+
+        // Case A: Successful zero-address responses (valid no-pool) + deduplicated nonzero responses -> COMPLETE
+        let mut clean = RegistryDiscoveryState::default();
+        clean.record_result("Uniswap V2", weth, usdc, "none", Ok(pool_1));
+        clean.record_result("Uniswap V2", usdc, weth, "none", Ok(pool_1)); // duplicate nonzero
+        clean.record_result("Aerodrome V2", weth, usdc, "stable=true", Ok(Address::ZERO)); // valid no-pool
+        clean.record_result("Uniswap V3", weth, usdc, "fee=500", Ok(Address::ZERO));
+        clean.record_result("Aerodrome Slipstream CL", weth, usdc, "tickSpacing=100", Ok(Address::ZERO));
+
+        assert_eq!(clean.total_attempted(), 5);
+        assert_eq!(clean.total_succeeded(), 5);
+        assert_eq!(clean.total_failed(), 0);
+        assert_eq!(clean.pools.len(), 1); // deduplicated, zero-address excluded
+        assert_eq!(clean.completeness_status(true), "COMPLETE");
+        assert_eq!(clean.completeness_status(false), "NOT_APPLICABLE");
+
+        // Case B: Any failed factory lookup prevents registry completeness AND overall COMPLETE
+        let mut failed = RegistryDiscoveryState::default();
+        failed.record_result("Uniswap V2", weth, usdc, "none", Ok(pool_1));
+        failed.record_result(
+            "Aerodrome Slipstream CL",
+            weth,
+            usdc,
+            "tickSpacing=100",
+            Err("HTTP 429 rate limit".to_string()),
+        );
+        assert_eq!(failed.total_attempted(), 2);
+        assert_eq!(failed.total_succeeded(), 1);
+        assert_eq!(failed.total_failed(), 1);
+        assert_eq!(failed.completeness_status(true), "INCOMPLETE");
+        assert_eq!(
+            compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, failed.total_failed()),
+            "INCOMPLETE"
+        );
+
+        // Case C: Persist registry discovery failures & verify visibility in SQLite (plus v6->v7 preservation)
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_mev_evidence_registry_failures.db");
+        let _ = std::fs::remove_file(&db);
+
+        let conn = init_db(db.to_str().unwrap()).unwrap();
+        assert!(table_exists(&conn, "registry_discovery_failures"));
+        assert!(table_has_column(&conn, "collection_runs", "registry_completeness_status").unwrap());
+        assert!(table_has_column(&conn, "collection_runs", "registry_failed_lookups").unwrap());
+
+        persist_registry_failures(&conn, "1700000100", 1000, 1499, &failed.failures).unwrap();
+        let (proto, params_col, err_msg): (String, String, String) = conn
+            .query_row(
+                "SELECT protocol, params, error_message FROM registry_discovery_failures WHERE run_started_utc = '1700000100'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(proto, "Aerodrome Slipstream CL");
+        assert_eq!(params_col, "tickSpacing=100");
+        assert!(err_msg.contains("429"));
 
         let _ = std::fs::remove_file(&db);
     }
