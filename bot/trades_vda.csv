@@ -1,0 +1,1 @@
+timestamp_utc,tx_hash,block_number,asset,target_token,loan_amount_wei,final_amount_wei,gross_gain_wei,aave_fee_wei,gas_cost_wei,india_tax_wei,tds_1_pct_wei,post_tax_net_wei,eth_inr_rate,india_tax_inr,post_tax_net_inr

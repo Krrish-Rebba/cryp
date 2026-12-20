@@ -14,10 +14,7 @@ node_modules/
 contracts/lib/
 
 # Local Tax / Trade Logs & Databases
-*.db
-*.sqlite
-*.sqlite3
-*.csv
+
 
 # OS / Editor
 .DS_Store
