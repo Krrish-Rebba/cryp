@@ -269,6 +269,11 @@
   - Removed dead `bot/src/{config,logger,scanner,tax}.rs`, tracked `Cargo.lock` in git, and updated `README.md` fee-tier labels and risk wording.
 - **Verification:** `cargo test --workspace --offline` (`6 passed, 0 failed`: 2 in `monitor`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --offline` (`38.34s`, exit code `0`).
 
+### Step 42: Built 30-Day Historical Backtest & Priority-Fee Analyzer
+- Added `scan_watchlist_at_block` (`BlockId::number`) in `crates/monitor/src/lib.rs` to replay the exact production `Multicall3` quoting logic at historical blocks.
+- Created `bot/src/bin/backtest.rs` and `scripts/run_backtest.ps1` (`--days`, `--samples`, `--infra-cost-inr`): probes RPC archive depth (`head-10`, `1d`, `7d`, `30d`), replays sampled blocks, inspects block transaction priority fees (median & p90 gwei), queries Base `GasPriceOracle.getL1Fee` at each historical block, applies `31.2%` VDA tax, and outputs `Net INR` vs. `Infra Cost INR`.
+- Verified `cargo test --workspace --offline` (`6 passed, 0 failed`) and `cargo build --release --workspace --offline` (`24.61s`, exit code `0`).
+
 ### Step 33: Latency Optimization (Pruned 30-bps V2/V3(3000) Routes & 2-Probe Coarse Scan)
 - Identified from live run logs that expanding to ~1,230 routes slowed each `Multicall3` scan from ~1.5s to ~6.5s (skipping ~300 blocks per 10 scans).
 - Pruned uncompetitive 30-bps V2/V3(3000)/AerodromeV2 routes on the 4 CL-dominated pairs in `crates/monitor/src/lib.rs`, reduced Stage 1 coarse probes to 2 sizes (`0.10` & `0.50 WETH`, `250` & `1000 USDC`) while letting Stage 2 dynamic sizing refine winning spreads, and tuned `MULTICALL_CHUNK_SIZE = 60`, `MAX_CONCURRENT_MULTICALLS = 6`, `40ms` pacing (~264 routes total).
@@ -325,3 +330,8 @@
   - Removed Anvil default key #0 from `.env.example` and refused `DRY_RUN=false` if `PRIVATE_KEY` matches it; changed `MAX_GAS_GWEI` to `f64` (`0.5`).
   - Removed dead `bot/src/{config,logger,scanner,tax}.rs`, tracked `Cargo.lock` in git, and updated `README.md` fee-tier labels and risk wording.
 - **Verification:** `cargo test --workspace --offline` (`6 passed, 0 failed`: 2 in `monitor`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --offline` (`38.34s`, exit code `0`).
+
+### Step 42: Built 30-Day Historical Backtest & Priority-Fee Analyzer
+- Added `scan_watchlist_at_block` (`BlockId::number`) in `crates/monitor/src/lib.rs` to replay the exact production `Multicall3` quoting logic at historical blocks.
+- Created `bot/src/bin/backtest.rs` and `scripts/run_backtest.ps1` (`--days`, `--samples`, `--infra-cost-inr`): probes RPC archive depth (`head-10`, `1d`, `7d`, `30d`), replays sampled blocks, inspects block transaction priority fees (median & p90 gwei), queries Base `GasPriceOracle.getL1Fee` at each historical block, applies `31.2%` VDA tax, and outputs `Net INR` vs. `Infra Cost INR`.
+- Verified `cargo test --workspace --offline` (`6 passed, 0 failed`) and `cargo build --release --workspace --offline` (`24.61s`, exit code `0`).

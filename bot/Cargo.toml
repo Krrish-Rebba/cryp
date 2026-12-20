@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+alloy = { version = "0.8", features = ["full"] }
 anyhow = "1.0"
 discovery = { path = "../crates/discovery" }
 executor = { path = "../crates/executor" }

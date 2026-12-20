@@ -1,3 +1,4 @@
+use alloy::eips::BlockId;
 use alloy::primitives::{
     aliases::{I24, U24},
     Address, Bytes, U160, U256,
@@ -343,6 +344,7 @@ async fn execute_multicall_chunks<T, P>(
     provider: &P,
     multicall_addr: Address,
     calls: Vec<IMulticall3::Call3>,
+    block_id: Option<BlockId>,
 ) -> Result<Vec<IMulticall3::Result>>
 where
     T: Transport + Clone,
@@ -360,7 +362,11 @@ where
         let sem_ref = Arc::clone(&sem);
         async move {
             let _permit = sem_ref.acquire().await.ok();
-            let res = mc_ref.aggregate3(chunk).call().await.map(|r| r.returnData);
+            let call = mc_ref.aggregate3(chunk);
+            let res = match block_id {
+                Some(bid) => call.block(bid).call().await.map(|r| r.returnData),
+                None => call.call().await.map(|r| r.returnData),
+            };
             sleep(Duration::from_millis(120)).await;
             res
         }
@@ -374,6 +380,19 @@ where
     Ok(flat)
 }
 
+pub async fn scan_watchlist_at_block<T, P>(
+    provider: &P,
+    block_number: u64,
+    cfg: &SystemConfig,
+    watchlist: &[WatchedPair],
+) -> Result<(u64, f64, String, Vec<ArbitrageSignal>)>
+where
+    T: Transport + Clone,
+    P: Provider<T>,
+{
+    scan_watchlist_inner(provider, block_number, Some(BlockId::number(block_number)), cfg, watchlist).await
+}
+
 async fn scan_watchlist<T, P>(
     provider: &P,
     ws_block_hint: u64,
@@ -381,6 +400,27 @@ async fn scan_watchlist<T, P>(
     watchlist: &[WatchedPair],
     tx: &mpsc::Sender<ArbitrageSignal>,
 ) -> Result<(u64, f64, String)>
+where
+    T: Transport + Clone,
+    P: Provider<T>,
+{
+    let (blk, best_bps, best_label, signals) =
+        scan_watchlist_inner(provider, ws_block_hint, None, cfg, watchlist).await?;
+    for signal in signals {
+        if tx.send(signal).await.is_err() {
+            break;
+        }
+    }
+    Ok((blk, best_bps, best_label))
+}
+
+async fn scan_watchlist_inner<T, P>(
+    provider: &P,
+    ws_block_hint: u64,
+    block_id: Option<BlockId>,
+    cfg: &SystemConfig,
+    watchlist: &[WatchedPair],
+) -> Result<(u64, f64, String, Vec<ArbitrageSignal>)>
 where
     T: Transport + Clone,
     P: Provider<T>,
@@ -495,7 +535,7 @@ where
     }
 
     if routes.is_empty() {
-        return Ok((ws_block_hint, 0.0, String::from("none")));
+        return Ok((ws_block_hint, 0.0, String::from("none"), Vec::new()));
     }
 
     // Batch 1: Prepend getBlockNumber so quotes and block number are atomic on the same RPC block
@@ -516,7 +556,7 @@ where
         });
     }
 
-    let mut leg1_res = execute_multicall_chunks(provider, multicall_addr, leg1_calls).await?;
+    let mut leg1_res = execute_multicall_chunks(provider, multicall_addr, leg1_calls, block_id).await?;
     let block_number = if let Some(blk_res) = leg1_res.first() {
         if blk_res.success {
             IMulticall3::getBlockNumberCall::abi_decode_returns(&blk_res.returnData, false)
@@ -557,10 +597,10 @@ where
     }
 
     if leg2_calls.is_empty() {
-        return Ok((block_number, 0.0, String::from("none")));
+        return Ok((block_number, 0.0, String::from("none"), Vec::new()));
     }
 
-    let leg2_res = execute_multicall_chunks(provider, multicall_addr, leg2_calls).await?;
+    let leg2_res = execute_multicall_chunks(provider, multicall_addr, leg2_calls, block_id).await?;
 
     let mut best_spread_bps: f64 = f64::NEG_INFINITY;
     let mut best_label = String::from("none");
@@ -605,11 +645,7 @@ where
         }
     }
 
-    for (_, (_, signal)) in best_per_pair {
-        if tx.send(signal).await.is_err() {
-            break;
-        }
-    }
+    let signals: Vec<ArbitrageSignal> = best_per_pair.into_values().map(|(_, s)| s).collect();
 
     Ok((
         block_number,
@@ -619,6 +655,7 @@ where
             0.0
         },
         best_label,
+        signals,
     ))
 }
 
