@@ -302,6 +302,12 @@
 ### Step 46: Pinned `forge-std` & GitHub Actions Versions in CI
 - Pinned `foundry-rs/forge-std@v1.18.0` and explicit action/toolchain versions (`actions/checkout@v4.2.2`, `actions/setup-node@v4.1.0`, `foundry-toolchain@v1.0.2`) in `.github/workflows/ci.yml`.
 
+### Step 47: Built Phase 0.2 Read-Only Historical MEV & Aave V3 Liquidation Evidence Collector
+- Created `bot/src/bin/mev_evidence.rs` and `scripts/run_mev_evidence.ps1` (strictly read-only; never reads `PRIVATE_KEY` or sends transactions; preserves `DRY_RUN=true` and all safeguards).
+- Scans Base Mainnet logs (`eth_getLogs` in 100-block chunks) for Aave V3 `LiquidationCall` (`0xA238Dd80C259a72e81d7e4664a9801593F98d1c5`), Balancer V2 `FlashLoan` (`0xBA12222222228d8Ba445958a75a0704d566BF2C8`), and `>= 2` SwapV2/SwapV3 transactions.
+- Reconstructs ERC-20 `Transfer` deltas, queries `AaveProtocolDataProvider.getReserveConfigurationData` (`0x2d8A3C5677189723C4cB8873CfC9c8976FDF38AC`) for asset-specific liquidation bonus bps, classifies `CONFIRMED` / `ESTIMATED` / `UNKNOWN` / `REVERTED`, computes priority-fee percentiles & low-tip (`<0.01 gwei`) win counts, and exports to `mev_evidence.db` + `mev_evidence.csv`.
+- Verified `cargo test --workspace --offline` (`8 passed, 0 failed`) and `cargo build --release --workspace --offline` (`33.09s`, exit code `0`).
+
 ### Step 33: Latency Optimization (Pruned 30-bps V2/V3(3000) Routes & 2-Probe Coarse Scan)
 - Identified from live run logs that expanding to ~1,230 routes slowed each `Multicall3` scan from ~1.5s to ~6.5s (skipping ~300 blocks per 10 scans).
 - Pruned uncompetitive 30-bps V2/V3(3000)/AerodromeV2 routes on the 4 CL-dominated pairs in `crates/monitor/src/lib.rs`, reduced Stage 1 coarse probes to 2 sizes (`0.10` & `0.50 WETH`, `250` & `1000 USDC`) while letting Stage 2 dynamic sizing refine winning spreads, and tuned `MULTICALL_CHUNK_SIZE = 60`, `MAX_CONCURRENT_MULTICALLS = 6`, `40ms` pacing (~264 routes total).
@@ -391,3 +397,9 @@
 
 ### Step 46: Pinned `forge-std` & GitHub Actions Versions in CI
 - Pinned `foundry-rs/forge-std@v1.18.0` and explicit action/toolchain versions (`actions/checkout@v4.2.2`, `actions/setup-node@v4.1.0`, `foundry-toolchain@v1.0.2`) in `.github/workflows/ci.yml`.
+
+### Step 47: Built Phase 0.2 Read-Only Historical MEV & Aave V3 Liquidation Evidence Collector
+- Created `bot/src/bin/mev_evidence.rs` and `scripts/run_mev_evidence.ps1` (strictly read-only; never reads `PRIVATE_KEY` or sends transactions; preserves `DRY_RUN=true` and all safeguards).
+- Scans Base Mainnet logs (`eth_getLogs` in 100-block chunks) for Aave V3 `LiquidationCall` (`0xA238Dd80C259a72e81d7e4664a9801593F98d1c5`), Balancer V2 `FlashLoan` (`0xBA12222222228d8Ba445958a75a0704d566BF2C8`), and `>= 2` SwapV2/SwapV3 transactions.
+- Reconstructs ERC-20 `Transfer` deltas, queries `AaveProtocolDataProvider.getReserveConfigurationData` (`0x2d8A3C5677189723C4cB8873CfC9c8976FDF38AC`) for asset-specific liquidation bonus bps, classifies `CONFIRMED` / `ESTIMATED` / `UNKNOWN` / `REVERTED`, computes priority-fee percentiles & low-tip (`<0.01 gwei`) win counts, and exports to `mev_evidence.db` + `mev_evidence.csv`.
+- Verified `cargo test --workspace --offline` (`8 passed, 0 failed`) and `cargo build --release --workspace --offline` (`33.09s`, exit code `0`).

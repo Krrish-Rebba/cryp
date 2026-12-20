@@ -1343,9 +1343,12 @@ version = "0.1.0"
 dependencies = [
  "alloy",
  "anyhow",
+ "csv",
  "discovery",
+ "dotenvy",
  "executor",
  "monitor",
+ "rusqlite",
  "shared",
  "simulator",
  "tokio",
