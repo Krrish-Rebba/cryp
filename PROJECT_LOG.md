@@ -549,3 +549,15 @@
   - Replaced the `cfg.rpc_url.contains("mainnet.base.org")` heuristic with explicit `MULTICALL_PACE_MS` (default `120`) and `MULTICALL_MAX_CONCURRENT` (default `4`).
   - Added bounded chunk retry (up to 2 retries with backoff) and `RpcBatchResult` telemetry recording `rpc_errors`, `rate_limit_429s`, and `retries`.
 - **Verification:** `cargo test --workspace --locked --offline` (`31 passed, 0 failed`: 6 in `main.rs`, 15 in `mev_evidence.rs`, 6 in `monitor`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --locked --offline` (`30.00s`, exit code `0`). `DRY_RUN=true`, ₹0 deployed capital.
+
+
+### Step 64: Phase 0.6.2 — Controlled 15-Minute Shadow Validation (`d1bdd64`, `DRY_RUN=true`, ₹0 Capital)
+- **Configuration:** `DRY_RUN=true`, `MULTICALL_PACE_MS=120`, `MULTICALL_MAX_CONCURRENT=4`, `rpc=https://mainnet.base.org`, `ws=Alchemy Base WS`, `min_net_inr=1.0`, `pairs=10`, ₹0 deployed capital.
+- **Run Window:** `2026-12-20T17:10:17Z` (WS subscribed) to `2026-12-20T17:25:15Z` (~15 minutes active WS streaming; blocks `72981207..72985669`, 4,462-block span).
+- **Required Measurements (latest telemetry snapshot at `2026-12-20T17:24:52Z`):**
+  - **Headers:** `ws_headers_rx=4374`, `ws_headers_enqueued=3224`, `overflow_dropped_headers=1150`, `overflow_dropped_blocks=1150`, `coalesced_headers=3109`, `dups=0`, `ooo=0`.
+  - **Exact-Block Coverage & Recovery:** `unique_exact_blocks_ok=200` (`realtime_blocks=50`, `recovered_blocks=150`, `exact_scans_ok=200`, `latest_scans_ok=0`, `scan_failures=0`), `gaps=50`, `recovery_attempted_blocks=149`, `recovery_succeeded_blocks=149`, `recovery_failed_blocks=0`, `permanently_unrecovered_blocks=4077`.
+  - **Provider Capacity:** `rpc_errors=0`, `rpc_429_errors=0`, `rpc_retries=0`.
+  - **Latencies (`n=200`):** `cpu_route` (`p50=1.07 p95=1.56 p99=1.81 max=2.05ms`), `cpu_prefilter` (`n=204 p50=0.00 p95=0.00 p99=0.00 max=0.01ms`), `rpc_quote` (`p50=1164.15 p90=1319.36 p95=1403.61 p99=1551.03 max=2310.68ms`), `rate_sleep` (`p50=270.37 p90=272.65 p95=273.27 p99=276.15 max=289.01ms`), `sig_q_wait/sim/total_ws = n=0 (UNAVAILABLE)`.
+  - **Candidates, Simulation & Stale Signals:** `raw=4`, `filtered_out=4`, `stale=0`, `sim_total=0`, `sim_ok=0`, `sim_fail=0`.
+  - **Telemetry Channel:** `telem_attempted=1604`, `telem_delivered=1604`, `telem_dropped=0`.
