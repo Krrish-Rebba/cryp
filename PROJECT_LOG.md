@@ -234,6 +234,10 @@
 - **Tax-Efficiency Filter (`crates/simulator/src/lib.rs`, `crates/shared/src/tax.rs`):** Added `evaluate_inr_profitability_for_asset` (supporting both 18-decimal WETH and 6-decimal USDC flash loans) plus optional `MIN_SPREAD_BPS` and `MIN_NET_INR_PER_10K_TURNOVER` filters (default `0.0` in paper mode).
 - Verified `cargo test --workspace --offline` (`2 passed, 0 failed`).
 
+### Step 37: Made GitHub Repository Public
+- Verified git history contains no Alchemy API key (`git log -S "alch_" --oneline` returned 0 matches) and `.env` remains gitignored.
+- Changed `https://github.com/Krrish-Rebba/cryp` visibility to `PUBLIC` via `gh repo edit Krrish-Rebba/cryp --visibility public --accept-visibility-change-consequences` and verified `{"url":"https://github.com/Krrish-Rebba/cryp","visibility":"PUBLIC"}`.
+
 ### Step 33: Latency Optimization (Pruned 30-bps V2/V3(3000) Routes & 2-Probe Coarse Scan)
 - Identified from live run logs that expanding to ~1,230 routes slowed each `Multicall3` scan from ~1.5s to ~6.5s (skipping ~300 blocks per 10 scans).
 - Pruned uncompetitive 30-bps V2/V3(3000)/AerodromeV2 routes on the 4 CL-dominated pairs in `crates/monitor/src/lib.rs`, reduced Stage 1 coarse probes to 2 sizes (`0.10` & `0.50 WETH`, `250` & `1000 USDC`) while letting Stage 2 dynamic sizing refine winning spreads, and tuned `MULTICALL_CHUNK_SIZE = 60`, `MAX_CONCURRENT_MULTICALLS = 6`, `40ms` pacing (~264 routes total).
@@ -255,3 +259,7 @@
 - Reverted `Cargo.toml`, `.env.example`, `contracts/`, `crates/`, and `bot/` back to commit `22399a7` (the exact 10-pair Multicall3 + Aerodrome CL configuration from `block=70787145..70787252`).
 - Updated `.env` to match `22399a7` (`RPC_URL=https://mainnet.base.org`, `WS_URL=`, 10 Base tokens, `LOAN_SIZES_WEI=0.005,0.01,0.05 WETH`, `MIN_NET_PROFIT_INR=1.0`, `DRY_RUN=true`).
 - Verified `cargo test --workspace --offline` (`2 passed, 0 failed`).
+
+### Step 37: Made GitHub Repository Public
+- Verified git history contains no Alchemy API key (`git log -S "alch_" --oneline` returned 0 matches) and `.env` remains gitignored.
+- Changed `https://github.com/Krrish-Rebba/cryp` visibility to `PUBLIC` via `gh repo edit Krrish-Rebba/cryp --visibility public --accept-visibility-change-consequences` and verified `{"url":"https://github.com/Krrish-Rebba/cryp","visibility":"PUBLIC"}`.
