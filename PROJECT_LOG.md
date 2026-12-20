@@ -299,6 +299,9 @@
 - **Fork-Safe Chainlink Freshness (`crates/simulator/src/lib.rs`):** Added fallback to chain latest block timestamp (`eth_getBlockByNumber("latest")`) when wall-clock comparison exceeds 3600s, supporting pinned historical Anvil forks without extra live RPC overhead.
 - **Verification:** `cargo test --workspace --locked --offline` (`6 passed, 0 failed`) and `cargo build --release --workspace --offline` (`20.49s`, exit code `0`).
 
+### Step 46: Pinned `forge-std` & GitHub Actions Versions in CI
+- Pinned `foundry-rs/forge-std@v1.18.0` and explicit action/toolchain versions (`actions/checkout@v4.2.2`, `actions/setup-node@v4.1.0`, `foundry-toolchain@v1.0.2`) in `.github/workflows/ci.yml`.
+
 ### Step 33: Latency Optimization (Pruned 30-bps V2/V3(3000) Routes & 2-Probe Coarse Scan)
 - Identified from live run logs that expanding to ~1,230 routes slowed each `Multicall3` scan from ~1.5s to ~6.5s (skipping ~300 blocks per 10 scans).
 - Pruned uncompetitive 30-bps V2/V3(3000)/AerodromeV2 routes on the 4 CL-dominated pairs in `crates/monitor/src/lib.rs`, reduced Stage 1 coarse probes to 2 sizes (`0.10` & `0.50 WETH`, `250` & `1000 USDC`) while letting Stage 2 dynamic sizing refine winning spreads, and tuned `MULTICALL_CHUNK_SIZE = 60`, `MAX_CONCURRENT_MULTICALLS = 6`, `40ms` pacing (~264 routes total).
@@ -385,3 +388,6 @@
 - **Deploy & Script Defaults (`contracts/script/DeployFlashArbExecutor.s.sol`, `scripts/run_paper_test.ps1`):** Lowered default `sweepThreshold` from `1 ether` to `0.0005 ether` (~₹150, honoring `SWEEP_THRESHOLD_WEI`) and anchored `.env` replacements with `(?m)^CONTRACT_ADDRESS=.*` and `(?m)^RPC_URL=.*`.
 - **Fork-Safe Chainlink Freshness (`crates/simulator/src/lib.rs`):** Added fallback to chain latest block timestamp (`eth_getBlockByNumber("latest")`) when wall-clock comparison exceeds 3600s, supporting pinned historical Anvil forks without extra live RPC overhead.
 - **Verification:** `cargo test --workspace --locked --offline` (`6 passed, 0 failed`) and `cargo build --release --workspace --offline` (`20.49s`, exit code `0`).
+
+### Step 46: Pinned `forge-std` & GitHub Actions Versions in CI
+- Pinned `foundry-rs/forge-std@v1.18.0` and explicit action/toolchain versions (`actions/checkout@v4.2.2`, `actions/setup-node@v4.1.0`, `foundry-toolchain@v1.0.2`) in `.github/workflows/ci.yml`.
