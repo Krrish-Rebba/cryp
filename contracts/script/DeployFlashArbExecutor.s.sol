@@ -18,7 +18,7 @@ contract DeployFlashArbExecutor is Script {
 
     function run() external returns (FlashArbExecutor executor) {
         address savings = vm.envOr("SAVINGS_WALLET", msg.sender);
-        uint256 sweepThreshold = vm.envOr("SWEEP_THRESHOLD_WEI", uint256(1 ether));
+        uint256 sweepThreshold = vm.envOr("SWEEP_THRESHOLD_WEI", uint256(0.0005 ether));
 
         vm.startBroadcast();
         executor = new FlashArbExecutor(BALANCER_VAULT, savings, sweepThreshold);

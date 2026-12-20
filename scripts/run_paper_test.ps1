@@ -14,7 +14,7 @@ $rpc = "http://127.0.0.1:8545"
 $deployerKey = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 $balancerVault = "0xBA12222222228d8Ba445958a75a0704d566BF2C8"
 $savingsWallet = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
-$sweepThreshold = "1000000000000000000"
+$sweepThreshold = if ($env:SWEEP_THRESHOLD_WEI) { $env:SWEEP_THRESHOLD_WEI } else { "500000000000000" } # 0.0005 ETH (~INR 150)
 
 $routers = @(
     "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24", # Uniswap V2
@@ -58,12 +58,12 @@ foreach ($r in $routers) {
 
 # Update CONTRACT_ADDRESS and RPC_URL in .env for Anvil dry-run with real eth_estimateGas
 $envContent = Get-Content "$repoRoot\.env" -Raw
-if ($envContent -match "CONTRACT_ADDRESS=.*") {
-    $envContent = $envContent -replace "CONTRACT_ADDRESS=.*", "CONTRACT_ADDRESS=$contractAddr"
+if ($envContent -match "(?m)^CONTRACT_ADDRESS=.*") {
+    $envContent = $envContent -replace "(?m)^CONTRACT_ADDRESS=.*", "CONTRACT_ADDRESS=$contractAddr"
 } else {
     $envContent += "`nCONTRACT_ADDRESS=$contractAddr`n"
 }
-$envContent = $envContent -replace "RPC_URL=.*", "RPC_URL=$rpc"
+$envContent = $envContent -replace "(?m)^RPC_URL=.*", "RPC_URL=$rpc"
 Set-Content -Path "$repoRoot\.env" -Value $envContent -NoNewline
 
 Write-Host "Starting cryp-arb-bot.exe (DRY_RUN=true with deployed contract revert checks)..."

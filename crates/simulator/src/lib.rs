@@ -160,16 +160,29 @@ pub async fn run_simulator(
                     Ok(round) => {
                         let raw: i128 = round.answer.try_into().unwrap_or(0);
                         let updated_at: u64 = round.updatedAt.try_into().unwrap_or(0);
-                        let now_secs = std::time::SystemTime::now()
+                        let mut ref_secs = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
-                        let is_fresh = updated_at > 0 && now_secs.saturating_sub(updated_at) <= 3600;
+                        let mut is_fresh = updated_at > 0 && ref_secs.saturating_sub(updated_at) <= 3600;
+                        // Fallback for pinned historical Anvil forks: compare against chain latest block timestamp
+                        if !is_fresh && updated_at > 0 {
+                            if let Ok(Some(blk)) = provider
+                                .get_block_by_number(
+                                    alloy::eips::BlockNumberOrTag::Latest,
+                                    alloy::rpc::types::BlockTransactionsKind::Hashes,
+                                )
+                                .await
+                            {
+                                ref_secs = blk.header.timestamp;
+                                is_fresh = ref_secs.saturating_sub(updated_at) <= 3600;
+                            }
+                        }
                         if raw > 0 && is_fresh {
                             let eth_usd = (raw as f64) / 1e8_f64;
                             cached_eth_inr = (signal.block_number, eth_usd * cfg.usd_inr_rate);
                         } else {
-                            warn!(raw, updated_at, now_secs, "Chainlink ETH/USD stale or invalid; skipping");
+                            warn!(raw, updated_at, ref_secs, "Chainlink ETH/USD stale or invalid; skipping");
                             continue;
                         }
                     }
