@@ -12,6 +12,7 @@ dotenvy = "0.15"
 executor = { path = "../crates/executor" }
 monitor = { path = "../crates/monitor" }
 rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1.0"
 shared = { path = "../crates/shared" }
 simulator = { path = "../crates/simulator" }
 tokio = { version = "1", features = ["full"] }
