@@ -486,3 +486,10 @@
 - **Completeness Invariant Alignment:** Updated `compute_completeness_status()` to accept `use_registry_scope: bool` and `registry_attempted_lookups: u64`, enforcing `registry_attempted_lookups > 0 && registry_failed_lookups == 0` whenever `--swap-scope registry` is active so zero attempted lookups cannot produce `completeness_status = COMPLETE`.
 - **Regression Coverage:** Added zero-attempted-lookup assertions in `test_completeness_status_fails_closed_and_category_stats_stay_separate` and `test_registry_discovery_completeness_and_persistence`.
 - **Verification:** `cargo test --workspace --locked --offline` (`21 passed, 0 failed`) and `cargo build --release --workspace --locked --offline` (`14.14s`, exit code `0`).
+
+
+### Step 57: Real-Time Opportunity Detection, Cheap Pre-Filtering, and Non-Blocking Latency Telemetry (`shared`, `monitor`, `simulator`, `bot`)
+- **Stage Latency Instrumentation (`crates/shared/src/types.rs`):** Added `detected_at: Instant`, `ingest_to_detect_us: u64` to `ArbitrageSignal`, and `PipelineTelemetryEvent` (`BlockScanned`, `SignalFilteredOut`, `SignalSimulated`).
+- **Cheap Profitability Pre-Filter (`crates/monitor/src/lib.rs`):** Added `passes_cheap_prefilter()` to drop zero-edge and sub-gas/sub-tax-floor candidates in memory before RPC-heavy simulation (`eth_estimateGas` + L1 oracle + Chainlink), while measuring `scan_us` and WebSocket `ingest_to_detect_us`.
+- **Simulation Latency & Non-Blocking Background Telemetry (`crates/simulator/src/lib.rs`, `bot/src/main.rs`):** Measured `sim_us` and `end_to_end_us` in `simulator` and spawned a detached `LatencyTelemetryAggregator` background worker fed via `try_send` so telemetry never blocks detection, simulation, or execution. Kept `mev_evidence` as an independent research subsystem and kept `DRY_RUN=true` / ₹0 deployed capital.
+- **Verification:** `cargo test --workspace --locked --offline` (`23 passed, 0 failed`: 1 in `main.rs`, 15 in `mev_evidence.rs`, 3 in `monitor`, 3 in `shared`, 1 in `simulator`) and `cargo build --release --workspace --locked --offline` (`36.52s`, exit code `0`).

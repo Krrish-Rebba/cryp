@@ -1,5 +1,6 @@
 use alloy::primitives::{Address, U256};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -37,6 +38,37 @@ pub struct ArbitrageSignal {
     pub direction_label: &'static str,
     pub candidate_loan_wei: u128,
     pub expected_final_wei: u128,
+    pub detected_at: Instant,
+    pub ingest_to_detect_us: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum PipelineTelemetryEvent {
+    BlockScanned {
+        block_number: u64,
+        pairs: usize,
+        scan_us: u64,
+        raw_candidates: usize,
+        prefiltered_candidates: usize,
+        best_spread_bps: f64,
+    },
+    SignalFilteredOut {
+        block_number: u64,
+        symbol: String,
+        gross_wei: u128,
+        min_cost_floor_wei: u128,
+        prefilter_us: u64,
+    },
+    SignalSimulated {
+        block_number: u64,
+        symbol: String,
+        approved: bool,
+        net_inr: f64,
+        ev_inr: f64,
+        ingest_to_detect_us: u64,
+        sim_us: u64,
+        end_to_end_us: u64,
+    },
 }
 
 #[derive(Debug, Clone)]

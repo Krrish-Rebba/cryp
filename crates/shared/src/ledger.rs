@@ -432,6 +432,8 @@ mod tests {
                 direction_label: "V3->AeroCL",
                 candidate_loan_wei: 100_000_000_000_000_000,
                 expected_final_wei: 100_100_000_000_000_000,
+                detected_at: std::time::Instant::now(),
+                ingest_to_detect_us: 0,
             },
             estimated_gas_units: 350_000,
             gas_price_wei: 10_000_000,

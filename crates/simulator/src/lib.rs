@@ -6,8 +6,9 @@ use alloy::sol;
 use anyhow::{Context, Result};
 use shared::config::SystemConfig;
 use shared::tax::{evaluate_inr_profitability, wei_to_eth};
-use shared::types::{ArbitrageSignal, SimulatedTrade, SwapLegSpec};
+use shared::types::{ArbitrageSignal, PipelineTelemetryEvent, SimulatedTrade, SwapLegSpec};
 use std::str::FromStr;
+use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
@@ -88,6 +89,7 @@ pub async fn run_simulator(
     tx: mpsc::Sender<SimulatedTrade>,
     p_success_rx: watch::Receiver<f64>,
     latest_block_rx: watch::Receiver<u64>,
+    telemetry_tx: Option<mpsc::Sender<PipelineTelemetryEvent>>,
 ) -> Result<()> {
     let signer: PrivateKeySigner = cfg.private_key.parse().context("Invalid PRIVATE_KEY")?;
     let wallet = EthereumWallet::from(signer);
@@ -128,6 +130,7 @@ pub async fn run_simulator(
     let mut cached_eth_inr: (u64, f64) = (0, cfg.eth_inr_rate);
 
     while let Some(signal) = rx.recv().await {
+        let sim_started = Instant::now();
         let latest_blk = *latest_block_rx.borrow();
         if latest_blk > signal.block_number.saturating_add(cfg.max_signal_age_blocks) {
             warn!(
@@ -270,7 +273,26 @@ pub async fn run_simulator(
             eval.gas_cost_inr,
         );
 
-        if !eval.meets_target || expected_value_inr <= 0.0 {
+        let sim_us = sim_started.elapsed().as_micros() as u64;
+        let end_to_end_us = signal
+            .ingest_to_detect_us
+            .saturating_add(signal.detected_at.elapsed().as_micros() as u64);
+        let approved = eval.meets_target && expected_value_inr > 0.0;
+
+        if let Some(telem) = &telemetry_tx {
+            let _ = telem.try_send(PipelineTelemetryEvent::SignalSimulated {
+                block_number: signal.block_number,
+                symbol: signal.pair.symbol.clone(),
+                approved,
+                net_inr: eval.true_net_profit_inr,
+                ev_inr: expected_value_inr,
+                ingest_to_detect_us: signal.ingest_to_detect_us,
+                sim_us,
+                end_to_end_us,
+            });
+        }
+
+        if !approved {
             continue;
         }
 
@@ -286,6 +308,9 @@ pub async fn run_simulator(
             net_inr = format!("{:.2}", eval.true_net_profit_inr),
             ev_inr = format!("{expected_value_inr:.2}"),
             p_ok = format!("{p_success:.2}"),
+            ingest_us = signal.ingest_to_detect_us,
+            sim_us,
+            e2e_us = end_to_end_us,
             "Simulator approved trade"
         );
 

@@ -10,7 +10,7 @@ use alloy::transports::Transport;
 use anyhow::{Context, Result};
 use futures::future::join_all;
 use shared::config::SystemConfig;
-use shared::types::{ArbitrageSignal, DexKind, SwapLegSpec, WatchedPair};
+use shared::types::{ArbitrageSignal, DexKind, PipelineTelemetryEvent, SwapLegSpec, WatchedPair};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -201,12 +201,38 @@ struct CandidateRoute {
     loan_wei: u128,
 }
 
+/// Cheap in-memory pre-filter executed before RPC-heavy simulation (`eth_estimateGas` / L1 oracle).
+/// Eliminates zero-edge or sub-gas candidates in <1us without blocking the detection path.
+pub fn passes_cheap_prefilter(
+    loan_wei: u128,
+    expected_final_wei: u128,
+    min_net_profit_inr: f64,
+    eth_inr_rate: f64,
+    min_gas_price_wei_floor: u128,
+) -> (bool, u128, u128) {
+    if expected_final_wei <= loan_wei {
+        return (false, 0, 0);
+    }
+    let gross_wei = expected_final_wei - loan_wei;
+    let l2_floor_wei = 150_000_u128.saturating_mul(min_gas_price_wei_floor);
+    let post_tax_factor = 1.0 / (1.0 - 0.312);
+    let min_gross_eth = if eth_inr_rate > 0.0 {
+        (min_net_profit_inr.max(0.0) * post_tax_factor) / eth_inr_rate
+    } else {
+        0.0
+    };
+    let min_net_floor_wei = (min_gross_eth * 1e18_f64).round() as u128;
+    let min_cost_floor_wei = l2_floor_wei.saturating_add(min_net_floor_wei);
+    (gross_wei >= min_cost_floor_wei, gross_wei, min_cost_floor_wei)
+}
+
 pub async fn run_monitor(
     cfg: SystemConfig,
     watchlist: Vec<WatchedPair>,
     tx: mpsc::Sender<ArbitrageSignal>,
     mut shutdown_rx: watch::Receiver<bool>,
     latest_block_tx: watch::Sender<u64>,
+    telemetry_tx: Option<mpsc::Sender<PipelineTelemetryEvent>>,
 ) -> Result<()> {
     if let Some(ws_url) = &cfg.ws_url {
         let mut consecutive_short_disconnects: u32 = 0;
@@ -215,7 +241,17 @@ pub async fn run_monitor(
                 return Ok(());
             }
             let started = Instant::now();
-            match run_ws_monitor(ws_url, &cfg, &watchlist, &tx, &mut shutdown_rx, &latest_block_tx).await {
+            match run_ws_monitor(
+                ws_url,
+                &cfg,
+                &watchlist,
+                &tx,
+                &mut shutdown_rx,
+                &latest_block_tx,
+                telemetry_tx.as_ref(),
+            )
+            .await
+            {
                 Ok(_) => warn!("Monitor WebSocket stream ended; reconnecting in {}ms", cfg.poll_interval_ms),
                 Err(e) => warn!("Monitor WebSocket disconnected ({e:#}); reconnecting in {}ms", cfg.poll_interval_ms),
             }
@@ -252,7 +288,7 @@ pub async fn run_monitor(
         }
         poll_count += 1;
         let started = Instant::now();
-        match scan_watchlist(&provider, 0, &cfg, &watchlist, &tx).await {
+        match scan_watchlist(&provider, 0, None, &cfg, &watchlist, &tx, telemetry_tx.as_ref()).await {
             Ok((blk, best_spread_bps, best_label)) => {
                 if blk > 0 {
                     let _ = latest_block_tx.send(blk);
@@ -284,6 +320,7 @@ async fn run_ws_monitor(
     tx: &mpsc::Sender<ArbitrageSignal>,
     shutdown_rx: &mut watch::Receiver<bool>,
     latest_block_tx: &watch::Sender<u64>,
+    telemetry_tx: Option<&mpsc::Sender<PipelineTelemetryEvent>>,
 ) -> Result<()> {
     let provider = ProviderBuilder::new()
         .on_ws(WsConnect::new(ws_url))
@@ -323,9 +360,10 @@ async fn run_ws_monitor(
                 if block_num == 0 {
                     continue;
                 }
+                let ingested_at = Instant::now();
                 let _ = latest_block_tx.send(block_num);
                 blocks_seen += 1;
-                match scan_watchlist(&http_provider, block_num, cfg, watchlist, tx).await {
+                match scan_watchlist(&http_provider, block_num, Some(ingested_at), cfg, watchlist, tx, telemetry_tx).await {
                     Ok((blk, best_spread_bps, best_label)) => {
                         if blk > block_num {
                             let _ = latest_block_tx.send(blk);
@@ -399,22 +437,33 @@ where
     T: Transport + Clone,
     P: Provider<T>,
 {
-    scan_watchlist_inner(provider, block_number, Some(BlockId::number(block_number)), cfg, watchlist).await
+    scan_watchlist_inner(
+        provider,
+        block_number,
+        Some(BlockId::number(block_number)),
+        None,
+        cfg,
+        watchlist,
+        None,
+    )
+    .await
 }
 
 async fn scan_watchlist<T, P>(
     provider: &P,
     ws_block_hint: u64,
+    ingested_at: Option<Instant>,
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
     tx: &mpsc::Sender<ArbitrageSignal>,
+    telemetry_tx: Option<&mpsc::Sender<PipelineTelemetryEvent>>,
 ) -> Result<(u64, f64, String)>
 where
     T: Transport + Clone,
     P: Provider<T>,
 {
     let (blk, best_bps, best_label, signals) =
-        scan_watchlist_inner(provider, ws_block_hint, None, cfg, watchlist).await?;
+        scan_watchlist_inner(provider, ws_block_hint, None, ingested_at, cfg, watchlist, telemetry_tx).await?;
     for signal in signals {
         if tx.send(signal).await.is_err() {
             break;
@@ -427,13 +476,16 @@ async fn scan_watchlist_inner<T, P>(
     provider: &P,
     ws_block_hint: u64,
     block_id: Option<BlockId>,
+    ingested_at: Option<Instant>,
     cfg: &SystemConfig,
     watchlist: &[WatchedPair],
+    telemetry_tx: Option<&mpsc::Sender<PipelineTelemetryEvent>>,
 ) -> Result<(u64, f64, String, Vec<ArbitrageSignal>)>
 where
     T: Transport + Clone,
     P: Provider<T>,
 {
+    let scan_started = Instant::now();
     let multicall_addr = Address::from_str(&cfg.multicall3).context("Invalid MULTICALL3")?;
     let v3_quoter = cfg.uniswap_v3_quoter.as_deref().and_then(|s| Address::from_str(s).ok());
     let v3_router = cfg
@@ -640,6 +692,10 @@ where
                 .map(|(best_gain, _)| gain > *best_gain)
                 .unwrap_or(true);
             if replace {
+                let now = Instant::now();
+                let ingest_to_detect_us = ingested_at
+                    .map(|t| now.saturating_duration_since(t).as_micros() as u64)
+                    .unwrap_or(0);
                 let signal = ArbitrageSignal {
                     block_number,
                     pair: rt.pair.clone(),
@@ -648,21 +704,58 @@ where
                     direction_label: rt.dir_label,
                     candidate_loan_wei: rt.loan_wei,
                     expected_final_wei: final_wei,
+                    detected_at: now,
+                    ingest_to_detect_us,
                 };
                 best_per_pair.insert(key, (gain, signal));
             }
         }
     }
 
-    let signals: Vec<ArbitrageSignal> = best_per_pair.into_values().map(|(_, s)| s).collect();
+    let raw_candidates = best_per_pair.len();
+    let mut signals = Vec::with_capacity(raw_candidates);
+    for (_, (_, sig)) in best_per_pair {
+        let pre_started = Instant::now();
+        // Base L2 gas price floor ~0.001 gwei (1_000_000 wei)
+        let (ok, gross_wei, floor_wei) = passes_cheap_prefilter(
+            sig.candidate_loan_wei,
+            sig.expected_final_wei,
+            cfg.min_net_profit_inr,
+            cfg.eth_inr_rate,
+            1_000_000,
+        );
+        if ok {
+            signals.push(sig);
+        } else if let Some(telem) = telemetry_tx {
+            let _ = telem.try_send(PipelineTelemetryEvent::SignalFilteredOut {
+                block_number,
+                symbol: sig.pair.symbol,
+                gross_wei,
+                min_cost_floor_wei: floor_wei,
+                prefilter_us: pre_started.elapsed().as_micros() as u64,
+            });
+        }
+    }
+
+    let final_spread = if best_spread_bps.is_finite() {
+        best_spread_bps
+    } else {
+        0.0
+    };
+    if let Some(telem) = telemetry_tx {
+        let _ = telem.try_send(PipelineTelemetryEvent::BlockScanned {
+            block_number,
+            pairs: watchlist.len(),
+            scan_us: scan_started.elapsed().as_micros() as u64,
+            raw_candidates,
+            prefiltered_candidates: signals.len(),
+            best_spread_bps: final_spread,
+        });
+    }
 
     Ok((
         block_number,
-        if best_spread_bps.is_finite() {
-            best_spread_bps
-        } else {
-            0.0
-        },
+        final_spread,
         best_label,
         signals,
     ))
@@ -723,5 +816,35 @@ mod tests {
             v2_leg.decode_amount_out(&Bytes::from(encoded_v2)),
             Some(U256::from(999_u64))
         );
+    }
+
+    #[test]
+    fn test_cheap_prefilter_eliminates_sub_cost_noise() {
+        // Zero or negative spread -> rejected immediately
+        let (ok, gross, _) = passes_cheap_prefilter(1_000_000, 1_000_000, 0.5, 200_000.0, 1_000_000);
+        assert!(!ok);
+        assert_eq!(gross, 0);
+
+        // Tiny 10_000 wei gain cannot cover 150k gas * 1_000_000 wei/gas + INR 0.50 floor
+        let (ok2, _, floor2) = passes_cheap_prefilter(
+            1_000_000_000_000_000_000,
+            1_000_000_000_000_010_000,
+            0.5,
+            200_000.0,
+            1_000_000,
+        );
+        assert!(!ok2);
+        assert!(floor2 > 10_000);
+
+        // Substantial 0.01 ETH gain easily passes cheap pre-filter to reach simulator
+        let (ok3, gross3, floor3) = passes_cheap_prefilter(
+            1_000_000_000_000_000_000,
+            1_010_000_000_000_000_000,
+            0.5,
+            200_000.0,
+            1_000_000,
+        );
+        assert!(ok3);
+        assert!(gross3 > floor3);
     }
 }
