@@ -604,3 +604,17 @@
   - **Stage Latencies (`n=400`):** `cpu_route` (`p50=0.82ms`), `rpc_quote` (`p50=1033.71 p95=1299.62 p99=1400.98ms`), `leg1_wall` (`p50=1152.23ms`), `leg2_wall` (`p50=3035.42ms`), `scan_wall` (`p50=4318.81 p95=6225.47 p99=6861.68ms`), `rt_sem_wait` (`n=200 p50=5799.14 p95=11043.47ms`), `rec_sem_wait` (`n=200 p50=5704.98 p95=10027.14ms`).
   - **Quote Coverage:** `leg1_calls_total=132000`, `leg1_calls_ok=81196` (61.51%), `leg2_calls_total=383988`, `leg2_calls_ok=280788` (73.12%), `usable_routes=280788` (~702 usable routes/exact block).
   - **Candidates & Signal Queue:** `raw=42` (vs 4 in Phase 0.6.2), `prefiltered=0`, `filtered_out=42`, `stale=0`, `sim_total=0`, `sig_q_max=0`, `sig_backpressure=0`, `sig_send_fail=0`.
+
+
+### Step 68: Phase 0.6.5 — Priority-Aware Scheduler, Leg 2 Pruning/Dedup, Candidate Rejection Breakdown & Shadow Run (`2359322`)
+- **CI on `2359322`:** GitHub Actions run `50751102411` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50751102411`) completed with `conclusion=success`.
+- **Implementation (`crates/monitor/src/lib.rs`, `bot/src/main.rs`):**
+  - Added `RpcPriority::{Realtime, Recovery}` to `GlobalRpcScheduler` (`max_rec_concurrent = 1`, realtime-preemption via `rt_waiting` + `Notify` + RAII drop guards), preserving global concurrency (`4`) and global request-start pacing (`120ms`).
+  - Filtered `Address::ZERO` V2 routers in `build_candidate_routes` and added `deduplicate_leg2_calls` by `(target, call_data)`.
+  - Aggregated `SignalFilteredOut` breakdown (`filter_reasons`, `filter_by_symbol`, `filter_max_gross_wei`, `filter_floor_ratio_bps`) and logged `ws_rx_to_consume` and `consume_to_scan`.
+  - **Tests:** `cargo test --workspace --locked --offline` (`41 passed, 0 failed`); `cargo build --release --workspace --locked --offline` (`43.91s`, exit code `0`).
+- **Controlled 15-Minute Shadow Run (`2026-12-21T07:25:49Z` to `07:41:08Z`, `DRY_RUN=true`, ₹0 Capital, `MULTICALL_PACE_MS=120`, `MULTICALL_MAX_CONCURRENT=4`):**
+  - **Realtime Priority Effect:** `realtime_blocks=263` (vs `200` in Phase 0.6.4, **+31.5%**), `recovered_blocks=97`, `exact_scans_ok=360`, `overflow_dropped_headers=0`, `scan_failures=0`. `rt_sem_wait p50=3170.51ms` (down from `5799.14ms`, **-45.3%**), `rec_sem_wait p50=33114.18ms`.
+  - **Latency:** `ws_rx_to_consume p50=93.63ms`, `consume_to_scan p50=0.04ms`, `leg1_wall p50=994.04ms`, `leg2_wall p50=2354.32ms` (down from `3035.42ms`, **-22.4%**), `scan_wall p50=3323.52ms` (down from `4318.81ms`, **-23.1%**), `req_interval p50=127.60ms`.
+  - **Resilience:** Handled a transient WS disconnect/reconnect at `07:37:02Z` (`rpc_errors=8`, `rpc_retries=8`, `rpc_429_errors=0`, `recovery_failed=0`).
+  - **Candidate Rejection Breakdown:** `raw=8`, `prefiltered=0`, `filtered_out=8`, `filter_reasons={"BELOW_LOWER_BOUND_FLOOR": 8}`, `filter_by_symbol={"CFG_6": 8}`, `filter_max_gross_wei=647644184761` (~₹0.19 gross), `filter_floor_ratio_bps` (`p50=1092`, `max=1309` — at most 13.09% of the lower-bound cost floor).
