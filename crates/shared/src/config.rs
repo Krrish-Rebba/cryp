@@ -98,75 +98,121 @@ impl fmt::Debug for SystemConfig {
     }
 }
 
+/// Strictly parses a boolean environment value: accepts only `"true"` or `"false"`
+/// (case-insensitive after trimming whitespace). Rejects empty strings, typos (`"treu"`),
+/// `"1"`, `"0"`, `"yes"`, etc.
+pub fn parse_strict_bool(var_name: &str, raw: &str) -> Result<bool> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if trimmed.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        bail!(
+            "Invalid boolean for {var_name}: expected 'true' or 'false', got {:?}",
+            raw
+        );
+    }
+}
+
+/// Strictly parses comma-separated `LOAN_SIZES_WEI` values.
+/// Rejects empty strings, empty entries (`"100,,200"`), non-`u128` entries, and zero values,
+/// reporting the offending entry index on failure.
+pub fn parse_loan_sizes_wei(raw: &str) -> Result<Vec<u128>> {
+    if raw.trim().is_empty() {
+        bail!("LOAN_SIZES_WEI cannot be empty when set");
+    }
+    let mut out = Vec::new();
+    for (idx, part) in raw.split(',').enumerate() {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            bail!("Invalid LOAN_SIZES_WEI entry at index {idx}: empty entry");
+        }
+        let val = trimmed
+            .parse::<u128>()
+            .with_context(|| format!("Invalid LOAN_SIZES_WEI entry at index {idx}"))?;
+        if val == 0 {
+            bail!("Invalid LOAN_SIZES_WEI entry at index {idx}: must be > 0");
+        }
+        out.push(val);
+    }
+    Ok(out)
+}
+
 impl SystemConfig {
     pub fn from_env() -> Result<Self> {
         dotenvy::dotenv().ok();
+        Self::from_env_with_lookup(|k| env::var(k))
+    }
 
-        let target_tokens = match env::var("TARGET_TOKENS") {
+    pub fn from_env_with_lookup<F>(lookup: F) -> Result<Self>
+    where
+        F: Fn(&str) -> std::result::Result<String, env::VarError>,
+    {
+        let get_opt = |key: &str| -> Option<String> {
+            lookup(key)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let get_or = |key: &str, default: &str| -> String {
+            match lookup(key) {
+                Ok(v) => v,
+                Err(_) => default.to_string(),
+            }
+        };
+        let req = |key: &str| -> Result<String> {
+            lookup(key).with_context(|| format!("Missing required environment variable: {key}"))
+        };
+
+        let target_tokens = match lookup("TARGET_TOKENS") {
             Ok(list) if !list.trim().is_empty() => list
                 .split(',')
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
-            _ => vec![required_env("TARGET_TOKEN")?],
+            _ => vec![req("TARGET_TOKEN")?],
         };
 
-        let loan_sizes_wei = match env::var("LOAN_SIZES_WEI") {
-            Ok(list) if !list.trim().is_empty() => list
-                .split(',')
-                .filter_map(|s| s.trim().parse::<u128>().ok())
-                .collect(),
-            _ => vec![env_or("LOAN_AMOUNT_WEI", "1000000000000000000")
-                .parse()
-                .context("Invalid LOAN_AMOUNT_WEI")?],
+        let loan_sizes_wei = match lookup("LOAN_SIZES_WEI") {
+            Ok(list) => parse_loan_sizes_wei(&list)?,
+            Err(_) => {
+                let single: u128 = get_or("LOAN_AMOUNT_WEI", "1000000000000000000")
+                    .trim()
+                    .parse()
+                    .context("Invalid LOAN_AMOUNT_WEI")?;
+                if single == 0 {
+                    bail!("LOAN_AMOUNT_WEI must be > 0");
+                }
+                vec![single]
+            }
         };
 
-        let ws_url = env::var("WS_URL")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let ws_url = get_opt("WS_URL");
+        let uniswap_v3_quoter = get_opt("UNISWAP_V3_QUOTER");
+        let uniswap_v3_router = get_opt("UNISWAP_V3_ROUTER");
+        let aerodrome_router = get_opt("AERODROME_ROUTER");
+        let aerodrome_factory = get_opt("AERODROME_FACTORY");
+        let aero_cl_quoter = get_opt("AERO_CL_QUOTER");
+        let aero_cl_router = get_opt("AERO_CL_ROUTER");
 
-        let uniswap_v3_quoter = env::var("UNISWAP_V3_QUOTER")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let uniswap_v3_router = env::var("UNISWAP_V3_ROUTER")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let aerodrome_router = env::var("AERODROME_ROUTER")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let aerodrome_factory = env::var("AERODROME_FACTORY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let aero_cl_quoter = env::var("AERO_CL_QUOTER")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let aero_cl_router = env::var("AERO_CL_ROUTER")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let dry_run = env_or("DRY_RUN", "true").eq_ignore_ascii_case("true");
-        let research_mode = env_or("RESEARCH_MODE", if dry_run { "true" } else { "false" })
-            .eq_ignore_ascii_case("true");
+        let dry_run = match lookup("DRY_RUN") {
+            Ok(v) => parse_strict_bool("DRY_RUN", &v)?,
+            Err(_) => true,
+        };
+        let research_mode = match lookup("RESEARCH_MODE") {
+            Ok(v) => parse_strict_bool("RESEARCH_MODE", &v)?,
+            Err(_) => dry_run,
+        };
         if research_mode && !dry_run {
             bail!("Refusing to start: RESEARCH_MODE=true prohibits live execution (DRY_RUN=false)");
         }
-        let private_key = env::var("PRIVATE_KEY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| ANVIL_DEFAULT_KEY_0.to_string());
+        let enable_factory_scan = match lookup("ENABLE_FACTORY_SCAN") {
+            Ok(v) => parse_strict_bool("ENABLE_FACTORY_SCAN", &v)?,
+            Err(_) => false,
+        };
+
+        let private_key = get_opt("PRIVATE_KEY").unwrap_or_else(|| ANVIL_DEFAULT_KEY_0.to_string());
 
         if !dry_run && private_key.eq_ignore_ascii_case(ANVIL_DEFAULT_KEY_0) {
             bail!(
@@ -174,25 +220,22 @@ impl SystemConfig {
             );
         }
 
-        let chainlink_eth_usd = env::var("CHAINLINK_ETH_USD")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let chainlink_eth_usd = get_opt("CHAINLINK_ETH_USD");
 
         let cfg = Self {
-            rpc_url: required_env("RPC_URL")?,
+            rpc_url: req("RPC_URL")?,
             ws_url,
             private_key,
-            contract_address: required_env("CONTRACT_ADDRESS")?,
-            balancer_vault: env_or(
+            contract_address: req("CONTRACT_ADDRESS")?,
+            balancer_vault: get_or(
                 "BALANCER_VAULT",
                 "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
             ),
-            multicall3: env_or(
+            multicall3: get_or(
                 "MULTICALL3",
                 "0xcA11bde05977b3631167028862bE2a173976CA11",
             ),
-            gas_price_oracle: env_or(
+            gas_price_oracle: get_or(
                 "GAS_PRICE_ORACLE",
                 "0x420000000000000000000000000000000000000F",
             ),
@@ -202,63 +245,62 @@ impl SystemConfig {
             aerodrome_factory,
             aero_cl_quoter,
             aero_cl_router,
-            enable_factory_scan: env_or("ENABLE_FACTORY_SCAN", "false").eq_ignore_ascii_case("true"),
-            router_a: required_env("ROUTER_A")?,
-            router_b: required_env("ROUTER_B")?,
-            factory_a: env_or(
+            enable_factory_scan,
+            router_a: req("ROUTER_A")?,
+            router_b: req("ROUTER_B")?,
+            factory_a: get_or(
                 "FACTORY_A",
                 "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6",
             ),
-            factory_b: env_or(
+            factory_b: get_or(
                 "FACTORY_B",
                 "0xFDa619b6d20975be80A10332cD39b9a4b0FAa8BB",
             ),
-            weth_address: required_env("WETH_ADDRESS")?,
+            weth_address: req("WETH_ADDRESS")?,
             target_tokens,
             loan_sizes_wei,
-            flash_loan_fee_bps: env_or("FLASH_LOAN_FEE_BPS", "0")
+            flash_loan_fee_bps: get_or("FLASH_LOAN_FEE_BPS", "0")
                 .parse()
                 .context("Invalid FLASH_LOAN_FEE_BPS")?,
-            dex_fee_bps: env_or("DEX_FEE_BPS", "60")
+            dex_fee_bps: get_or("DEX_FEE_BPS", "60")
                 .parse()
                 .context("Invalid DEX_FEE_BPS")?,
-            poll_interval_ms: env_or("POLL_INTERVAL_MS", "3000")
+            poll_interval_ms: get_or("POLL_INTERVAL_MS", "3000")
                 .parse()
                 .context("Invalid POLL_INTERVAL_MS")?,
-            multicall_pace_ms: env_or("MULTICALL_PACE_MS", "120")
+            multicall_pace_ms: get_or("MULTICALL_PACE_MS", "120")
                 .parse()
                 .context("Invalid MULTICALL_PACE_MS")?,
-            multicall_max_concurrent: env_or("MULTICALL_MAX_CONCURRENT", "4")
+            multicall_max_concurrent: get_or("MULTICALL_MAX_CONCURRENT", "4")
                 .parse::<usize>()
-                .context("Invalid MULTICALL_MAX_CONCURRENT")?
-                .max(1),
-            eth_inr_rate: env_or("ETH_INR_RATE", "300000.0")
+                .context("Invalid MULTICALL_MAX_CONCURRENT")?,
+            eth_inr_rate: get_or("ETH_INR_RATE", "300000.0")
                 .parse()
                 .context("Invalid ETH_INR_RATE")?,
-            usd_inr_rate: env_or("USD_INR_RATE", "85.0")
+            usd_inr_rate: get_or("USD_INR_RATE", "85.0")
                 .parse()
                 .context("Invalid USD_INR_RATE")?,
             chainlink_eth_usd,
-            min_net_profit_inr: env_or("MIN_NET_PROFIT_INR", "1.0")
+            min_net_profit_inr: get_or("MIN_NET_PROFIT_INR", "1.0")
                 .parse()
                 .context("Invalid MIN_NET_PROFIT_INR")?,
-            max_gas_gwei: env_or("MAX_GAS_GWEI", "0.5")
+            max_gas_gwei: get_or("MAX_GAS_GWEI", "0.5")
                 .parse()
                 .context("Invalid MAX_GAS_GWEI")?,
-            max_daily_reverts: env_or("MAX_DAILY_REVERTS", "3")
+            max_daily_reverts: get_or("MAX_DAILY_REVERTS", "3")
                 .parse()
                 .context("Invalid MAX_DAILY_REVERTS")?,
-            max_signal_age_blocks: env_or("MAX_SIGNAL_AGE_BLOCKS", "2")
+            max_signal_age_blocks: get_or("MAX_SIGNAL_AGE_BLOCKS", "2")
                 .parse()
                 .context("Invalid MAX_SIGNAL_AGE_BLOCKS")?,
-            prior_win_rate: env_or("PRIOR_WIN_RATE", "0.05")
+            prior_win_rate: get_or("PRIOR_WIN_RATE", "0.05")
                 .parse()
                 .context("Invalid PRIOR_WIN_RATE")?,
-            scale_out_target_inr: env_or("SCALE_OUT_TARGET_INR", "1500.0")
+            scale_out_target_inr: get_or("SCALE_OUT_TARGET_INR", "1500.0")
                 .parse()
                 .context("Invalid SCALE_OUT_TARGET_INR")?,
-            tax_db_path: env_or("TAX_DB_PATH", "trades.db"),
-            tax_csv_path: env_or("TAX_CSV_PATH", "trades_vda.csv"),
+            tax_db_path: get_or("TAX_DB_PATH", "trades.db"),
+            tax_csv_path: get_or("TAX_CSV_PATH", "trades_vda.csv"),
             dry_run,
             research_mode,
         };
@@ -319,6 +361,20 @@ impl SystemConfig {
         if self.flash_loan_fee_bps > 10_000 {
             bail!("FLASH_LOAN_FEE_BPS={} exceeds 10,000 bps", self.flash_loan_fee_bps);
         }
+        if self.dex_fee_bps > 10_000 {
+            bail!("DEX_FEE_BPS={} exceeds 10,000 bps (100%)", self.dex_fee_bps);
+        }
+        if self.poll_interval_ms == 0 {
+            bail!("POLL_INTERVAL_MS must be >= 1 ms");
+        }
+        // MULTICALL_PACE_MS == 0 is explicitly permitted for uncapped local/dedicated RPCs;
+        // rate-limited public/free-tier RPCs should set a positive pace (default 120 ms).
+        if self.multicall_max_concurrent == 0 {
+            bail!("MULTICALL_MAX_CONCURRENT must be >= 1 (zero is not permitted)");
+        }
+        if !self.scale_out_target_inr.is_finite() || self.scale_out_target_inr <= 0.0 {
+            bail!("SCALE_OUT_TARGET_INR must be finite and > 0");
+        }
         if !self.eth_inr_rate.is_finite() || self.eth_inr_rate <= 0.0 {
             bail!("ETH_INR_RATE must be finite and > 0");
         }
@@ -350,14 +406,6 @@ impl SystemConfig {
         }
         Ok(())
     }
-}
-
-fn required_env(key: &str) -> Result<String> {
-    env::var(key).with_context(|| format!("Missing required environment variable: {key}"))
-}
-
-fn env_or(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
 #[cfg(test)]
@@ -465,5 +513,96 @@ mod tests {
         live_zero.research_mode = false;
         live_zero.dry_run = false;
         assert!(live_zero.validate().is_err());
+
+        // Numeric bounds: DEX_FEE_BPS, POLL_INTERVAL_MS, MULTICALL_MAX_CONCURRENT, SCALE_OUT_TARGET_INR
+        let mut bad_dex = base.clone();
+        bad_dex.dex_fee_bps = 10_001;
+        assert!(bad_dex.validate().is_err());
+
+        let mut bad_poll = base.clone();
+        bad_poll.poll_interval_ms = 0;
+        assert!(bad_poll.validate().is_err());
+
+        let mut bad_conc = base.clone();
+        bad_conc.multicall_max_concurrent = 0;
+        assert!(bad_conc.validate().is_err());
+
+        let mut bad_scale = base.clone();
+        bad_scale.scale_out_target_inr = 0.0;
+        assert!(bad_scale.validate().is_err());
+
+        // MULTICALL_PACE_MS=0 is explicitly permitted
+        let mut zero_pace = base.clone();
+        zero_pace.multicall_pace_ms = 0;
+        assert!(zero_pace.validate().is_ok());
+    }
+
+    #[test]
+    fn test_strict_boolean_parsing_and_loan_sizes() {
+        for ok in ["true", "false", "TRUE", "False", " true ", " FALSE "] {
+            assert!(parse_strict_bool("DRY_RUN", ok).is_ok(), "expected Ok for {ok:?}");
+        }
+        for bad in ["", "   ", "treu", "yes", "1", "0", "on", "nope"] {
+            assert!(parse_strict_bool("DRY_RUN", bad).is_err(), "expected Err for {bad:?}");
+        }
+
+        // Valid multi-entry loan sizes
+        assert_eq!(parse_loan_sizes_wei("100, 200,300").unwrap(), vec![100, 200, 300]);
+        // Invalid middle entry -> error mentions index 1
+        let err_mid = parse_loan_sizes_wei("100,INVALID,200").unwrap_err().to_string();
+        assert!(err_mid.contains("index 1"), "got: {err_mid}");
+        // Empty entry, empty list, negative, overflow, zero
+        assert!(parse_loan_sizes_wei("100,,200").is_err());
+        assert!(parse_loan_sizes_wei("").is_err());
+        assert!(parse_loan_sizes_wei("-5").is_err());
+        assert!(parse_loan_sizes_wei("999999999999999999999999999999999999999999").is_err());
+        assert!(parse_loan_sizes_wei("100,0,200").is_err());
+    }
+
+    #[test]
+    fn test_from_env_fail_closed_on_malformed_booleans_and_loan_sizes() {
+        use std::collections::HashMap;
+
+        let base_map = || -> HashMap<&'static str, &'static str> {
+            HashMap::from([
+                ("RPC_URL", "https://mainnet.base.org"),
+                ("CONTRACT_ADDRESS", "0x1111111111111111111111111111111111111111"),
+                ("ROUTER_A", "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24"),
+                ("ROUTER_B", "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43"),
+                ("WETH_ADDRESS", "0x4200000000000000000000000000000000000006"),
+                ("TARGET_TOKEN", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+                ("PRIVATE_KEY", "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            ])
+        };
+        let lookup_of = |m: HashMap<&'static str, &'static str>| {
+            move |k: &str| m.get(k).map(|v| (*v).to_string()).ok_or(env::VarError::NotPresent)
+        };
+
+        // 1. DRY_RUN=treu with valid key MUST fail startup (never silently enter live mode!)
+        let mut m1 = base_map();
+        m1.insert("DRY_RUN", "treu");
+        assert!(SystemConfig::from_env_with_lookup(lookup_of(m1)).is_err());
+
+        // 2. DRY_RUN=false with invalid RESEARCH_MODE MUST fail startup
+        let mut m2 = base_map();
+        m2.insert("DRY_RUN", "false");
+        m2.insert("RESEARCH_MODE", "maybe");
+        assert!(SystemConfig::from_env_with_lookup(lookup_of(m2)).is_err());
+
+        // 3. Invalid ENABLE_FACTORY_SCAN MUST fail startup
+        let mut m3 = base_map();
+        m3.insert("ENABLE_FACTORY_SCAN", "yes");
+        assert!(SystemConfig::from_env_with_lookup(lookup_of(m3)).is_err());
+
+        // 4. Malformed LOAN_SIZES_WEI MUST fail startup
+        let mut m4 = base_map();
+        m4.insert("LOAN_SIZES_WEI", "1000000000000000,INVALID,2000000000000000");
+        assert!(SystemConfig::from_env_with_lookup(lookup_of(m4)).is_err());
+
+        // 5. Valid dry_run/research config succeeds with defaults
+        let cfg = SystemConfig::from_env_with_lookup(lookup_of(base_map())).unwrap();
+        assert!(cfg.dry_run);
+        assert!(cfg.research_mode);
+        assert!(!cfg.enable_factory_scan);
     }
 }
