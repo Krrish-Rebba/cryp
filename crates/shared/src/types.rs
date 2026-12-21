@@ -125,6 +125,9 @@ pub enum PipelineTelemetryEvent {
     SignalFilteredOut {
         block_number: u64,
         symbol: String,
+        direction_label: &'static str,
+        loan_wei: u128,
+        expected_final_wei: u128,
         reason: &'static str,
         gross_wei: u128,
         min_cost_floor_wei: u128,

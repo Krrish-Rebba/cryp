@@ -1787,6 +1787,9 @@ where
             emit_telemetry(telemetry, PipelineTelemetryEvent::SignalFilteredOut {
                 block_number,
                 symbol: sig.pair.symbol,
+                direction_label: sig.direction_label,
+                loan_wei: sig.candidate_loan_wei,
+                expected_final_wei: sig.expected_final_wei,
                 reason: dec.reason,
                 gross_wei: dec.gross_wei,
                 min_cost_floor_wei: dec.min_cost_floor_wei,

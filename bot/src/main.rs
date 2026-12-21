@@ -1,7 +1,7 @@
-use alloy::primitives::Address;
-use alloy::providers::ProviderBuilder;
+use alloy::primitives::{Address, U256};
+use alloy::providers::{Provider, ProviderBuilder};
 use alloy::sol;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use shared::config::SystemConfig;
 use shared::ledger::VirtualLedger;
 use shared::types::{
@@ -13,6 +13,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
+
+const BASE_MAINNET_CHAIN_ID: u64 = 8453;
+const BALANCER_PCT_PER_BPS: u128 = 100_000_000_000_000; // 1e14 in 1e18 fixed-point = 1 bps
 
 sol! {
     #[sol(rpc)]
@@ -26,58 +29,195 @@ sol! {
     }
 }
 
-async fn verify_balancer_flash_loan_fee(cfg: &SystemConfig) {
-    let Ok(url) = cfg.rpc_url.parse() else {
-        return;
+fn validate_balancer_fee_state(
+    chain_id: u64,
+    fee_pct_1e18: U256,
+    configured_flash_fee_bps: u128,
+    dry_run: bool,
+) -> Result<()> {
+    if chain_id != BASE_MAINNET_CHAIN_ID {
+        let msg = format!(
+            "RPC chain ID mismatch during Balancer fee check: expected Base Mainnet ({BASE_MAINNET_CHAIN_ID}), got {chain_id}"
+        );
+        if dry_run {
+            warn!("{msg} (continuing because DRY_RUN=true)");
+            return Ok(());
+        } else {
+            anyhow::bail!(msg);
+        }
+    }
+
+    // Compare full U256 precision (no truncation of fractional bps < 1 bps)
+    let expected_pct_1e18 = U256::from(configured_flash_fee_bps) * U256::from(BALANCER_PCT_PER_BPS);
+    if fee_pct_1e18 != expected_pct_1e18 {
+        let msg = format!(
+            "On-chain Balancer flash loan fee ({fee_pct_1e18} in 1e18 fixed-point) mismatches configured FLASH_LOAN_FEE_BPS={configured_flash_fee_bps} (expected {expected_pct_1e18})"
+        );
+        if dry_run {
+            warn!("{msg} (continuing because DRY_RUN=true)");
+            return Ok(());
+        } else {
+            anyhow::bail!(msg);
+        }
+    }
+
+    Ok(())
+}
+
+async fn verify_balancer_flash_loan_fee(cfg: &SystemConfig) -> Result<()> {
+    let url = match cfg.rpc_url.parse().context("Invalid RPC_URL during Balancer fee check") {
+        Ok(u) => u,
+        Err(e) => {
+            if cfg.dry_run {
+                warn!("{e:#}");
+                return Ok(());
+            }
+            return Err(e);
+        }
     };
-    let Ok(vault_addr) = Address::from_str(&cfg.balancer_vault) else {
-        return;
+    let vault_addr = match Address::from_str(&cfg.balancer_vault) {
+        Ok(a) => a,
+        Err(e) => {
+            if cfg.dry_run {
+                warn!("Invalid BALANCER_VAULT during fee check: {e:#}");
+                return Ok(());
+            }
+            return Err(e.into());
+        }
     };
     let provider = ProviderBuilder::new().on_http(url);
-    let vault = IBalancerVaultFee::new(vault_addr, &provider);
-    match vault.getProtocolFeesCollector().call().await {
-        Ok(col_ret) => {
-            let collector = col_ret._0;
-            let pfc = IProtocolFeesCollector::new(collector, &provider);
-            match pfc.getFlashLoanFeePercentage().call().await {
-                Ok(fee_ret) => {
-                    let fee_pct_1e18 = fee_ret._0;
-                    // 1e18 = 100% = 10_000 bps -> bps = fee_pct_1e18 / 1e14
-                    let onchain_bps: u128 = (fee_pct_1e18 / alloy::primitives::U256::from(100_000_000_000_000_u128))
-                        .try_into()
-                        .unwrap_or(u128::MAX);
-                    info!(
-                        balancer_vault = %vault_addr,
-                        fee_collector = %collector,
-                        fee_pct_1e18 = %fee_pct_1e18,
-                        onchain_flash_fee_bps = onchain_bps,
-                        configured_flash_fee_bps = cfg.flash_loan_fee_bps,
-                        "Verified on-chain Balancer Vault flash loan fee"
-                    );
-                    if onchain_bps != cfg.flash_loan_fee_bps {
-                        warn!(
-                            onchain_flash_fee_bps = onchain_bps,
-                            configured_flash_fee_bps = cfg.flash_loan_fee_bps,
-                            "Configured FLASH_LOAN_FEE_BPS differs from on-chain Balancer fee"
-                        );
-                    }
-                }
-                Err(e) => warn!("Failed to read Balancer getFlashLoanFeePercentage: {e:#}"),
+    let chain_id = match provider.get_chain_id().await {
+        Ok(id) => id,
+        Err(e) => {
+            if cfg.dry_run {
+                warn!("Failed to read eth_chainId during Balancer fee check: {e:#}");
+                return Ok(());
             }
+            return Err(e.into());
         }
-        Err(e) => warn!("Failed to read Balancer getProtocolFeesCollector: {e:#}"),
+    };
+    if chain_id != BASE_MAINNET_CHAIN_ID {
+        return validate_balancer_fee_state(chain_id, U256::ZERO, cfg.flash_loan_fee_bps, cfg.dry_run);
     }
+
+    let vault = IBalancerVaultFee::new(vault_addr, &provider);
+    let collector = match vault.getProtocolFeesCollector().call().await {
+        Ok(col_ret) => col_ret._0,
+        Err(e) => {
+            if cfg.dry_run {
+                warn!("Failed to read Balancer getProtocolFeesCollector: {e:#}");
+                return Ok(());
+            }
+            return Err(e.into());
+        }
+    };
+    let pfc = IProtocolFeesCollector::new(collector, &provider);
+    let fee_pct_1e18 = match pfc.getFlashLoanFeePercentage().call().await {
+        Ok(fee_ret) => fee_ret._0,
+        Err(e) => {
+            if cfg.dry_run {
+                warn!("Failed to read Balancer getFlashLoanFeePercentage: {e:#}");
+                return Ok(());
+            }
+            return Err(e.into());
+        }
+    };
+
+    info!(
+        chain_id,
+        balancer_vault = %vault_addr,
+        fee_collector = %collector,
+        fee_pct_1e18 = %fee_pct_1e18,
+        expected_fee_pct_1e18 = %(U256::from(cfg.flash_loan_fee_bps) * U256::from(BALANCER_PCT_PER_BPS)),
+        configured_flash_fee_bps = cfg.flash_loan_fee_bps,
+        "Verified on-chain Balancer Vault flash loan fee"
+    );
+    validate_balancer_fee_state(chain_id, fee_pct_1e18, cfg.flash_loan_fee_bps, cfg.dry_run)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FilteredCandidateRecord {
     block_number: u64,
     symbol: String,
+    direction_label: &'static str,
+    loan_wei: u128,
+    expected_final_wei: u128,
     reason: &'static str,
     gross_wei: u128,
     min_cost_floor_wei: u128,
     ratio_bps: u64,
     prefilter_us: u64,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+struct CandidateReplayResult {
+    block_number: u64,
+    symbol: String,
+    direction_label: &'static str,
+    gross_inr: f64,
+    l2_gas_inr: Option<f64>,
+    l1_fee_inr: Option<f64>,
+    flash_fee_inr: f64,
+    tax_inr: f64,
+    net_inr: Option<f64>,
+    meets_target: Option<bool>,
+    missing_data: bool,
+}
+
+#[cfg(test)]
+fn replay_candidate_through_cost_model(
+    rec: &FilteredCandidateRecord,
+    l2_gas_wei: Option<u128>,
+    l1_fee_wei: Option<u128>,
+    flash_loan_fee_bps: u128,
+    eth_inr_rate: f64,
+    min_net_profit_inr: f64,
+) -> CandidateReplayResult {
+    let gross_inr = (rec.gross_wei as f64 / 1e18_f64) * eth_inr_rate;
+    let flash_wei = (rec.loan_wei * flash_loan_fee_bps) / 10_000;
+    let flash_fee_inr = (flash_wei as f64 / 1e18_f64) * eth_inr_rate;
+    match (l2_gas_wei, l1_fee_wei) {
+        (Some(l2), Some(l1)) => {
+            let total_gas = l2.saturating_add(l1);
+            let eval = shared::tax::evaluate_inr_profitability(
+                rec.loan_wei,
+                rec.expected_final_wei,
+                flash_loan_fee_bps,
+                true,
+                0,
+                total_gas,
+                eth_inr_rate,
+                min_net_profit_inr,
+            );
+            CandidateReplayResult {
+                block_number: rec.block_number,
+                symbol: rec.symbol.clone(),
+                direction_label: rec.direction_label,
+                gross_inr: eval.gross_gain_inr,
+                l2_gas_inr: Some((l2 as f64 / 1e18_f64) * eth_inr_rate),
+                l1_fee_inr: Some((l1 as f64 / 1e18_f64) * eth_inr_rate),
+                flash_fee_inr: eval.flash_loan_fee_inr,
+                tax_inr: eval.tax_liability_inr,
+                net_inr: Some(eval.true_net_profit_inr),
+                meets_target: Some(eval.meets_target),
+                missing_data: false,
+            }
+        }
+        (l2_opt, l1_opt) => CandidateReplayResult {
+            block_number: rec.block_number,
+            symbol: rec.symbol.clone(),
+            direction_label: rec.direction_label,
+            gross_inr,
+            l2_gas_inr: l2_opt.map(|v| (v as f64 / 1e18_f64) * eth_inr_rate),
+            l1_fee_inr: l1_opt.map(|v| (v as f64 / 1e18_f64) * eth_inr_rate),
+            flash_fee_inr,
+            tax_inr: 0.0,
+            net_inr: None,
+            meets_target: None,
+            missing_data: true,
+        },
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +232,7 @@ struct PercentileStats {
 
 #[derive(Default)]
 struct LatencyTelemetryAggregator {
+    retain_cap_override: Option<usize>,
     blocks_scanned_realtime: u64,
     blocks_scanned_recovery: u64,
     exact_block_scans_ok: u64,
@@ -163,6 +304,7 @@ struct LatencyTelemetryAggregator {
 
 impl LatencyTelemetryAggregator {
     fn record(&mut self, ev: PipelineTelemetryEvent) -> bool {
+        let cap = self.retain_cap();
         match ev {
             PipelineTelemetryEvent::BlockScanned {
                 block_number,
@@ -200,7 +342,7 @@ impl LatencyTelemetryAggregator {
                 match scan_mode {
                     ScanMode::ExactBlock => {
                         self.exact_block_scans_ok += 1;
-                        if Self::insert_bounded(&mut self.unique_exact_blocks_ok, block_number) {
+                        if Self::insert_bounded_cap(&mut self.unique_exact_blocks_ok, block_number, cap) {
                             self.unique_exact_blocks_ok_total += 1;
                         }
                         self.recovery_queue_dropped_blocks.remove(&block_number);
@@ -266,7 +408,7 @@ impl LatencyTelemetryAggregator {
                             if !self.unique_exact_blocks_ok.contains(&blk)
                                 && !self.recovery_succeeded_blocks.contains(&blk)
                             {
-                                Self::insert_bounded(&mut self.permanently_unrecovered_blocks, blk);
+                                Self::insert_bounded_cap(&mut self.permanently_unrecovered_blocks, blk, cap);
                             }
                         }
                     }
@@ -274,15 +416,15 @@ impl LatencyTelemetryAggregator {
                     "OUT_OF_ORDER_HEADER" => self.out_of_order_headers += 1,
                     "QUEUE_OVERFLOW_DROPPED" => {
                         self.overflow_dropped_headers += missing_count;
-                        Self::insert_bounded(&mut self.overflow_dropped_blocks, block_number);
+                        Self::insert_bounded_cap(&mut self.overflow_dropped_blocks, block_number, cap);
                     }
                     "RECOVERY_FAILED" => {
-                        Self::insert_bounded(&mut self.recovery_attempted_blocks, block_number);
+                        Self::insert_bounded_cap(&mut self.recovery_attempted_blocks, block_number, cap);
                         if !self.recovery_succeeded_blocks.contains(&block_number)
                             && !self.unique_exact_blocks_ok.contains(&block_number)
                         {
-                            Self::insert_bounded(&mut self.recovery_failed_blocks, block_number);
-                            Self::insert_bounded(&mut self.permanently_unrecovered_blocks, block_number);
+                            Self::insert_bounded_cap(&mut self.recovery_failed_blocks, block_number, cap);
+                            Self::insert_bounded_cap(&mut self.permanently_unrecovered_blocks, block_number, cap);
                         }
                     }
                     _ => {}
@@ -293,17 +435,17 @@ impl LatencyTelemetryAggregator {
                 block_number,
                 succeeded,
             } => {
-                Self::insert_bounded(&mut self.recovery_attempted_blocks, block_number);
+                Self::insert_bounded_cap(&mut self.recovery_attempted_blocks, block_number, cap);
                 if succeeded {
-                    Self::insert_bounded(&mut self.recovery_succeeded_blocks, block_number);
+                    Self::insert_bounded_cap(&mut self.recovery_succeeded_blocks, block_number, cap);
                     self.recovery_failed_blocks.remove(&block_number);
                     self.recovery_queue_dropped_blocks.remove(&block_number);
                     self.permanently_unrecovered_blocks.remove(&block_number);
                 } else if !self.recovery_succeeded_blocks.contains(&block_number)
                     && !self.unique_exact_blocks_ok.contains(&block_number)
                 {
-                    Self::insert_bounded(&mut self.recovery_failed_blocks, block_number);
-                    Self::insert_bounded(&mut self.permanently_unrecovered_blocks, block_number);
+                    Self::insert_bounded_cap(&mut self.recovery_failed_blocks, block_number, cap);
+                    Self::insert_bounded_cap(&mut self.permanently_unrecovered_blocks, block_number, cap);
                 }
                 let total = self.blocks_scanned_realtime + self.blocks_scanned_recovery;
                 total > 0 && total % 20 == 0
@@ -316,14 +458,14 @@ impl LatencyTelemetryAggregator {
                 backlog_total,
             } => {
                 if let Some(blk) = enqueued_block {
-                    Self::insert_bounded(&mut self.recovery_enqueued_blocks, blk);
+                    Self::insert_bounded_cap(&mut self.recovery_enqueued_blocks, blk, cap);
                 }
                 if let Some(blk) = dropped_block {
-                    Self::insert_bounded(&mut self.recovery_queue_dropped_blocks, blk);
+                    Self::insert_bounded_cap(&mut self.recovery_queue_dropped_blocks, blk, cap);
                     if !self.unique_exact_blocks_ok.contains(&blk)
                         && !self.recovery_succeeded_blocks.contains(&blk)
                     {
-                        Self::insert_bounded(&mut self.permanently_unrecovered_blocks, blk);
+                        Self::insert_bounded_cap(&mut self.permanently_unrecovered_blocks, blk, cap);
                     }
                 }
                 self.recovery_queued = queued;
@@ -344,6 +486,9 @@ impl LatencyTelemetryAggregator {
             PipelineTelemetryEvent::SignalFilteredOut {
                 block_number,
                 symbol,
+                direction_label,
+                loan_wei,
+                expected_final_wei,
                 reason,
                 gross_wei,
                 min_cost_floor_wei,
@@ -369,6 +514,9 @@ impl LatencyTelemetryAggregator {
                 self.filtered_samples.push_back(FilteredCandidateRecord {
                     block_number,
                     symbol,
+                    direction_label,
+                    loan_wei,
+                    expected_final_wei,
                     reason,
                     gross_wei,
                     min_cost_floor_wei,
@@ -431,8 +579,8 @@ impl LatencyTelemetryAggregator {
         }
     }
 
-    fn insert_bounded(set: &mut BTreeSet<u64>, blk: u64) -> bool {
-        Self::insert_bounded_cap(set, blk, 20_000)
+    fn retain_cap(&self) -> usize {
+        self.retain_cap_override.unwrap_or(20_000)
     }
 
     fn insert_bounded_cap(set: &mut BTreeSet<u64>, blk: u64, max_retain: usize) -> bool {
@@ -514,7 +662,7 @@ async fn main() -> Result<()> {
         "Starting 4-Worker L2 Flash Loan Arbitrage Pipeline"
     );
 
-    verify_balancer_flash_loan_fee(&cfg).await;
+    verify_balancer_flash_loan_fee(&cfg).await?;
 
     // Worker 1: Discovery
     let mut watchlist = discovery::discover_active_pairs(&cfg).await?;
@@ -1148,6 +1296,9 @@ mod tests {
         agg.record(PipelineTelemetryEvent::SignalFilteredOut {
             block_number: 10,
             symbol: "CFG_0".to_string(),
+            direction_label: "AeroCL->V3",
+            loan_wei: 10_000_000_000_000_000,
+            expected_final_wei: 10_002_500_000_000_000,
             reason: "BELOW_LOWER_BOUND_FLOOR",
             gross_wei: 2_500_000_000_000,
             min_cost_floor_wei: 5_000_000_000_000,
@@ -1156,12 +1307,16 @@ mod tests {
         agg.record(PipelineTelemetryEvent::SignalFilteredOut {
             block_number: 11,
             symbol: "CFG_5".to_string(),
+            direction_label: "V3->AeroCL",
+            loan_wei: 10_000_000_000_000_000,
+            expected_final_wei: 10_004_000_000_000_000,
             reason: "BELOW_LOWER_BOUND_FLOOR",
             gross_wei: 4_000_000_000_000,
             min_cost_floor_wei: 5_000_000_000_000,
             prefilter_us: 3,
         });
         assert_eq!(agg.filtered_out, 2);
+        assert_eq!(agg.filtered_samples.len(), 2);
         assert_eq!(agg.filter_reasons.get("BELOW_LOWER_BOUND_FLOOR"), Some(&2));
         assert_eq!(agg.filter_by_symbol.get("CFG_0"), Some(&1));
         assert_eq!(agg.filter_by_symbol.get("CFG_5"), Some(&1));
@@ -1172,39 +1327,108 @@ mod tests {
     }
 
     #[test]
-    fn test_prefilter_never_rejects_simulator_approved_under_same_rate() {
-        let loan_wei: u128 = 10_000_000_000_000_000;
-        let sim_gas_wei: u128 = 350_000 * 5_000_000 + 100_000_000_000;
-        for eth_inr in [300_000.0_f64, 123_000.0_f64] {
-            let min_gross_for_1_inr =
-                ((1.0_f64 / shared::tax::POST_TAX_RETENTION) / eth_inr * 1e18_f64).ceil() as u128;
-            let exact_threshold_gross = sim_gas_wei + min_gross_for_1_inr;
+    fn test_balancer_fee_gate_hardening() {
+        // Exact match on Base Mainnet (8453) passes in both dry_run and live mode
+        assert!(validate_balancer_fee_state(8453, U256::ZERO, 0, false).is_ok());
+        assert!(validate_balancer_fee_state(8453, U256::from(BALANCER_PCT_PER_BPS), 1, false).is_ok());
 
-            for delta in [-500_000_000_000_i128, 0_i128, 500_000_000_000_i128] {
-                let gross = (exact_threshold_gross as i128 + delta).max(0) as u128;
-                let sim_eval = shared::tax::evaluate_inr_profitability(
-                    loan_wei,
-                    loan_wei + gross,
-                    0,
-                    true,
-                    60,
-                    sim_gas_wei,
-                    eth_inr,
-                    1.0,
-                );
-                let pre = monitor::evaluate_cheap_prefilter(
-                    loan_wei,
-                    loan_wei + gross,
-                    1.0,
-                    Some(eth_inr),
-                    100_000,
-                    1_000_000,
-                );
-                if sim_eval.meets_target {
-                    assert!(
-                        pre.passed,
-                        "prefilter rejected simulator-approved candidate at eth_inr={eth_inr}, gross={gross}"
-                    );
+        // Fractional fee < 1 bps (e.g. 1e12 = 0.01 bps) must NOT truncate to 0 -> fails closed in live mode
+        let fractional = U256::from(1_000_000_000_000_u128);
+        assert!(validate_balancer_fee_state(8453, fractional, 0, false).is_err());
+        assert!(validate_balancer_fee_state(8453, fractional, 0, true).is_ok());
+
+        // Wrong chain ID (e.g. Ethereum mainnet 1) fails closed in live mode
+        assert!(validate_balancer_fee_state(1, U256::ZERO, 0, false).is_err());
+        assert!(validate_balancer_fee_state(1, U256::ZERO, 0, true).is_ok());
+    }
+
+    #[test]
+    fn test_replay_candidate_through_cost_model_and_missing_data() {
+        let rec = FilteredCandidateRecord {
+            block_number: 73248952,
+            symbol: "CFG_0".to_string(),
+            direction_label: "AeroCL->V3",
+            loan_wei: 10_000_000_000_000_000,
+            expected_final_wei: 10_000_735_042_753_885,
+            reason: "BELOW_LOWER_BOUND_FLOOR",
+            gross_wei: 735_042_753_885,
+            min_cost_floor_wei: 4_944_961_240_310,
+            ratio_bps: 1486,
+            prefilter_us: 0,
+        };
+        let full = replay_candidate_through_cost_model(
+            &rec,
+            Some(350_000 * 5_000_000),
+            Some(100_000_000_000),
+            0,
+            123_000.0,
+            1.0,
+        );
+        assert!(!full.missing_data);
+        assert_eq!(full.meets_target, Some(false));
+        assert!(full.net_inr.unwrap() < 0.0);
+
+        let missing = replay_candidate_through_cost_model(&rec, Some(1_000_000_000_000), None, 0, 123_000.0, 1.0);
+        assert!(missing.missing_data);
+        assert_eq!(missing.net_inr, None);
+        assert_eq!(missing.meets_target, None);
+    }
+
+    #[test]
+    fn test_prefilter_never_rejects_simulator_approved_under_same_rate() {
+        let loan_sizes = [
+            5_000_000_000_000_000_u128,
+            10_000_000_000_000_000,
+            50_000_000_000_000_000,
+            250_000_000_000_000_000,
+            1_000_000_000_000_000_000,
+        ];
+        let rates = [100_000.0_f64, 123_000.0, 200_000.0, 300_000.0];
+        let gas_costs = [
+            100_000_000_000_u128,      // exact L2 prefilter floor
+            1_850_000_000_000,         // 350k * 0.005 gwei + 1e11 L1
+            10_000_000_000_000,        // high L2+L1
+            50_000_000_000_000,        // spike
+        ];
+        let flash_fees_bps = [0_u128, 1, 5, 9];
+
+        for &loan_wei in &loan_sizes {
+            for &eth_inr in &rates {
+                for &sim_gas_wei in &gas_costs {
+                    for &flash_bps in &flash_fees_bps {
+                        let flash_wei = (loan_wei * flash_bps) / 10_000;
+                        let min_gross_for_1_inr =
+                            ((1.0_f64 / shared::tax::POST_TAX_RETENTION) / eth_inr * 1e18_f64).ceil() as u128;
+                        let exact_threshold_gross = sim_gas_wei + flash_wei + min_gross_for_1_inr;
+
+                        for delta in [-1_i128, 0, 1, 500_000_000_000] {
+                            let gross = (exact_threshold_gross as i128 + delta).max(0) as u128;
+                            let sim_eval = shared::tax::evaluate_inr_profitability(
+                                loan_wei,
+                                loan_wei + gross,
+                                flash_bps,
+                                true,
+                                60,
+                                sim_gas_wei,
+                                eth_inr,
+                                1.0,
+                            );
+                            let pre = monitor::evaluate_cheap_prefilter(
+                                loan_wei,
+                                loan_wei + gross,
+                                1.0,
+                                Some(eth_inr),
+                                100_000,
+                                1_000_000,
+                            );
+                            if sim_eval.meets_target {
+                                assert!(
+                                    pre.passed,
+                                    "prefilter rejected simulator-approved candidate: loan={loan_wei}, eth_inr={eth_inr}, gas={sim_gas_wei}, flash_bps={flash_bps}, gross={gross}"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1212,20 +1436,61 @@ mod tests {
 
     #[test]
     fn test_recovery_accounting_reconciliation_after_retention_eviction() {
-        let mut dropped = BTreeSet::new();
-        let mut perm_unrec = BTreeSet::new();
-        for blk in [100_u64, 101, 102, 103] {
-            LatencyTelemetryAggregator::insert_bounded_cap(&mut dropped, blk, 3);
-            LatencyTelemetryAggregator::insert_bounded_cap(&mut perm_unrec, blk, 3);
-        }
-        // Oldest block (100) evicted; 101..=103 retained
-        assert_eq!(dropped, BTreeSet::from([101, 102, 103]));
-        assert_eq!(perm_unrec, BTreeSet::from([101, 102, 103]));
+        // Exercise production LatencyTelemetryAggregator::record() with a 3-block retention cap
+        let mut agg = LatencyTelemetryAggregator {
+            retain_cap_override: Some(3),
+            ..Default::default()
+        };
 
-        // Recovering 102 removes it from both retained sets cleanly
-        dropped.remove(&102);
-        perm_unrec.remove(&102);
-        assert_eq!(dropped, BTreeSet::from([101, 103]));
-        assert_eq!(perm_unrec, BTreeSet::from([101, 103]));
+        // Drop 4 recovery blocks (100..=103) -> 100 evicted from retained sets, 101..=103 retained
+        for blk in 100_u64..=103 {
+            agg.record(PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                enqueued_block: None,
+                dropped_block: Some(blk),
+                queued: 256,
+                in_flight: 1,
+                backlog_total: 257,
+            });
+        }
+        assert_eq!(agg.recovery_queue_dropped_blocks, BTreeSet::from([101, 102, 103]));
+        assert_eq!(agg.permanently_unrecovered_blocks, BTreeSet::from([101, 102, 103]));
+
+        // Block 102 recovers via RecoveryOutcome, block 103 exact-scanned via BlockScanned
+        agg.record(PipelineTelemetryEvent::RecoveryOutcome {
+            block_number: 102,
+            succeeded: true,
+        });
+        agg.record(PipelineTelemetryEvent::BlockScanned {
+            block_number: 103,
+            pairs: 4,
+            is_recovery: false,
+            scan_mode: ScanMode::ExactBlock,
+            ws_rx_to_consume_us: Some(100),
+            consume_to_scan_start_us: 10,
+            rpc_quote_us: 1000,
+            rate_limit_sleep_us: 120,
+            semaphore_wait_us: 5,
+            leg1_batch_wall_us: 500,
+            leg2_batch_wall_us: 500,
+            total_scan_wall_us: 1100,
+            rpc_request_count: 2,
+            rpc_request_start_interval_us: vec![],
+            route_compute_us: 100,
+            prefilter_us: 1,
+            leg1_calls_total: 10,
+            leg1_calls_ok: 10,
+            leg2_calls_raw: 10,
+            leg2_calls_total: 10,
+            leg2_calls_ok: 10,
+            usable_routes: 10,
+            raw_candidates: 0,
+            prefiltered_candidates: 0,
+            best_spread_bps: -1.0,
+        });
+
+        // Only block 101 remains unrecovered; no double counting
+        assert_eq!(agg.recovery_queue_dropped_blocks, BTreeSet::from([101]));
+        assert_eq!(agg.permanently_unrecovered_blocks, BTreeSet::from([101]));
+        assert_eq!(agg.unique_exact_blocks_ok_total, 1);
     }
 }
