@@ -139,6 +139,23 @@ pub fn parse_loan_sizes_wei(raw: &str) -> Result<Vec<u128>> {
     Ok(out)
 }
 
+/// Strictly parses comma-separated `TARGET_TOKENS` addresses.
+/// Rejects empty strings and empty entries (`"0xaaa,,0xbbb"`), reporting the offending entry index.
+pub fn parse_target_tokens(raw: &str) -> Result<Vec<String>> {
+    if raw.trim().is_empty() {
+        bail!("TARGET_TOKENS cannot be empty when set");
+    }
+    let mut out = Vec::new();
+    for (idx, part) in raw.split(',').enumerate() {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            bail!("Invalid TARGET_TOKENS entry at index {idx}: empty entry");
+        }
+        out.push(trimmed.to_string());
+    }
+    Ok(out)
+}
+
 impl SystemConfig {
     pub fn from_env() -> Result<Self> {
         dotenvy::dotenv().ok();
@@ -166,12 +183,8 @@ impl SystemConfig {
         };
 
         let target_tokens = match lookup("TARGET_TOKENS") {
-            Ok(list) if !list.trim().is_empty() => list
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            _ => vec![req("TARGET_TOKEN")?],
+            Ok(list) => parse_target_tokens(&list)?,
+            Err(_) => vec![req("TARGET_TOKEN")?],
         };
 
         let loan_sizes_wei = match lookup("LOAN_SIZES_WEI") {
@@ -598,6 +611,15 @@ mod tests {
         let mut m4 = base_map();
         m4.insert("LOAN_SIZES_WEI", "1000000000000000,INVALID,2000000000000000");
         assert!(SystemConfig::from_env_with_lookup(lookup_of(m4)).is_err());
+
+        // 4b. Malformed TARGET_TOKENS with empty entry MUST fail startup and report index
+        let mut m4b = base_map();
+        m4b.insert(
+            "TARGET_TOKENS",
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913,,0x4200000000000000000000000000000000000006",
+        );
+        let err_tok = SystemConfig::from_env_with_lookup(lookup_of(m4b)).unwrap_err().to_string();
+        assert!(err_tok.contains("index 1"), "got: {err_tok}");
 
         // 5. Valid dry_run/research config succeeds with defaults
         let cfg = SystemConfig::from_env_with_lookup(lookup_of(base_map())).unwrap();

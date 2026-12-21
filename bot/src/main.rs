@@ -2,6 +2,9 @@ use alloy::primitives::{Address, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::sol;
 use anyhow::{Context, Result};
+use shared::completeness::{
+    BlockCoverageMetrics, ChainCompletenessReport, DataProvenance, FailureBreakdown,
+};
 use shared::config::{redact_url_credentials, SystemConfig};
 use shared::ledger::{
     canonical_event_key, DurableRecoveryLedger, DurableRecoverySummary, VirtualLedger,
@@ -1020,6 +1023,32 @@ async fn main() -> Result<()> {
                 DurableRecoverySummary::default()
             }
         };
+        let obs_blks: BTreeSet<u64> = agg
+            .session_exact_scanned
+            .range((BASE_MAINNET_CHAIN_ID, 0)..=(BASE_MAINNET_CHAIN_ID, u64::MAX))
+            .map(|&(_, b)| b)
+            .collect();
+        if let (Some(&min_blk), Some(&max_blk)) = (obs_blks.iter().next(), obs_blks.iter().next_back()) {
+            if let Ok(cov) = BlockCoverageMetrics::from_observed_sets(
+                BASE_MAINNET_CHAIN_ID,
+                min_blk,
+                max_blk,
+                &obs_blks,
+                &BTreeSet::new(),
+                &agg.permanently_unrecovered_blocks,
+            ) {
+                let mut failures = FailureBreakdown::default();
+                failures.rate_limited = agg.rpc_429_errors;
+                failures.unknown_errors = agg.rpc_errors.saturating_sub(agg.rpc_429_errors);
+                let report = ChainCompletenessReport::evaluate(
+                    "shadow_realtime_monitor",
+                    cov,
+                    failures,
+                    DataProvenance::HistoricallyObserved,
+                );
+                info!(completeness_report = %report.summary_line(), "Phase 0.7.0 session completeness report");
+            }
+        }
         info!(
             exact_scans_ok = agg.exact_block_scans_ok,
             durable_observed_blocks = final_durable.observed_blocks,
