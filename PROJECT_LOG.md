@@ -618,3 +618,17 @@
   - **Latency:** `ws_rx_to_consume p50=93.63ms`, `consume_to_scan p50=0.04ms`, `leg1_wall p50=994.04ms`, `leg2_wall p50=2354.32ms` (down from `3035.42ms`, **-22.4%**), `scan_wall p50=3323.52ms` (down from `4318.81ms`, **-23.1%**), `req_interval p50=127.60ms`.
   - **Resilience:** Handled a transient WS disconnect/reconnect at `07:37:02Z` (`rpc_errors=8`, `rpc_retries=8`, `rpc_429_errors=0`, `recovery_failed=0`).
   - **Candidate Rejection Breakdown:** `raw=8`, `prefiltered=0`, `filtered_out=8`, `filter_reasons={"BELOW_LOWER_BOUND_FLOOR": 8}`, `filter_by_symbol={"CFG_6": 8}`, `filter_max_gross_wei=647644184761` (~₹0.19 gross), `filter_floor_ratio_bps` (`p50=1092`, `max=1309` — at most 13.09% of the lower-bound cost floor).
+
+
+### Step 69: Phase 0.6.6 — Scheduler Fairness, Leg 2 Dedup Measurement, Floor Audit & Structured Rejection Report (`0745fbf`)
+- **CI on `0745fbf`:** GitHub Actions run `50754474109` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50754474109`) completed with `conclusion=success`.
+- **Implementation (`crates/shared/src/types.rs`, `crates/monitor/src/lib.rs`, `bot/src/main.rs`):**
+  - Added per-priority RPC start counters (`rt_rpc_req`, `rec_rpc_req`), pre/post-dedup Leg 2 counters (`leg2_calls_raw`, `leg2_calls_total`, `leg2_dedup_saved`), bounded `filtered_samples` (`VecDeque<FilteredCandidateRecord>`, cap `50`), and scheduler contention/cancellation tests (`test_global_rpc_scheduler_sustained_realtime_and_bounded_recovery`, `test_global_rpc_scheduler_cancellation_safety`).
+  - **Tests:** `cargo test --workspace --locked --offline` (`43 passed, 0 failed`); `cargo build --release --workspace --locked --offline` (`46.32s`, exit code `0`).
+- **Candidate Floor Audit (`evaluate_cheap_prefilter` + `.env`):**
+  - `base_token` = WETH (18 decimals); `LOAN_SIZES_WEI = 0.005, 0.01, 0.05 ETH`; `FLASH_LOAN_FEE_BPS=0` (Balancer V2); `POST_TAX_RETENTION=0.688` (31.2% VDA tax); `MIN_NET_PROFIT_INR=1.0`.
+  - `l2_floor_wei = 100,000 * 0.001 gwei = 1e11 wei`; `min_net_floor_wei = (1.0 / 0.688) / 300,000 * 1e18 = 4.845e12 wei` -> `min_cost_floor_wei = 4,944,961,240,310 wei` (L1 data fee floor = `0` in prefilter). Using `.env` `ETH_INR_RATE=300,000.0` makes the prefilter ~2.4x more permissive than live Chainlink `~₹123k/ETH`.
+- **Controlled 15-Minute Shadow Run (`2026-12-21T07:49:28Z` to `08:04:37Z`, `DRY_RUN=true`, ₹0 Capital, `MULTICALL_PACE_MS=120`, `MULTICALL_MAX_CONCURRENT=4`):**
+  - **Scheduler Fairness & Backlog:** `realtime_blocks=274`, `recovered_blocks=106`, `exact_scans_ok=380`, `overflow_dropped_headers=0`, `scan_failures=0`. `rpc_req_count=6462` (`rt_rpc_req=4660` [72.1%], `rec_rpc_req=1802` [27.9%], `rpc_errors=2`, `rpc_retries=2`, `rpc_429_errors=0`). `rt_sem_wait p50=3017.60ms`, `rec_sem_wait p50=32926.18ms`. Recovery backlog stayed bounded (`recovery_queued=256`, `recovery_in_flight=1`, `recovery_backlog_total=257`, `recovery_completed=106`, `recovery_failed=0`, `recovery_queue_dropped=460`).
+  - **Leg 2 Dedup Measurement:** `leg2_calls_raw=364,800`, `leg2_calls_total=364,800`, `leg2_dedup_saved=0` (proving Leg 2 `(target, call_data)` calls are unique per Leg 1 `mid_out`, and Phase 0.6.5's Leg 2 wall-time gain came from priority-aware scheduling).
+  - **Structured Rejections:** `raw=28`, `prefiltered=0`, `filtered_out=28`, `filter_reasons={"BELOW_LOWER_BOUND_FLOOR": 28}`, `filter_by_symbol={"CFG_0": 28}`, `filter_max_gross_wei=735,042,753,885` (block `73248952`, `ratio_bps=1486` = 14.86% of `min_cost_floor_wei=4,944,961,240,310`, ~₹0.22 at 300k/ETH or ~₹0.09 at 123k/ETH).
