@@ -896,3 +896,22 @@
   - `test_recovery_cancellation_during_inflight_scan_leaves_block_recoverable` (Test E).
   - `test_closed_recovery_channel_and_duplicate_saturation_bounds` (Test F).
 - **Verification:** `cargo test --workspace --locked --offline` (`100 passed, 0 failed`: 4 in `candidate_replay.rs`, 22 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 34 in `monitor`, 22 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`38.94s`, exit code `0`, zero warnings in project crates); Foundry CI passed. `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+
+### Step 90: Phase 0.7.0.2.5 — Structured Monitor Lifecycle and Production Startup Integration Tests (`c801a9c`)
+- **CI on `c801a9c`:** GitHub Actions run `50835387358` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50835387358`) completed with `conclusion=success` (Foundry Test Suite: 25s, Rust Test Suite: 1m14s).
+- **Structured Monitor Lifecycle Cleanup (`crates/monitor/src/lib.rs`):**
+  1. Extracted `run_ws_monitor_lifecycle` as the shared production orchestration called by `run_ws_monitor` and integration tests.
+  2. Wrapped the post-spawn monitor body in a single `async` block with zero early `?` bypassing cleanup, monitored `rec_handle` inside the realtime `tokio::select!` loop so worker errors/panics immediately terminate the monitor, and added centralized bounded cleanup that aborts + joins `recv_handle` and drains/joins `rec_handle` on every exit path while preserving original errors and reporting cleanup failures.
+- **Checkpoint Worker-Exit Acknowledgement Guard (`crates/shared/src/completeness.rs`, `crates/monitor/src/lib.rs`):**
+  1. Added `worker_exited: Arc<AtomicBool>` with a `Drop` guard (`WorkerExitGuard`) in `CheckpointPersistenceWorker` so panics or unexpected thread exits always signal termination.
+  2. Updated `enqueue_checkpoint_lossless_confirmed` to check `cp.is_worker_exited()` so no pending acknowledgement can wait forever.
+- **Production Orchestration Integration Tests Added (`crates/monitor/src/lib.rs`):**
+  - `test_prod_orchestration_startup_backlog_exceeds_capacity_no_deadlock` (Tests A & B)
+  - `test_prod_orchestration_http_head_failure_stops_and_joins_tasks` (Test C)
+  - `test_prod_orchestration_backfill_failure_stops_and_joins_tasks` (Test D)
+  - `test_prod_orchestration_reconcile_failure_stops_and_joins_tasks` (Test E)
+  - `test_prod_orchestration_recovery_worker_failure_propagates_and_stops_receiver` (Test F)
+  - `test_prod_orchestration_normal_shutdown_stops_tasks_and_keeps_pending_unmarked` (Tests G & H)
+  - `test_checkpoint_ack_fails_if_worker_terminates_unexpectedly` (Requirement 3)
+- **Verification:** `cargo test --workspace --locked --offline` (`107 passed, 0 failed`: 4 in `candidate_replay.rs`, 22 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 41 in `monitor`, 22 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`44.16s`, exit code `0`, zero warnings in project crates); Foundry CI passed. `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
