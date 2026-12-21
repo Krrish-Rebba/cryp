@@ -726,3 +726,14 @@
   - Updated `bot/src/bin/candidate_replay.rs` to call `evaluate_inr_profitability_exact_fee_wei` directly with exact historical `flash_fee_wei`.
   - Added `test_accounting_invariants_single_fee_count_and_executor_replay_parity` (proving simulator, Solidity/executor, and replay produce identical `InrTaxEvaluation`) and `test_accounting_edge_cases_rounding_and_tax_separation` (negative gross -> zero tax, NaN rate -> fail-closed zero, exact sum invariant).
 - **Verification:** `cargo test --workspace --locked --offline` (`59 passed, 0 failed`: 4 in `candidate_replay.rs`, 14 in `main.rs`, 15 in `mev_evidence.rs`, 15 in `monitor`, 9 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`42.00s`, exit code `0`, zero warnings in project crates); Foundry CI passed (`7/7` tests). `DRY_RUN=true`, ₹0 deployed capital, no live broadcasting.
+
+
+### Step 77: Phase 0.6.14 — Durable State and Recovery (`a4b306c`)
+- **CI on `a4b306c`:** GitHub Actions run `50792987050` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50792987050`) completed with `conclusion=success` (Rust Test Suite: 1m20s, Foundry Test Suite: 25s).
+- **Implementation (`crates/shared/src/ledger.rs`, `bot/src/main.rs`):**
+  - Added `recovery_sessions` table (`ACTIVE`, `CLEAN_SHUTDOWN`, `UNCLEAN_INTERRUPTED`) and `start_session` / `finish_session_clean` / `unclean_session_count` on `DurableRecoveryLedger` so interrupted/crashed sessions are explicitly detected and classified on startup.
+  - Added `recovery_events` table (`event_key TEXT UNIQUE`) and `record_idempotent_transition` for idempotent event history without duplicate inflation.
+  - Added `reconcile_in_memory` (`DurableReconciliationReport`) to verify durable vs in-memory block and unrecovered counts.
+  - Wired `start_session` (logging `warn!` if `prior_unclean_sessions > 0`) and `finish_session_clean` into `bot/src/main.rs`.
+  - Added tests `test_durable_recovery_legacy_schema_migration_and_idempotency`, `test_durable_recovery_interrupted_shutdown_classification`, and `test_durable_recovery_idempotent_events_and_reconciliation`.
+- **Verification:** `cargo test --workspace --locked --offline` (`62 passed, 0 failed`: 4 in `candidate_replay.rs`, 14 in `main.rs`, 15 in `mev_evidence.rs`, 15 in `monitor`, 12 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`41.81s`, exit code `0`, zero warnings in project crates); Foundry CI passed (`7/7` tests). `DRY_RUN=true`, ₹0 deployed capital, no live broadcasting.
