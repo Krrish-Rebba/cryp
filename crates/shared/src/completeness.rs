@@ -3,7 +3,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use tracing::{error, warn};
@@ -738,6 +738,7 @@ pub struct CheckpointPersistenceHandle {
     persisted_blocks: Arc<AtomicU64>,
     queue_full_events: Arc<AtomicU64>,
     write_errors: Arc<AtomicU64>,
+    worker_exited: Arc<AtomicBool>,
     last_contiguous: Arc<Mutex<Option<u64>>>,
 }
 
@@ -800,6 +801,9 @@ impl CheckpointPersistenceHandle {
         if prior_errs > 0 {
             bail!("Checkpoint persistence worker recorded {prior_errs} prior SQLite write failure(s)");
         }
+        if self.worker_exited.load(Ordering::Acquire) {
+            bail!("CheckpointPersistenceWorker terminated unexpectedly");
+        }
         let cmd = CheckpointCmd {
             chain_id,
             dataset_kind: dataset_kind.to_string(),
@@ -843,6 +847,9 @@ impl CheckpointPersistenceHandle {
         if prior_errs > 0 {
             bail!("Checkpoint persistence worker recorded {prior_errs} prior SQLite write failure(s)");
         }
+        if self.worker_exited.load(Ordering::Acquire) {
+            bail!("CheckpointPersistenceWorker terminated unexpectedly");
+        }
         let cmd = CheckpointCmd {
             chain_id,
             dataset_kind: dataset_kind.to_string(),
@@ -872,6 +879,15 @@ impl CheckpointPersistenceHandle {
         }
     }
 
+    pub fn is_worker_exited(&self) -> bool {
+        self.worker_exited.load(Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn simulate_worker_exit_for_test(&self) {
+        self.worker_exited.store(true, Ordering::Release);
+    }
+
     pub fn stats(&self) -> CheckpointWorkerStats {
         CheckpointWorkerStats {
             persisted_blocks: self.persisted_blocks.load(Ordering::Relaxed),
@@ -891,8 +907,17 @@ pub struct CheckpointPersistenceWorker {
     persisted_blocks: Arc<AtomicU64>,
     queue_full_events: Arc<AtomicU64>,
     write_errors: Arc<AtomicU64>,
+    worker_exited: Arc<AtomicBool>,
     last_contiguous: Arc<Mutex<Option<u64>>>,
     last_error: Arc<Mutex<Option<String>>>,
+}
+
+struct WorkerExitGuard(Arc<AtomicBool>);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 impl CheckpointPersistenceWorker {
@@ -904,17 +929,20 @@ impl CheckpointPersistenceWorker {
         let persisted_blocks = Arc::new(AtomicU64::new(0));
         let queue_full_events = Arc::new(AtomicU64::new(0));
         let write_errors = Arc::new(AtomicU64::new(0));
+        let worker_exited = Arc::new(AtomicBool::new(false));
         let last_contiguous = Arc::new(Mutex::new(None));
         let last_error = Arc::new(Mutex::new(None));
 
         let p_cnt = Arc::clone(&persisted_blocks);
         let w_err = Arc::clone(&write_errors);
+        let w_exit = Arc::clone(&worker_exited);
         let l_cont = Arc::clone(&last_contiguous);
         let l_err = Arc::clone(&last_error);
 
         let handle = std::thread::Builder::new()
             .name("cryp-checkpoint-writer".to_string())
             .spawn(move || -> Result<()> {
+                let _exit_guard = WorkerExitGuard(w_exit);
                 while let Ok(cmd) = rx.recv() {
                     match store.mark_block_completed(
                         cmd.chain_id,
@@ -961,6 +989,7 @@ impl CheckpointPersistenceWorker {
             persisted_blocks,
             queue_full_events,
             write_errors,
+            worker_exited,
             last_contiguous,
             last_error,
         })
@@ -977,6 +1006,7 @@ impl CheckpointPersistenceWorker {
             persisted_blocks: Arc::clone(&self.persisted_blocks),
             queue_full_events: Arc::clone(&self.queue_full_events),
             write_errors: Arc::clone(&self.write_errors),
+            worker_exited: Arc::clone(&self.worker_exited),
             last_contiguous: Arc::clone(&self.last_contiguous),
         })
     }
@@ -1022,6 +1052,15 @@ impl CheckpointPersistenceWorker {
                 bail!("Checkpoint persistence worker channel disconnected");
             }
         }
+    }
+
+    pub fn is_worker_exited(&self) -> bool {
+        self.worker_exited.load(Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn simulate_worker_exit_for_test(&self) {
+        self.worker_exited.store(true, Ordering::Release);
     }
 
     pub fn stats(&self) -> CheckpointWorkerStats {
