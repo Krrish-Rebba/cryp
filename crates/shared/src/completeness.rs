@@ -3,7 +3,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use tracing::{error, warn};
@@ -727,6 +727,7 @@ struct CheckpointCmd {
     range_start: u64,
     range_end: u64,
     block_number: u64,
+    ack: Option<Arc<AtomicU8>>,
 }
 
 /// Cloneable, lossless handle for enqueuing completed blocks to `CheckpointPersistenceWorker`
@@ -752,6 +753,49 @@ impl CheckpointPersistenceHandle {
         range_end: u64,
         block_number: u64,
     ) -> Result<bool> {
+        Ok(self
+            .try_enqueue_block_completed_internal(
+                chain_id,
+                dataset_kind,
+                range_start,
+                range_end,
+                block_number,
+                None,
+            )?
+            .is_some())
+    }
+
+    /// Non-blocking bounded enqueue returning an `Arc<AtomicU8>` acknowledgement handle
+    /// (`0` = pending, `1` = SQLite write succeeded, `2` = SQLite write failed) when queued,
+    /// or `Ok(None)` when the bounded queue is currently full.
+    pub fn try_enqueue_block_completed_with_ack(
+        &self,
+        chain_id: u64,
+        dataset_kind: &str,
+        range_start: u64,
+        range_end: u64,
+        block_number: u64,
+    ) -> Result<Option<Arc<AtomicU8>>> {
+        let ack = Arc::new(AtomicU8::new(0));
+        self.try_enqueue_block_completed_internal(
+            chain_id,
+            dataset_kind,
+            range_start,
+            range_end,
+            block_number,
+            Some(ack),
+        )
+    }
+
+    fn try_enqueue_block_completed_internal(
+        &self,
+        chain_id: u64,
+        dataset_kind: &str,
+        range_start: u64,
+        range_end: u64,
+        block_number: u64,
+        ack: Option<Arc<AtomicU8>>,
+    ) -> Result<Option<Arc<AtomicU8>>> {
         let prior_errs = self.write_errors.load(Ordering::Relaxed);
         if prior_errs > 0 {
             bail!("Checkpoint persistence worker recorded {prior_errs} prior SQLite write failure(s)");
@@ -762,9 +806,10 @@ impl CheckpointPersistenceHandle {
             range_start,
             range_end,
             block_number,
+            ack: ack.clone(),
         };
         match self.tx.try_send(cmd) {
-            Ok(()) => Ok(true),
+            Ok(()) => Ok(Some(ack.unwrap_or_else(|| Arc::new(AtomicU8::new(0))))),
             Err(mpsc::TrySendError::Full(_)) => {
                 let qf = self.queue_full_events.fetch_add(1, Ordering::Relaxed) + 1;
                 if qf == 1 || qf % 100 == 0 {
@@ -774,7 +819,7 @@ impl CheckpointPersistenceHandle {
                         "Checkpoint persistence queue saturated; caller should yield/backpressure"
                     );
                 }
-                Ok(false)
+                Ok(None)
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.write_errors.fetch_add(1, Ordering::Relaxed);
@@ -804,6 +849,7 @@ impl CheckpointPersistenceHandle {
             range_start,
             range_end,
             block_number,
+            ack: None,
         };
         match self.tx.try_send(cmd) {
             Ok(()) => Ok(()),
@@ -882,6 +928,9 @@ impl CheckpointPersistenceWorker {
                             if let Ok(mut guard) = l_cont.lock() {
                                 *guard = cont;
                             }
+                            if let Some(ack) = cmd.ack {
+                                ack.store(1, Ordering::Release);
+                            }
                         }
                         Err(e) => {
                             let errs = w_err.fetch_add(1, Ordering::Relaxed) + 1;
@@ -895,6 +944,9 @@ impl CheckpointPersistenceWorker {
                             );
                             if let Ok(mut guard) = l_err.lock() {
                                 *guard = Some(msg);
+                            }
+                            if let Some(ack) = cmd.ack {
+                                ack.store(2, Ordering::Release);
                             }
                         }
                     }
@@ -949,6 +1001,7 @@ impl CheckpointPersistenceWorker {
             range_start,
             range_end,
             block_number,
+            ack: None,
         };
         match tx.try_send(cmd) {
             Ok(()) => Ok(()),

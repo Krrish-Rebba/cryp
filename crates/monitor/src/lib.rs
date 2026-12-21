@@ -482,6 +482,38 @@ fn truncate_error_summary(raw: &str, max_chars: usize) -> String {
     }
 }
 
+/// Cooperative, non-blocking lossless checkpoint enqueue with durable SQLite write confirmation.
+/// Uses `try_enqueue_block_completed_with_ack` and yields via `tokio::time::sleep` until the
+/// background worker confirms SQLite commit (`ack == 1`), or returns `Err` on write failure (`ack == 2`).
+pub async fn enqueue_checkpoint_lossless_confirmed(
+    cp: &CheckpointPersistenceHandle,
+    chain_id: u64,
+    dataset_kind: &str,
+    range_start: u64,
+    range_end: u64,
+    block_number: u64,
+) -> Result<()> {
+    let ack = loop {
+        if let Some(a) = cp.try_enqueue_block_completed_with_ack(
+            chain_id,
+            dataset_kind,
+            range_start,
+            range_end,
+            block_number,
+        )? {
+            break a;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    loop {
+        match ack.load(Ordering::Acquire) {
+            1 => return Ok(()),
+            2 => anyhow::bail!("Checkpoint SQLite write failed for block {block_number}"),
+            _ => tokio::time::sleep(Duration::from_millis(1)).await,
+        }
+    }
+}
+
 /// Cooperative, non-blocking lossless checkpoint enqueue for async Tokio tasks.
 /// Uses `try_enqueue_block_completed` and yields via `tokio::time::sleep` if the bounded
 /// queue is saturated, never blocking a Tokio runtime worker thread and never silently dropping.
@@ -711,13 +743,16 @@ async fn reconcile_startup_handoff(
     rec_coord: &RecoveryCoordinator,
     rec_tx: &mpsc::Sender<u64>,
     buffered_ws_headers: Vec<BlockHeaderEvent>,
+    shutdown_rx: &mut watch::Receiver<bool>,
     telemetry: Option<&TelemetrySink>,
 ) -> Result<Option<BlockHeaderEvent>> {
     for &blk in &backfill.succeeded_blocks {
         rec_coord.mark_realtime_scanned(blk).await;
     }
     for &blk in &backfill.failed_blocks {
-        let _ = rec_coord.enqueue_lossless(blk, rec_tx, telemetry).await?;
+        let _ = rec_coord
+            .enqueue_lossless(blk, rec_tx, shutdown_rx, telemetry)
+            .await?;
     }
 
     delivery.last_seen_block = Some(backfill.reconciled_head);
@@ -756,7 +791,9 @@ async fn reconcile_startup_handoff(
                 unrecovered_count,
             });
             for &missed in &missed_blocks {
-                let _ = rec_coord.enqueue_lossless(missed, rec_tx, telemetry).await?;
+                let _ = rec_coord
+                    .enqueue_lossless(missed, rec_tx, shutdown_rx, telemetry)
+                    .await?;
             }
             Ok(Some(ev))
         }
@@ -950,7 +987,7 @@ async fn run_ws_monitor(
     info!(ws = %ws_url, rpc = %cfg.rpc_url, pairs = watchlist.len(), "Monitor subscribed to live L2 blocks");
 
     let (blk_tx, mut blk_rx) = mpsc::channel::<BlockHeaderEvent>(BLOCK_HEADER_QUEUE_CAPACITY);
-    let (rec_tx, mut rec_rx) = mpsc::channel::<u64>(RECOVERY_QUEUE_CAPACITY);
+    let (rec_tx, rec_rx) = mpsc::channel::<u64>(RECOVERY_QUEUE_CAPACITY);
     let rec_coord = Arc::new(RecoveryCoordinator::new(MAX_SCANNED_RETAIN));
     let rpc_scheduler = Arc::new(GlobalRpcScheduler::new(
         cfg.multicall_max_concurrent,
@@ -992,7 +1029,24 @@ async fn run_ws_monitor(
         }
     });
 
-    // 2. Fetch current HTTP head AFTER WS subscription is active, backfill, and reconcile
+    // 2. Spawn the bounded recovery worker BEFORE backfill/reconcile_startup_handoff
+    // so startup backlogs exceeding RECOVERY_QUEUE_CAPACITY never deadlock.
+    let (stream_start_tx, stream_start_rx) = watch::channel::<Option<u64>>(None);
+    let rec_handle = spawn_recovery_worker(
+        http_provider.clone(),
+        cfg.clone(),
+        watchlist.to_vec(),
+        tx.clone(),
+        telemetry.cloned(),
+        Arc::clone(&rec_coord),
+        Arc::clone(&rpc_scheduler),
+        checkpoint_handle.cloned(),
+        stream_start_rx,
+        rec_rx,
+        shutdown_rx.clone(),
+    );
+
+    // 3. Fetch current HTTP head AFTER WS subscription & recovery worker are active, backfill, and reconcile
     let mut delivery = BlockDeliveryTracker::default();
     let mut live_stream_start: Option<u64> = None;
     let mut pending_startup_ev: Option<BlockHeaderEvent> = None;
@@ -1036,6 +1090,7 @@ async fn run_ws_monitor(
         )
         .await?;
         live_stream_start = Some(backfill.stream_start);
+        let _ = stream_start_tx.send(Some(backfill.stream_start));
 
         let mut buffered_ws_headers = Vec::new();
         while let Ok(ev) = blk_rx.try_recv() {
@@ -1047,85 +1102,13 @@ async fn run_ws_monitor(
             &rec_coord,
             &rec_tx,
             buffered_ws_headers,
+            shutdown_rx,
             telemetry,
         )
         .await?;
+    } else {
+        let _ = stream_start_tx.send(Some(0));
     }
-
-    // Independent bounded historical recovery worker (never blocks the WS real-time loop)
-    let rec_http = http_provider.clone();
-    let rec_cfg = cfg.clone();
-    let rec_watchlist = watchlist.to_vec();
-    let rec_tx_sig = tx.clone();
-    let rec_telem = telemetry.cloned();
-    let rec_coord_worker = Arc::clone(&rec_coord);
-    let rec_sched_worker = Arc::clone(&rpc_scheduler);
-    let rec_cp_handle = checkpoint_handle.cloned();
-    let mut rec_shutdown = shutdown_rx.clone();
-    let rec_handle = tokio::spawn(async move {
-        let mut rec_delivery = BlockDeliveryTracker::default();
-        loop {
-            tokio::select! {
-                _ = rec_shutdown.changed() => {
-                    if *rec_shutdown.borrow() {
-                        break;
-                    }
-                }
-                maybe_blk = rec_rx.recv() => {
-                    let Some(missed) = maybe_blk else {
-                        break;
-                    };
-                    if !rec_coord_worker.try_start_work(missed, rec_telem.as_ref()).await {
-                        continue;
-                    }
-                    let http_ref = &rec_http;
-                    let cfg_ref = &rec_cfg;
-                    let wl_ref = &rec_watchlist;
-                    let sig_tx_ref = &rec_tx_sig;
-                    let telem_ref = rec_telem.as_ref();
-                    let sched_ref = &rec_sched_worker;
-                    let outcomes = recover_missed_blocks_with(&mut rec_delivery, &[missed], telem_ref, |blk, bid| async move {
-                        scan_watchlist(
-                            http_ref,
-                            blk,
-                            Some(bid),
-                            None,
-                            true,
-                            ScanMode::ExactBlock,
-                            cfg_ref,
-                            wl_ref,
-                            sig_tx_ref,
-                            telem_ref,
-                            sched_ref,
-                        )
-                        .await
-                        .map(|_| ())
-                    })
-                    .await;
-                    let succeeded = outcomes.first().map(|&(_, ok)| ok).unwrap_or(false);
-                    if succeeded {
-                        if let (Some(cp), Some(start)) = (&rec_cp_handle, live_stream_start) {
-                            if missed >= start {
-                                if let Err(e) = enqueue_checkpoint_lossless(
-                                    cp,
-                                    8453,
-                                    &rec_cfg.acquisition_dataset_kind,
-                                    start,
-                                    OPEN_ENDED_RANGE_END,
-                                    missed,
-                                )
-                                .await
-                                {
-                                    error!(block = missed, error = %e, "Direct recovery checkpoint enqueue failed");
-                                }
-                            }
-                        }
-                    }
-                    rec_coord_worker.finish_work(missed, succeeded, rec_telem.as_ref()).await;
-                }
-            }
-        }
-    });
 
     let mut blocks_seen: u64 = 0;
     if let Some(ev) = pending_startup_ev.take() {
@@ -1158,6 +1141,7 @@ async fn run_ws_monitor(
             live_stream_start,
             cfg,
             latest_block_tx,
+            shutdown_rx,
             telemetry,
         )
         .await?;
@@ -1228,7 +1212,9 @@ async fn run_ws_monitor(
                             unrecovered_count,
                         });
                         for &missed in &missed_blocks {
-                            let _ = rec_coord.enqueue_lossless(missed, &rec_tx, telemetry).await?;
+                            let _ = rec_coord
+                                .enqueue_lossless(missed, &rec_tx, shutdown_rx, telemetry)
+                                .await?;
                         }
                     }
                     BlockDeliveryAction::ProcessRealtime => {
@@ -1266,6 +1252,7 @@ async fn run_ws_monitor(
                             live_stream_start,
                             cfg,
                             latest_block_tx,
+                            shutdown_rx,
                             telemetry,
                         )
                         .await?;
@@ -1295,6 +1282,7 @@ async fn run_ws_monitor(
                             live_stream_start,
                             cfg,
                             latest_block_tx,
+                            shutdown_rx,
                             telemetry,
                         )
                         .await?;
@@ -1304,7 +1292,8 @@ async fn run_ws_monitor(
         }
     }
     recv_handle.abort();
-    rec_handle.abort();
+    drop(rec_tx);
+    rec_handle.await.context("Recovery worker task panicked")??;
     Ok(())
 }
 
@@ -1343,6 +1332,157 @@ impl RecoveryState {
     }
 }
 
+/// Processes a single recovery block: separates scan success from durable checkpoint confirmation.
+/// Never marks `missed` scanned in `rec_coord` unless both the scan and required checkpoint
+/// persistence succeed; propagates persistence errors and handles mid-scan cancellation safely.
+#[allow(clippy::too_many_arguments)]
+async fn process_recovery_block<F, Fut>(
+    missed: u64,
+    rec_delivery: &mut BlockDeliveryTracker,
+    rec_coord: &RecoveryCoordinator,
+    checkpoint_handle: Option<&CheckpointPersistenceHandle>,
+    stream_start: Option<u64>,
+    dataset_kind: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    telemetry: Option<&TelemetrySink>,
+    scan_fn: F,
+) -> Result<bool>
+where
+    F: FnMut(u64, BlockId) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    if !rec_coord.try_start_work(missed, telemetry).await {
+        return Ok(false);
+    }
+
+    let missed_slice = [missed];
+    let scan_ok = tokio::select! {
+        _ = shutdown_rx.changed() => {
+            if *shutdown_rx.borrow() {
+                rec_coord.finish_work(missed, false, telemetry).await;
+                return Ok(false);
+            }
+            false
+        }
+        outcomes = recover_missed_blocks_with(rec_delivery, &missed_slice, telemetry, scan_fn) => {
+            outcomes.first().map(|&(_, ok)| ok).unwrap_or(false)
+        }
+    };
+
+    if !scan_ok {
+        rec_coord.finish_work(missed, false, telemetry).await;
+        return Ok(false);
+    }
+
+    if let Some(cp) = checkpoint_handle {
+        let Some(start) = stream_start else {
+            rec_coord.finish_work(missed, false, telemetry).await;
+            anyhow::bail!(
+                "Recovery checkpoint persistence requested for block {missed} before live_stream_start was initialized"
+            );
+        };
+        if missed >= start {
+            if let Err(e) = enqueue_checkpoint_lossless_confirmed(
+                cp,
+                8453,
+                dataset_kind,
+                start,
+                OPEN_ENDED_RANGE_END,
+                missed,
+            )
+            .await
+            {
+                error!(
+                    block = missed,
+                    error = %e,
+                    "Direct recovery checkpoint persistence failed; block NOT marked scanned"
+                );
+                rec_coord.finish_work(missed, false, telemetry).await;
+                return Err(e);
+            }
+        }
+    }
+
+    rec_coord.finish_work(missed, true, telemetry).await;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_recovery_worker<T, P>(
+    http_provider: P,
+    cfg: SystemConfig,
+    watchlist: Vec<WatchedPair>,
+    tx: mpsc::Sender<ArbitrageSignal>,
+    telemetry: Option<TelemetrySink>,
+    rec_coord: Arc<RecoveryCoordinator>,
+    rpc_scheduler: Arc<GlobalRpcScheduler>,
+    checkpoint_handle: Option<CheckpointPersistenceHandle>,
+    stream_start_rx: watch::Receiver<Option<u64>>,
+    mut rec_rx: mpsc::Receiver<u64>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<Result<()>>
+where
+    T: Transport + Clone + 'static,
+    P: Provider<T> + Clone + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
+        let mut rec_delivery = BlockDeliveryTracker::default();
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                maybe_blk = rec_rx.recv() => {
+                    let Some(missed) = maybe_blk else {
+                        break;
+                    };
+                    let start = *stream_start_rx.borrow();
+                    let http_ref = &http_provider;
+                    let cfg_ref = &cfg;
+                    let wl_ref = &watchlist;
+                    let sig_tx_ref = &tx;
+                    let telem_ref = telemetry.as_ref();
+                    let sched_ref = &rpc_scheduler;
+                    let _ = process_recovery_block(
+                        missed,
+                        &mut rec_delivery,
+                        &rec_coord,
+                        checkpoint_handle.as_ref(),
+                        start,
+                        &cfg.acquisition_dataset_kind,
+                        &mut shutdown_rx,
+                        telem_ref,
+                        |blk, bid| async move {
+                            scan_watchlist(
+                                http_ref,
+                                blk,
+                                Some(bid),
+                                None,
+                                true,
+                                ScanMode::ExactBlock,
+                                cfg_ref,
+                                wl_ref,
+                                sig_tx_ref,
+                                telem_ref,
+                                sched_ref,
+                            )
+                            .await
+                            .map(|_| ())
+                        },
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Handles exact-block scan outcomes for both startup-handoff and ordinary realtime WS scans:
 /// - On success: marks the block scanned in `rec_coord` and checkpoints it directly.
 /// - On failure: classifies and emits `BlockScanFailed` without marking scanned/checkpointed,
@@ -1357,14 +1497,14 @@ async fn handle_exact_block_scan_outcome(
     live_stream_start: Option<u64>,
     cfg: &SystemConfig,
     latest_block_tx: &watch::Sender<u64>,
+    shutdown_rx: &mut watch::Receiver<bool>,
     telemetry: Option<&TelemetrySink>,
 ) -> Result<()> {
     match scan_res {
         Ok(blk) => {
-            rec_coord.mark_realtime_scanned(block_number).await;
             if let (Some(cp), Some(start)) = (checkpoint_handle, live_stream_start) {
                 if block_number >= start {
-                    enqueue_checkpoint_lossless(
+                    enqueue_checkpoint_lossless_confirmed(
                         cp,
                         8453,
                         &cfg.acquisition_dataset_kind,
@@ -1375,6 +1515,7 @@ async fn handle_exact_block_scan_outcome(
                     .await?;
                 }
             }
+            rec_coord.mark_realtime_scanned(block_number).await;
             if blk > block_number {
                 let _ = latest_block_tx.send(blk);
             }
@@ -1394,7 +1535,9 @@ async fn handle_exact_block_scan_outcome(
                 failure_kind,
                 error_summary: Some(summary),
             });
-            let _ = rec_coord.enqueue_lossless(block_number, rec_tx, telemetry).await?;
+            let _ = rec_coord
+                .enqueue_lossless(block_number, rec_tx, shutdown_rx, telemetry)
+                .await?;
         }
     }
     Ok(())
@@ -1491,19 +1634,30 @@ impl RecoveryCoordinator {
 
     /// Losslessly schedules `blk` for recovery: deduplicates already-covered/pending/in-flight blocks,
     /// yields cooperatively on bounded queue saturation without dropping blocks or blocking Tokio OS threads,
-    /// and returns `Err` if the recovery channel closes.
+    /// can be interrupted immediately by `shutdown_rx`, and returns `Err` if the recovery channel closes.
     async fn enqueue_lossless(
         &self,
         blk: u64,
         tx: &mpsc::Sender<u64>,
+        shutdown_rx: &mut watch::Receiver<bool>,
         telemetry: Option<&TelemetrySink>,
     ) -> Result<bool> {
         loop {
+            if *shutdown_rx.borrow() {
+                anyhow::bail!("Shutdown requested while scheduling recovery for block {blk}");
+            }
             match self.try_enqueue_status(blk, tx, telemetry).await {
                 RecoveryEnqueueStatus::Enqueued => return Ok(true),
                 RecoveryEnqueueStatus::AlreadyCoveredOrScheduled => return Ok(false),
                 RecoveryEnqueueStatus::QueueFull => {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                anyhow::bail!("Shutdown requested while waiting for recovery queue capacity for block {blk}");
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                    }
                 }
                 RecoveryEnqueueStatus::ChannelClosed => {
                     anyhow::bail!("Recovery channel closed while scheduling block {blk}");
@@ -3536,12 +3690,14 @@ mod tests {
             let mut delivery = BlockDeliveryTracker::default();
             let rec_coord = RecoveryCoordinator::new(100);
             let (rec_tx, mut rec_rx) = mpsc::channel(16);
+            let (_sh_tx, mut sh_rx) = watch::channel(false);
             let pending = reconcile_startup_handoff(
                 &backfill,
                 &mut delivery,
                 &rec_coord,
                 &rec_tx,
                 vec![mk_hdr(1007)],
+                &mut sh_rx,
                 None,
             )
             .await
@@ -3563,12 +3719,14 @@ mod tests {
             let mut delivery = BlockDeliveryTracker::default();
             let rec_coord = RecoveryCoordinator::new(100);
             let (rec_tx, mut rec_rx) = mpsc::channel(16);
+            let (_sh_tx, mut sh_rx) = watch::channel(false);
             let pending = reconcile_startup_handoff(
                 &backfill,
                 &mut delivery,
                 &rec_coord,
                 &rec_tx,
                 vec![mk_hdr(1005), mk_hdr(1006), mk_hdr(1007), mk_hdr(1008)],
+                &mut sh_rx,
                 None,
             )
             .await
@@ -3590,12 +3748,14 @@ mod tests {
             let mut delivery = BlockDeliveryTracker::default();
             let rec_coord = RecoveryCoordinator::new(100);
             let (rec_tx, mut rec_rx) = mpsc::channel(16);
+            let (_sh_tx, mut sh_rx) = watch::channel(false);
             let pending = reconcile_startup_handoff(
                 &backfill,
                 &mut delivery,
                 &rec_coord,
                 &rec_tx,
                 vec![mk_hdr(1005)],
+                &mut sh_rx,
                 None,
             )
             .await
@@ -3616,12 +3776,14 @@ mod tests {
             let mut delivery = BlockDeliveryTracker::default();
             let rec_coord = RecoveryCoordinator::new(100);
             let (rec_tx, mut rec_rx) = mpsc::channel(16);
+            let (_sh_tx, mut sh_rx) = watch::channel(false);
             let pending = reconcile_startup_handoff(
                 &backfill,
                 &mut delivery,
                 &rec_coord,
                 &rec_tx,
                 vec![mk_hdr(1009)],
+                &mut sh_rx,
                 None,
             )
             .await
@@ -3645,12 +3807,14 @@ mod tests {
             let mut delivery = BlockDeliveryTracker::default();
             let rec_coord = RecoveryCoordinator::new(100);
             let (rec_tx, mut rec_rx) = mpsc::channel(16);
+            let (_sh_tx, mut sh_rx) = watch::channel(false);
             let pending = reconcile_startup_handoff(
                 &backfill,
                 &mut delivery,
                 &rec_coord,
                 &rec_tx,
                 vec![mk_hdr(1003), mk_hdr(1004), mk_hdr(1005)],
+                &mut sh_rx,
                 None,
             )
             .await
@@ -3701,7 +3865,7 @@ mod tests {
             let mut delivery = BlockDeliveryTracker::default();
             let rec_coord = RecoveryCoordinator::new(100);
             let (rec_tx, mut rec_rx) = mpsc::channel(16);
-            let _ = reconcile_startup_handoff(&bf, &mut delivery, &rec_coord, &rec_tx, vec![], None)
+            let _ = reconcile_startup_handoff(&bf, &mut delivery, &rec_coord, &rec_tx, vec![], &mut sh_rx, None)
                 .await
                 .unwrap();
             let missed = rec_rx.try_recv().unwrap();
@@ -3763,7 +3927,7 @@ mod tests {
             let mut delivery = BlockDeliveryTracker::default();
             let rec_coord = RecoveryCoordinator::new(100);
             let (rec_tx, mut rec_rx) = mpsc::channel(16);
-            let _ = reconcile_startup_handoff(&bf, &mut delivery, &rec_coord, &rec_tx, vec![], None)
+            let _ = reconcile_startup_handoff(&bf, &mut delivery, &rec_coord, &rec_tx, vec![], &mut sh_rx, None)
                 .await
                 .unwrap();
             let missed = rec_rx.try_recv().unwrap();
@@ -3933,12 +4097,14 @@ mod tests {
             }
         });
 
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
         let pending = reconcile_startup_handoff(
             &backfill,
             &mut delivery,
             &rec_coord,
             &rec_tx,
             vec![mk_hdr(1008)],
+            &mut sh_rx,
             None,
         )
         .await
@@ -4025,6 +4191,7 @@ mod tests {
         let rec_coord = RecoveryCoordinator::new(100);
         let (rec_tx, mut rec_rx) = mpsc::channel(16);
         let (blk_tx, _blk_rx) = watch::channel(1005_u64);
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
         let (telem_tx, mut telem_rx) = mpsc::channel(32);
         let sink: TelemetrySink = (telem_tx, Arc::new(TelemetryCounters::default()));
 
@@ -4038,6 +4205,7 @@ mod tests {
             Some(1005),
             &cfg,
             &blk_tx,
+            &mut sh_rx,
             Some(&sink),
         )
         .await
@@ -4062,6 +4230,7 @@ mod tests {
             Some(1005),
             &cfg,
             &blk_tx,
+            &mut sh_rx,
             Some(&sink),
         )
         .await
@@ -4085,6 +4254,7 @@ mod tests {
             Some(1005),
             &cfg,
             &blk_tx,
+            &mut sh_rx,
             Some(&sink),
         )
         .await
@@ -4098,6 +4268,7 @@ mod tests {
             Some(1005),
             &cfg,
             &blk_tx,
+            &mut sh_rx,
             Some(&sink),
         )
         .await
@@ -4153,10 +4324,11 @@ mod tests {
 
         let rec_coord = RecoveryCoordinator::new(100);
         let (rec_tx, mut rec_rx) = mpsc::channel(8);
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
 
         // Duplicate scheduling for 2001 only enqueues once
-        assert!(rec_coord.enqueue_lossless(2001, &rec_tx, None).await.unwrap());
-        assert!(!rec_coord.enqueue_lossless(2001, &rec_tx, None).await.unwrap());
+        assert!(rec_coord.enqueue_lossless(2001, &rec_tx, &mut sh_rx, None).await.unwrap());
+        assert!(!rec_coord.enqueue_lossless(2001, &rec_tx, &mut sh_rx, None).await.unwrap());
         assert_eq!(rec_rx.try_recv().unwrap(), 2001);
         assert!(rec_rx.try_recv().is_err());
 
@@ -4170,5 +4342,279 @@ mod tests {
         assert_eq!(st.last_contiguous_block, Some(2000));
 
         let _ = std::fs::remove_file(&db);
+    }
+
+    // Phase 0.7.0.2.4 Tests A & B: Startup backlog exceeding capacity=1 with active recovery worker
+    // (would deadlock if reconcile_startup_handoff ran before the recovery worker was spawned).
+    #[tokio::test]
+    async fn test_startup_backlog_exceeding_capacity_does_not_deadlock_with_active_worker() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_startup_nodeadlock_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        let store = DataCompletenessStore::new(&db).unwrap();
+        store.initialize_live_baseline(8453, "startup_nodeadlock", 1000).unwrap();
+        drop(store);
+
+        let cp = CheckpointPersistenceWorker::spawn(&db, 4).unwrap();
+        let cp_handle = cp.handle().unwrap();
+        enqueue_checkpoint_lossless(&cp_handle, 8453, "startup_nodeadlock", 1000, OPEN_ENDED_RANGE_END, 1000)
+            .await
+            .unwrap();
+
+        let rec_coord = Arc::new(RecoveryCoordinator::new(200));
+        let (rec_tx, mut rec_rx) = mpsc::channel(1); // capacity 1 << 16 failed/missing blocks
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
+        let (stream_start_tx, stream_start_rx) = watch::channel(Some(1000_u64));
+
+        // Spawn recovery consumer BEFORE reconcile_startup_handoff (production ordering in run_ws_monitor)
+        let coord_w = Arc::clone(&rec_coord);
+        let cp_w = cp_handle.clone();
+        let mut sh_w = sh_rx.clone();
+        let s_rx = stream_start_rx;
+        let rec_worker = tokio::spawn(async move {
+            let mut rec_delivery = BlockDeliveryTracker::default();
+            while let Some(missed) = rec_rx.recv().await {
+                let start = *s_rx.borrow();
+                process_recovery_block(
+                    missed,
+                    &mut rec_delivery,
+                    &coord_w,
+                    Some(&cp_w),
+                    start,
+                    "startup_nodeadlock",
+                    &mut sh_w,
+                    None,
+                    |_b, _id| async { Ok(()) },
+                )
+                .await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+
+        let backfill = LiveBackfillResult {
+            stream_start: 1000,
+            reconciled_head: 1015,
+            succeeded_blocks: vec![1000],
+            failed_blocks: (1001..=1015).collect(), // 15 failed backfill blocks on cap=1 channel
+        };
+        let mut delivery = BlockDeliveryTracker::default();
+
+        // Must complete without deadlock within timeout; also schedules intermediate gaps 1016..=1018
+        let pending = tokio::time::timeout(
+            Duration::from_secs(5),
+            reconcile_startup_handoff(
+                &backfill,
+                &mut delivery,
+                &rec_coord,
+                &rec_tx,
+                vec![mk_hdr(1019)],
+                &mut sh_rx,
+                None,
+            ),
+        )
+        .await
+        .expect("startup handoff deadlocked")
+        .unwrap();
+        assert_eq!(pending.map(|e| e.block_number), Some(1019));
+        enqueue_checkpoint_lossless_confirmed(
+            &cp_handle,
+            8453,
+            "startup_nodeadlock",
+            1000,
+            OPEN_ENDED_RANGE_END,
+            1019,
+        )
+        .await
+        .unwrap();
+        rec_coord.mark_realtime_scanned(1019).await;
+
+        drop(stream_start_tx);
+        drop(rec_tx);
+        rec_worker.await.unwrap().unwrap();
+        drop(cp_handle);
+
+        let st = cp.shutdown_and_drain().unwrap();
+        assert_eq!(st.last_contiguous_block, Some(1019));
+        assert_eq!(rec_coord.state.lock().await.scanned.len(), 20); // 1000..=1019
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    // Phase 0.7.0.2.4 Test C: Shutdown while producer is waiting on a full recovery queue
+    #[tokio::test]
+    async fn test_shutdown_while_waiting_on_full_recovery_queue_terminates_cleanly() {
+        let rec_coord = Arc::new(RecoveryCoordinator::new(100));
+        let (rec_tx, _rec_rx) = mpsc::channel(1);
+        let (sh_tx, mut sh_rx) = watch::channel(false);
+
+        // Fill capacity=1 channel with block 100
+        assert!(rec_coord.enqueue_lossless(100, &rec_tx, &mut sh_rx, None).await.unwrap());
+
+        let coord_c = Arc::clone(&rec_coord);
+        let tx_c = rec_tx.clone();
+        let mut sh_c = sh_rx.clone();
+        let producer = tokio::spawn(async move {
+            coord_c.enqueue_lossless(101, &tx_c, &mut sh_c, None).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        sh_tx.send(true).unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), producer)
+            .await
+            .expect("enqueue_lossless hung on shutdown")
+            .unwrap();
+        assert!(res.is_err());
+        let st = rec_coord.state.lock().await;
+        assert!(!st.scanned.contains(&101));
+        assert!(!st.pending.contains(&101));
+    }
+
+    // Phase 0.7.0.2.4 Test D: Checkpoint persistence failure after successful scan
+    #[tokio::test]
+    async fn test_recovery_checkpoint_persistence_failure_prevents_scanned_and_propagates() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_rec_cp_fail_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        let store = DataCompletenessStore::new(&db).unwrap();
+        store.initialize_live_baseline(8453, "rec_cp_fail", 2000).unwrap();
+        drop(store);
+
+        let cp = CheckpointPersistenceWorker::spawn(&db, 8).unwrap();
+        let cp_handle = cp.handle().unwrap();
+        enqueue_checkpoint_lossless_confirmed(
+            &cp_handle,
+            8453,
+            "rec_cp_fail",
+            2000,
+            OPEN_ENDED_RANGE_END,
+            2000,
+        )
+        .await
+        .unwrap();
+
+        // Force SQLite write failure for subsequent recovery block 2001
+        {
+            let store = DataCompletenessStore::new(&db).unwrap();
+            store.drop_completed_blocks_table_for_test().unwrap();
+        }
+
+        let rec_coord = RecoveryCoordinator::new(100);
+        let (rec_tx, _rec_rx) = mpsc::channel(8);
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
+        assert!(rec_coord.enqueue_lossless(2001, &rec_tx, &mut sh_rx, None).await.unwrap());
+
+        let mut rec_delivery = BlockDeliveryTracker::default();
+        let err = process_recovery_block(
+            2001,
+            &mut rec_delivery,
+            &rec_coord,
+            Some(&cp_handle),
+            Some(2000),
+            "rec_cp_fail",
+            &mut sh_rx,
+            None,
+            |_b, _id| async { Ok(()) }, // scan succeeds, checkpoint persistence fails!
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Checkpoint SQLite write failed"));
+
+        // Must NOT be marked scanned in RecoveryCoordinator
+        {
+            let st = rec_coord.state.lock().await;
+            assert!(!st.scanned.contains(&2001));
+            assert!(!st.in_flight.contains(&2001));
+        }
+
+        drop(cp_handle);
+        let drain_err = cp.shutdown_and_drain().unwrap_err();
+        assert!(drain_err.to_string().contains("write error"));
+
+        let store = DataCompletenessStore::new(&db).unwrap();
+        assert_eq!(
+            store.latest_live_stream_checkpoint(8453, "rec_cp_fail").unwrap(),
+            Some((2000, OPEN_ENDED_RANGE_END, Some(2000)))
+        );
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    // Phase 0.7.0.2.4 Test E: Recovery cancellation during an in-flight scan
+    #[tokio::test]
+    async fn test_recovery_cancellation_during_inflight_scan_leaves_block_recoverable() {
+        let rec_coord = Arc::new(RecoveryCoordinator::new(100));
+        let (rec_tx, _rec_rx) = mpsc::channel(8);
+        let (sh_tx, mut sh_rx) = watch::channel(false);
+        assert!(rec_coord.enqueue_lossless(3002, &rec_tx, &mut sh_rx, None).await.unwrap());
+
+        let coord_c = Arc::clone(&rec_coord);
+        let mut sh_c = sh_rx.clone();
+        let worker = tokio::spawn(async move {
+            let mut rec_delivery = BlockDeliveryTracker::default();
+            process_recovery_block(
+                3002,
+                &mut rec_delivery,
+                &coord_c,
+                None,
+                Some(3000),
+                "cancel_inflight",
+                &mut sh_c,
+                None,
+                |_b, _id| async {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok(())
+                },
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sh_tx.send(true).unwrap();
+
+        let completed = tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .expect("in-flight recovery did not cancel promptly")
+            .unwrap()
+            .unwrap();
+        assert!(!completed);
+
+        let st = rec_coord.state.lock().await;
+        assert!(!st.scanned.contains(&3002));
+        assert!(!st.in_flight.contains(&3002));
+    }
+
+    // Phase 0.7.0.2.4 Test F: Closed recovery channel and duplicate saturation bounds
+    #[tokio::test]
+    async fn test_closed_recovery_channel_and_duplicate_saturation_bounds() {
+        let rec_coord = RecoveryCoordinator::new(100);
+        let (rec_tx, rec_rx) = mpsc::channel(2);
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
+        drop(rec_rx);
+
+        // Closed receiver must return Err immediately without spinning
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            rec_coord.enqueue_lossless(4001, &rec_tx, &mut sh_rx, None),
+        )
+        .await
+        .expect("enqueue_lossless spun on closed channel")
+        .unwrap_err();
+        assert!(err.to_string().contains("closed"));
+
+        // Duplicate pending/in-flight/scanned deduplication on open bounded channel
+        let (tx2, mut rx2) = mpsc::channel(2);
+        assert!(rec_coord.enqueue_lossless(4002, &tx2, &mut sh_rx, None).await.unwrap());
+        assert!(!rec_coord.enqueue_lossless(4002, &tx2, &mut sh_rx, None).await.unwrap());
+        assert!(rec_coord.try_start_work(4002, None).await);
+        assert!(!rec_coord.enqueue_lossless(4002, &tx2, &mut sh_rx, None).await.unwrap());
+        rec_coord.finish_work(4002, true, None).await;
+        assert!(!rec_coord.enqueue_lossless(4002, &tx2, &mut sh_rx, None).await.unwrap());
+        assert_eq!(rx2.try_recv().unwrap(), 4002);
+        assert!(rx2.try_recv().is_err());
     }
 }
