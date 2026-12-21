@@ -1619,6 +1619,7 @@ where
 
     let (leg2_calls, leg2_route_to_unique) =
         deduplicate_leg2_calls(&routes, &route_to_leg1_idx, &decoded_unique_leg1);
+    let leg2_calls_raw = leg2_route_to_unique.len();
     let leg2_calls_total = leg2_calls.len();
     let cpu_leg1_us = cpu_leg1_started.elapsed().as_micros() as u64;
 
@@ -1642,6 +1643,7 @@ where
             prefilter_us: 0,
             leg1_calls_total,
             leg1_calls_ok,
+            leg2_calls_raw: 0,
             leg2_calls_total: 0,
             leg2_calls_ok: 0,
             usable_routes: 0,
@@ -1804,6 +1806,7 @@ where
         prefilter_us: total_prefilter_us,
         leg1_calls_total,
         leg1_calls_ok,
+        leg2_calls_raw,
         leg2_calls_total,
         leg2_calls_ok,
         usable_routes,
@@ -2349,5 +2352,74 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(50));
 
         rec_worker.abort();
+    }
+
+    #[tokio::test]
+    async fn test_global_rpc_scheduler_sustained_realtime_and_bounded_recovery() {
+        let scheduler = Arc::new(GlobalRpcScheduler::new(4, 15));
+        let rt_done = Arc::new(AtomicU64::new(0));
+        let rec_done = Arc::new(AtomicU64::new(0));
+
+        // Sustained realtime bursts (6 requests) alongside 3 recovery requests
+        let sched_rt = Arc::clone(&scheduler);
+        let rt_cnt = Arc::clone(&rt_done);
+        let rt_task = tokio::spawn(async move {
+            for _ in 0..6 {
+                let (p, _, _, _) = sched_rt.acquire_rpc_slot(RpcPriority::Realtime).await;
+                sleep(Duration::from_millis(10)).await;
+                rt_cnt.fetch_add(1, Ordering::SeqCst);
+                drop(p);
+            }
+        });
+
+        let sched_rec = Arc::clone(&scheduler);
+        let rec_cnt = Arc::clone(&rec_done);
+        let rec_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (p, _, _, _) = sched_rec.acquire_rpc_slot(RpcPriority::Recovery).await;
+                sleep(Duration::from_millis(10)).await;
+                rec_cnt.fetch_add(1, Ordering::SeqCst);
+                drop(p);
+            }
+        });
+
+        rt_task.await.unwrap();
+        rec_task.await.unwrap();
+        assert_eq!(rt_done.load(Ordering::SeqCst), 6);
+        assert_eq!(rec_done.load(Ordering::SeqCst), 3);
+        assert_eq!(scheduler.rt_waiting.load(Ordering::SeqCst), 0);
+        assert_eq!(scheduler.rt_in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(scheduler.rec_in_flight.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_global_rpc_scheduler_cancellation_safety() {
+        let scheduler = Arc::new(GlobalRpcScheduler::new(1, 20));
+        // Hold the single permit
+        let (held, _, _, _) = scheduler.acquire_rpc_slot(RpcPriority::Realtime).await;
+
+        // Spawn a waiting realtime task and a waiting recovery task, then abort both mid-wait
+        let s1 = Arc::clone(&scheduler);
+        let h_rt = tokio::spawn(async move {
+            let _ = s1.acquire_rpc_slot(RpcPriority::Realtime).await;
+        });
+        let s2 = Arc::clone(&scheduler);
+        let h_rec = tokio::spawn(async move {
+            let _ = s2.acquire_rpc_slot(RpcPriority::Recovery).await;
+        });
+
+        sleep(Duration::from_millis(20)).await;
+        h_rt.abort();
+        h_rec.abort();
+        let _ = h_rt.await;
+        let _ = h_rec.await;
+        drop(held);
+
+        // Counters and semaphore permits must be completely clean after cancellation
+        assert_eq!(scheduler.rt_waiting.load(Ordering::SeqCst), 0);
+        assert_eq!(scheduler.rt_in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(scheduler.rec_in_flight.load(Ordering::SeqCst), 0);
+        let (p_next, _, _, _) = scheduler.acquire_rpc_slot(RpcPriority::Realtime).await;
+        drop(p_next);
     }
 }

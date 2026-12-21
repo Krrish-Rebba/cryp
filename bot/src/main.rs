@@ -4,11 +4,22 @@ use shared::ledger::VirtualLedger;
 use shared::types::{
     ArbitrageSignal, PipelineTelemetryEvent, ScanMode, SimulatedTrade, TelemetryCounters,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FilteredCandidateRecord {
+    block_number: u64,
+    symbol: String,
+    reason: &'static str,
+    gross_wei: u128,
+    min_cost_floor_wei: u128,
+    ratio_bps: u64,
+    prefilter_us: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PercentileStats {
@@ -42,6 +53,8 @@ struct LatencyTelemetryAggregator {
     total_scan_wall_us: Vec<u64>,
     rpc_request_start_interval_us: Vec<u64>,
     rpc_request_count: u64,
+    rt_rpc_requests: u64,
+    rec_rpc_requests: u64,
     route_compute_us: Vec<u64>,
     prefilter_us: Vec<u64>,
     signal_queue_wait_us: Vec<u64>,
@@ -49,6 +62,7 @@ struct LatencyTelemetryAggregator {
     total_header_to_sim_us: Vec<u64>,
     leg1_calls_total: u64,
     leg1_calls_ok: u64,
+    leg2_calls_raw: u64,
     leg2_calls_total: u64,
     leg2_calls_ok: u64,
     usable_routes: u64,
@@ -59,6 +73,7 @@ struct LatencyTelemetryAggregator {
     filter_by_symbol: BTreeMap<String, u64>,
     filter_max_gross_wei: u128,
     filter_floor_ratio_bps: Vec<u64>,
+    filtered_samples: VecDeque<FilteredCandidateRecord>,
     stale_signals: u64,
     simulated_total: u64,
     simulated_approved: u64,
@@ -108,6 +123,7 @@ impl LatencyTelemetryAggregator {
                 prefilter_us,
                 leg1_calls_total,
                 leg1_calls_ok,
+                leg2_calls_raw,
                 leg2_calls_total,
                 leg2_calls_ok,
                 usable_routes,
@@ -117,8 +133,10 @@ impl LatencyTelemetryAggregator {
             } => {
                 if is_recovery {
                     self.blocks_scanned_recovery += 1;
+                    self.rec_rpc_requests += rpc_request_count;
                 } else {
                     self.blocks_scanned_realtime += 1;
+                    self.rt_rpc_requests += rpc_request_count;
                 }
                 match scan_mode {
                     ScanMode::ExactBlock => {
@@ -136,6 +154,7 @@ impl LatencyTelemetryAggregator {
                 self.rpc_request_count += rpc_request_count;
                 self.leg1_calls_total += leg1_calls_total as u64;
                 self.leg1_calls_ok += leg1_calls_ok as u64;
+                self.leg2_calls_raw += leg2_calls_raw as u64;
                 self.leg2_calls_total += leg2_calls_total as u64;
                 self.leg2_calls_ok += leg2_calls_ok as u64;
                 self.usable_routes += usable_routes as u64;
@@ -264,24 +283,39 @@ impl LatencyTelemetryAggregator {
                 false
             }
             PipelineTelemetryEvent::SignalFilteredOut {
+                block_number,
                 symbol,
                 reason,
                 gross_wei,
                 min_cost_floor_wei,
                 prefilter_us,
-                ..
             } => {
                 self.filtered_out += 1;
                 *self.filter_reasons.entry(reason).or_insert(0) += 1;
-                *self.filter_by_symbol.entry(symbol).or_insert(0) += 1;
+                *self.filter_by_symbol.entry(symbol.clone()).or_insert(0) += 1;
                 if gross_wei > self.filter_max_gross_wei {
                     self.filter_max_gross_wei = gross_wei;
                 }
-                if min_cost_floor_wei > 0 {
-                    let ratio_bps = (gross_wei.saturating_mul(10_000) / min_cost_floor_wei)
+                let ratio_bps = if min_cost_floor_wei > 0 {
+                    let r = (gross_wei.saturating_mul(10_000) / min_cost_floor_wei)
                         .min(u64::MAX as u128) as u64;
-                    Self::push_capped(&mut self.filter_floor_ratio_bps, ratio_bps);
+                    Self::push_capped(&mut self.filter_floor_ratio_bps, r);
+                    r
+                } else {
+                    0
+                };
+                if self.filtered_samples.len() >= 50 {
+                    self.filtered_samples.pop_front();
                 }
+                self.filtered_samples.push_back(FilteredCandidateRecord {
+                    block_number,
+                    symbol,
+                    reason,
+                    gross_wei,
+                    min_cost_floor_wei,
+                    ratio_bps,
+                    prefilter_us,
+                });
                 Self::push_capped(&mut self.prefilter_us, prefilter_us);
                 false
             }
@@ -479,12 +513,16 @@ async fn main() -> Result<()> {
                     dups = agg.duplicate_headers,
                     ooo = agg.out_of_order_headers,
                     rpc_req_count = agg.rpc_request_count,
+                    rt_rpc_req = agg.rt_rpc_requests,
+                    rec_rpc_req = agg.rec_rpc_requests,
                     rpc_errors = agg.rpc_errors,
                     rpc_429_errors = agg.rpc_429_errors,
                     rpc_retries = agg.rpc_retries,
                     leg1_calls_total = agg.leg1_calls_total,
                     leg1_calls_ok = agg.leg1_calls_ok,
+                    leg2_calls_raw = agg.leg2_calls_raw,
                     leg2_calls_total = agg.leg2_calls_total,
+                    leg2_dedup_saved = agg.leg2_calls_raw.saturating_sub(agg.leg2_calls_total),
                     leg2_calls_ok = agg.leg2_calls_ok,
                     usable_routes = agg.usable_routes,
                     raw = agg.raw_candidates,
@@ -494,6 +532,7 @@ async fn main() -> Result<()> {
                     filter_by_symbol = ?agg.filter_by_symbol,
                     filter_max_gross_wei = agg.filter_max_gross_wei,
                     filter_floor_ratio_bps = ?LatencyTelemetryAggregator::percentiles_u64(&agg.filter_floor_ratio_bps),
+                    filtered_samples = ?agg.filtered_samples,
                     stale = agg.stale_signals,
                     sim_total = agg.simulated_total,
                     sim_ok = agg.simulated_approved,
@@ -632,6 +671,7 @@ mod tests {
             prefilter_us: 5,
             leg1_calls_total: 10,
             leg1_calls_ok: 8,
+            leg2_calls_raw: 10,
             leg2_calls_total: 8,
             leg2_calls_ok: 6,
             usable_routes: 6,
@@ -882,6 +922,7 @@ mod tests {
                 prefilter_us: 2,
                 leg1_calls_total: 20,
                 leg1_calls_ok: 18,
+                leg2_calls_raw: 20,
                 leg2_calls_total: 18,
                 leg2_calls_ok: 15,
                 usable_routes: 15,
@@ -911,6 +952,7 @@ mod tests {
             prefilter_us: 2,
             leg1_calls_total: 20,
             leg1_calls_ok: 10,
+            leg2_calls_raw: 12,
             leg2_calls_total: 10,
             leg2_calls_ok: 4,
             usable_routes: 4,
@@ -1025,6 +1067,7 @@ mod tests {
             prefilter_us: 1,
             leg1_calls_total: 10,
             leg1_calls_ok: 10,
+            leg2_calls_raw: 12,
             leg2_calls_total: 10,
             leg2_calls_ok: 10,
             usable_routes: 10,

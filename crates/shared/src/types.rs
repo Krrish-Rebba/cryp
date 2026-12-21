@@ -86,6 +86,7 @@ pub enum PipelineTelemetryEvent {
         prefilter_us: u64,
         leg1_calls_total: usize,
         leg1_calls_ok: usize,
+        leg2_calls_raw: usize,
         leg2_calls_total: usize,
         leg2_calls_ok: usize,
         usable_routes: usize,
