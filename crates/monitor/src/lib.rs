@@ -5246,4 +5246,207 @@ mod tests {
         let _ = cp.shutdown_and_drain().unwrap();
         let _ = std::fs::remove_file(&db);
     }
+
+    // Phase 0.7.0.2.5 Follow-up Test 1: Real CheckpointPersistenceWorker thread panic after
+    // dequeuing command unblocks pending acknowledgement via WorkerExitGuard::drop().
+    #[tokio::test]
+    async fn test_real_checkpoint_worker_panic_after_dequeue_unblocks_ack_and_preserves_cursor() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_real_cp_panic_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        let store = DataCompletenessStore::new(&db).unwrap();
+        store.initialize_live_baseline(8453, "real_cp_panic", 100).unwrap();
+        drop(store);
+
+        let cp = CheckpointPersistenceWorker::spawn_with_panic_on_block_for_test(&db, 4, 101).unwrap();
+        let cp_handle = cp.handle().unwrap();
+
+        // Block 100 commits cleanly
+        enqueue_checkpoint_lossless_confirmed(
+            &cp_handle,
+            8453,
+            "real_cp_panic",
+            100,
+            OPEN_ENDED_RANGE_END,
+            100,
+        )
+        .await
+        .unwrap();
+
+        // Block 101 is dequeued and panics the real worker thread before SQLite write or ack!
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            enqueue_checkpoint_lossless_confirmed(
+                &cp_handle,
+                8453,
+                "real_cp_panic",
+                100,
+                OPEN_ENDED_RANGE_END,
+                101,
+            ),
+        )
+        .await
+        .expect("enqueue_checkpoint_lossless_confirmed hung after real worker panic")
+        .unwrap_err();
+        assert!(err.to_string().contains("terminated unexpectedly"));
+        assert!(cp_handle.is_worker_exited());
+
+        drop(cp_handle);
+        let drain_err = cp.shutdown_and_drain().unwrap_err();
+        assert!(drain_err.to_string().contains("panicked"));
+
+        // Block 101 must NOT be durably checkpointed
+        let store = DataCompletenessStore::new(&db).unwrap();
+        assert_eq!(
+            store.latest_live_stream_checkpoint(8453, "real_cp_panic").unwrap(),
+            Some((100, OPEN_ENDED_RANGE_END, Some(100)))
+        );
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    // Phase 0.7.0.2.5 Follow-up Test 2: Recovery worker panics during startup backpressure
+    #[tokio::test]
+    async fn test_prod_orchestration_recovery_worker_panic_during_startup_backpressure() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_rec_panic_startup_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        let store = DataCompletenessStore::new(&db).unwrap();
+        store.initialize_live_baseline(8453, "rec_panic_startup", 1000).unwrap();
+        drop(store);
+
+        let cp = CheckpointPersistenceWorker::spawn(&db, 8).unwrap();
+        let cp_handle = cp.handle().unwrap();
+        enqueue_checkpoint_lossless_confirmed(
+            &cp_handle,
+            8453,
+            "rec_panic_startup",
+            1000,
+            OPEN_ENDED_RANGE_END,
+            1000,
+        )
+        .await
+        .unwrap();
+
+        let cfg = test_monitor_cfg(&db, "rec_panic_startup");
+        let (latest_tx, _latest_rx) = watch::channel(0_u64);
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
+        let (blk_tx, blk_rx) = mpsc::channel(8);
+
+        let recv_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recv_flag = Arc::clone(&recv_stopped);
+        let recv_handle = tokio::spawn(async move {
+            let _guard = DropFlag(recv_flag);
+            let _keep_tx = blk_tx;
+            std::future::pending::<()>().await;
+        });
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_ws_monitor_lifecycle(
+                &cfg,
+                1, // capacity = 1 << 15 failed backfill blocks
+                Some(&cp_handle),
+                &latest_tx,
+                &mut sh_rx,
+                None,
+                Arc::new(AtomicU64::new(0)),
+                recv_handle,
+                blk_rx,
+                || async { Ok(1015) },
+                |blk, _| async move {
+                    if (1001..=1015).contains(&blk) {
+                        Err(anyhow::anyhow!("backfill fail {blk}"))
+                    } else {
+                        Ok((blk, 0.0, String::new()))
+                    }
+                },
+                |blk, _bid| async move {
+                    panic!("Simulated recovery worker panic on startup block {blk}");
+                },
+            ),
+        )
+        .await
+        .expect("startup backpressure hung after recovery worker panic")
+        .unwrap_err();
+
+        let err_msg = format!("{err:#}");
+        assert!(err_msg.contains("closed") || err_msg.contains("panicked"));
+        assert!(recv_stopped.load(Ordering::SeqCst));
+
+        drop(cp_handle);
+        let st = cp.shutdown_and_drain().unwrap();
+        assert_eq!(st.last_contiguous_block, Some(1000));
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    // Phase 0.7.0.2.5 Follow-up Test 3: Recovery worker panics during normal monitoring
+    #[tokio::test]
+    async fn test_prod_orchestration_recovery_worker_panic_during_normal_monitoring() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_rec_panic_norm_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        let store = DataCompletenessStore::new(&db).unwrap();
+        store.initialize_live_baseline(8453, "rec_panic_norm", 1000).unwrap();
+        drop(store);
+
+        let cp = CheckpointPersistenceWorker::spawn(&db, 8).unwrap();
+        let cp_handle = cp.handle().unwrap();
+        let cfg = test_monitor_cfg(&db, "rec_panic_norm");
+        let (latest_tx, _latest_rx) = watch::channel(0_u64);
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
+        let (blk_tx, blk_rx) = mpsc::channel(8);
+
+        let recv_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recv_flag = Arc::clone(&recv_stopped);
+        let recv_handle = tokio::spawn(async move {
+            let _guard = DropFlag(recv_flag);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = blk_tx.send(mk_hdr(1001)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            // Gap at 1002 triggers recovery worker during normal monitoring
+            let _ = blk_tx.send(mk_hdr(1003)).await;
+            std::future::pending::<()>().await;
+        });
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_ws_monitor_lifecycle(
+                &cfg,
+                4,
+                Some(&cp_handle),
+                &latest_tx,
+                &mut sh_rx,
+                None,
+                Arc::new(AtomicU64::new(0)),
+                recv_handle,
+                blk_rx,
+                || async { Ok(1000) },
+                |blk, _| async move { Ok((blk, 0.0, String::new())) },
+                |blk, _bid| async move {
+                    panic!("Simulated recovery worker panic during normal monitoring at {blk}");
+                },
+            ),
+        )
+        .await
+        .expect("normal monitoring did not exit on recovery worker panic")
+        .unwrap_err();
+
+        assert!(err.to_string().contains("Recovery worker panicked"));
+        assert!(recv_stopped.load(Ordering::SeqCst));
+
+        drop(cp_handle);
+        let st = cp.shutdown_and_drain().unwrap();
+        // 1002 was never recovered -> cursor stops at 1001
+        assert_eq!(st.last_contiguous_block, Some(1001));
+
+        let _ = std::fs::remove_file(&db);
+    }
 }

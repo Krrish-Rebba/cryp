@@ -922,6 +922,23 @@ impl Drop for WorkerExitGuard {
 
 impl CheckpointPersistenceWorker {
     pub fn spawn(db_path: &str, queue_capacity: usize) -> Result<Self> {
+        Self::spawn_internal(db_path, queue_capacity, None)
+    }
+
+    #[doc(hidden)]
+    pub fn spawn_with_panic_on_block_for_test(
+        db_path: &str,
+        queue_capacity: usize,
+        panic_on_block: u64,
+    ) -> Result<Self> {
+        Self::spawn_internal(db_path, queue_capacity, Some(panic_on_block))
+    }
+
+    fn spawn_internal(
+        db_path: &str,
+        queue_capacity: usize,
+        panic_on_block: Option<u64>,
+    ) -> Result<Self> {
         let cap = queue_capacity.max(1);
         // Fail fast if the SQLite checkpoint store cannot be opened/initialized at startup.
         let store = DataCompletenessStore::new(db_path)?;
@@ -944,6 +961,12 @@ impl CheckpointPersistenceWorker {
             .spawn(move || -> Result<()> {
                 let _exit_guard = WorkerExitGuard(w_exit);
                 while let Ok(cmd) = rx.recv() {
+                    if panic_on_block == Some(cmd.block_number) {
+                        panic!(
+                            "Simulated CheckpointPersistenceWorker panic after dequeuing block {}",
+                            cmd.block_number
+                        );
+                    }
                     match store.mark_block_completed(
                         cmd.chain_id,
                         &cmd.dataset_kind,
