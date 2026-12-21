@@ -717,6 +717,20 @@ async fn main() -> Result<()> {
 
     // Background Telemetry Worker (non-blocking; never stalls detection or simulation)
     let durable_recovery = DurableRecoveryLedger::new(&cfg.tax_db_path)?;
+    let session_info = durable_recovery.start_session(env!("CARGO_PKG_VERSION"))?;
+    if session_info.prior_unclean_sessions > 0 {
+        warn!(
+            session_id = session_info.session_id,
+            prior_unclean_sessions = session_info.prior_unclean_sessions,
+            "Detected prior UNCLEAN_INTERRUPTED session(s) on startup"
+        );
+    } else {
+        info!(
+            session_id = session_info.session_id,
+            "Started clean durable recovery session"
+        );
+    }
+    let durable_session_id = session_info.session_id;
     let telem_handle = tokio::spawn(async move {
         let mut agg = LatencyTelemetryAggregator::default();
         let mut durable_write_errors = 0_u64;
@@ -923,6 +937,10 @@ async fn main() -> Result<()> {
             }
         }
         // Final queue-drain flush on shutdown after all telemetry senders are dropped
+        if let Err(e) = durable_recovery.finish_session_clean(durable_session_id) {
+            durable_write_errors = durable_write_errors.saturating_add(1);
+            error!(durable_session_id, durable_write_errors, error = %e, "Failed to mark durable session CLEAN_SHUTDOWN");
+        }
         let final_durable = match durable_recovery.summary() {
             Ok(s) => s,
             Err(e) => {

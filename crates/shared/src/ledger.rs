@@ -576,6 +576,138 @@ mod tests {
         drop(ledger);
         let _ = std::fs::remove_file(&db);
     }
+
+    #[test]
+    fn test_durable_recovery_legacy_schema_migration_and_idempotency() {
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_durable_migration_test.db");
+        let _ = std::fs::remove_file(&db);
+
+        // Create legacy Phase 0.6.10 9-column recovery_blocks table and insert a row
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "CREATE TABLE recovery_blocks (
+                    block_number INTEGER PRIMARY KEY,
+                    discovered INTEGER NOT NULL DEFAULT 0,
+                    enqueued INTEGER NOT NULL DEFAULT 0,
+                    dropped INTEGER NOT NULL DEFAULT 0,
+                    attempted INTEGER NOT NULL DEFAULT 0,
+                    recovered INTEGER NOT NULL DEFAULT 0,
+                    failed INTEGER NOT NULL DEFAULT 0,
+                    permanently_unrecovered INTEGER NOT NULL DEFAULT 0,
+                    updated_at_utc TEXT NOT NULL
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO recovery_blocks (block_number, discovered, enqueued, permanently_unrecovered, updated_at_utc)
+                 VALUES (777, 1, 1, 1, '2026-12-21T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Open twice -> migration must preserve legacy row and be idempotent
+        {
+            let ledger1 = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
+            let s1 = ledger1.summary().unwrap();
+            assert_eq!(s1.observed_blocks, 1);
+            assert_eq!(s1.discovered, 1);
+            assert_eq!(s1.permanently_unrecovered, 1);
+        }
+        {
+            let ledger2 = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
+            let s2 = ledger2.summary().unwrap();
+            assert_eq!(s2.observed_blocks, 1);
+            assert_eq!(s2.permanently_unrecovered, 1);
+        }
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_durable_recovery_interrupted_shutdown_classification() {
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_durable_session_test.db");
+        let _ = std::fs::remove_file(&db);
+
+        // Session 1 starts and simulates crash (no finish_session_clean)
+        {
+            let l1 = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
+            let s1 = l1.start_session("commit_a").unwrap();
+            assert_eq!(s1.prior_unclean_sessions, 0);
+        }
+
+        // Session 2 starts -> must classify Session 1 as UNCLEAN_INTERRUPTED
+        {
+            let l2 = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
+            let s2 = l2.start_session("commit_b").unwrap();
+            assert_eq!(s2.prior_unclean_sessions, 1);
+            assert_eq!(l2.unclean_session_count().unwrap(), 1);
+            l2.finish_session_clean(s2.session_id).unwrap();
+        }
+
+        // Session 3 starts -> prior_unclean_sessions is 0 since Session 2 shut down cleanly
+        {
+            let l3 = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
+            let s3 = l3.start_session("commit_c").unwrap();
+            assert_eq!(s3.prior_unclean_sessions, 0);
+            assert_eq!(l3.unclean_session_count().unwrap(), 1); // historical Session 1 remains recorded
+        }
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_durable_recovery_idempotent_events_and_reconciliation() {
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_durable_events_test.db");
+        let _ = std::fs::remove_file(&db);
+
+        let ledger = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
+        let sess = ledger.start_session("commit_x").unwrap();
+
+        // Duplicate event_key must apply only once
+        let first = ledger
+            .record_idempotent_transition(sess.session_id, "evt_100_exact", 100, "EXACT_SCANNED")
+            .unwrap();
+        let second = ledger
+            .record_idempotent_transition(sess.session_id, "evt_100_exact", 100, "EXACT_SCANNED")
+            .unwrap();
+        assert!(first);
+        assert!(!second);
+
+        let s = ledger.summary().unwrap();
+        assert_eq!(s.exact_scan_events, 1);
+        assert_eq!(s.realtime_scanned_blocks, 1);
+
+        // Reconciliation matches when in-memory counts match durable state
+        let ok_rec = ledger.reconcile_in_memory(1, 0).unwrap();
+        assert!(ok_rec.in_sync);
+        assert!(ok_rec.discrepancies.is_empty());
+
+        // Reconciliation detects mismatch when durable has fewer scanned blocks or mismatched unrecovered
+        let bad_rec = ledger.reconcile_in_memory(5, 2).unwrap();
+        assert!(!bad_rec.in_sync);
+        assert_eq!(bad_rec.discrepancies.len(), 2);
+
+        drop(ledger);
+        let _ = std::fs::remove_file(&db);
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionStartResult {
+    pub session_id: i64,
+    pub prior_unclean_sessions: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DurableReconciliationReport {
+    pub in_sync: bool,
+    pub discrepancies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -659,7 +791,131 @@ impl DurableRecoveryLedger {
             }
         }
 
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS recovery_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                status TEXT NOT NULL,
+                source_commit TEXT NOT NULL,
+                started_at_utc TEXT NOT NULL,
+                ended_at_utc TEXT
+            )",
+            [],
+        )?;
+
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS recovery_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL,
+                event_key TEXT NOT NULL UNIQUE,
+                block_number INTEGER NOT NULL,
+                transition TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL
+            )",
+            [],
+        )?;
+
         Ok(Self { conn })
+    }
+
+    /// Starts a durable session, classifying any prior `ACTIVE` sessions as `UNCLEAN_INTERRUPTED`.
+    pub fn start_session(&self, source_commit: &str) -> Result<SessionStartResult> {
+        let now = Utc::now().to_rfc3339();
+        let prior_unclean = self.conn.execute(
+            "UPDATE recovery_sessions
+             SET status = 'UNCLEAN_INTERRUPTED', ended_at_utc = ?1
+             WHERE status = 'ACTIVE'",
+            params![now],
+        )? as u64;
+
+        self.conn.execute(
+            "INSERT INTO recovery_sessions (status, source_commit, started_at_utc)
+             VALUES ('ACTIVE', ?1, ?2)",
+            params![source_commit, now],
+        )?;
+        let session_id = self.conn.last_insert_rowid();
+        Ok(SessionStartResult {
+            session_id,
+            prior_unclean_sessions: prior_unclean,
+        })
+    }
+
+    /// Marks the given durable session as cleanly shut down.
+    pub fn finish_session_clean(&self, session_id: i64) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE recovery_sessions
+             SET status = 'CLEAN_SHUTDOWN', ended_at_utc = ?1
+             WHERE id = ?2",
+            params![now, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Returns total number of sessions classified as `UNCLEAN_INTERRUPTED`.
+    pub fn unclean_session_count(&self) -> Result<u64> {
+        let cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM recovery_sessions WHERE status = 'UNCLEAN_INTERRUPTED'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(cnt as u64)
+    }
+
+    /// Records a lifecycle transition idempotently by `event_key`.
+    /// Returns `true` if newly inserted and applied, `false` if duplicate `event_key` was ignored.
+    pub fn record_idempotent_transition(
+        &self,
+        session_id: i64,
+        event_key: &str,
+        block_number: u64,
+        transition: &str,
+    ) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO recovery_events (session_id, event_key, block_number, transition, created_at_utc)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id, event_key, block_number as i64, transition, now],
+        )?;
+        if inserted == 0 {
+            return Ok(false);
+        }
+        match transition {
+            "EXACT_SCANNED" => self.mark_exact_scanned(block_number)?,
+            "ENQUEUED" => self.mark_enqueued(block_number)?,
+            "DROPPED" => self.mark_dropped(block_number)?,
+            "ATTEMPTED" => self.mark_attempted(block_number)?,
+            "RECOVERED" => self.mark_recovered(block_number)?,
+            "FAILED" => self.mark_failed(block_number)?,
+            "GAP_UNRECOVERED" => self.mark_gap_unrecovered(block_number)?,
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    /// Reconciles durable ledger counts against in-memory telemetry counts.
+    pub fn reconcile_in_memory(
+        &self,
+        in_memory_exact_ok_blocks: u64,
+        in_memory_perm_unrecovered: u64,
+    ) -> Result<DurableReconciliationReport> {
+        let s = self.summary()?;
+        let mut discrepancies = Vec::new();
+        if s.realtime_scanned_blocks < in_memory_exact_ok_blocks {
+            discrepancies.push(format!(
+                "durable realtime_scanned_blocks ({}) < in_memory_exact_ok_blocks ({})",
+                s.realtime_scanned_blocks, in_memory_exact_ok_blocks
+            ));
+        }
+        if s.permanently_unrecovered != in_memory_perm_unrecovered {
+            discrepancies.push(format!(
+                "durable permanently_unrecovered ({}) != in_memory_perm_unrecovered ({})",
+                s.permanently_unrecovered, in_memory_perm_unrecovered
+            ));
+        }
+        Ok(DurableReconciliationReport {
+            in_sync: discrepancies.is_empty(),
+            discrepancies,
+        })
     }
 
     pub fn mark_enqueued(&self, block_number: u64) -> Result<()> {
