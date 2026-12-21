@@ -706,3 +706,13 @@
     - `raw=14`, `prefiltered=0`, `filtered_out=14` (`BELOW_LOWER_BOUND_FLOOR`, `CFG_0`, max `gross_wei=718,610,186,460`).
     - All `14/14` replayed candidates reconstructed exact 452-byte calldata (`nonzero_bytes` 82–101, `HistoricallyReconstructed`), `l1_fee` (`INR 0.0002`–`0.0004`, `HistoricallyReconstructed`), `flash_fee=INR 0.0000` (`HistoricallyObserved`), `eth_usd` (`1495.16`–`1497.42`, `HistoricallyObserved`), `usd_inr=85.00` (`ConfiguredAssumption`), `eth_inr` (`127088.60`–`127280.82`, `PartiallyHistorical`), and `l2_gas` (`INR 0.2224`–`0.2228`, `Estimated, priority=Unknown`).
     - All `14/14` were classified `completeness=Estimated` (`missing=["priority_fee"]`, `estimate_notes=["l2_gas=350k_static_estimate", "priority_fee=unknown_omitted_0_optimistic", "usd_inr=configured_assumption"]`) with negative estimated net (`INR -0.1598` to `INR -0.2158`).
+
+
+### Step 75: Phase 0.6.12 — Profit Guard Reconciliation, `int24` Bounds & Telemetry Shutdown Drain (`39362ee`)
+- **CI on `39362ee`:** GitHub Actions run `50779590662` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50779590662`) completed with `conclusion=success` (Rust Test Suite: 56s, Foundry Test Suite: 23s).
+- **Implementation (`crates/shared/src/calldata.rs`, `contracts/test/FlashArbExecutor.t.sol`, `bot/src/main.rs`):**
+  - Reconciled Rust and Solidity `_minOnChainProfit` semantics: `FlashArbExecutor.sol` computes `amountOwed = amount + fee` before checking `assetReceived >= amountOwed + arb.minOnChainProfit`, so `compute_min_onchain_profit` and `compute_min_onchain_profit_from_pct` in `crates/shared/src/calldata.rs` now compute strictly the post-flash-fee minimum on-chain profit in wei without double-counting `flash_fee_wei`.
+  - Added explicit `(-8_388_608..=8_388_607)` `int24` bounds validation in `try_to_sol_leg` (since `alloy::primitives::aliases::I24::try_from` accepted `-8_388_609`).
+  - Added `test_NonZeroFlashFee_MinOnChainProfitNotDoubleCounted` to `contracts/test/FlashArbExecutor.t.sol` verifying non-zero Balancer flash-loan fee (`feeBps = 5`) against `amount + fee + minOnChainProfit`.
+  - Added final queue-drain flush and `DurableRecoveryLedger` summary logging on telemetry worker shutdown in `bot/src/main.rs`, plus `test_telemetry_shutdown_drains_queue_and_flushes_durable_ledger`.
+- **Verification:** `cargo test --workspace --locked --offline` (`57 passed, 0 failed`: 4 in `candidate_replay.rs`, 14 in `main.rs`, 15 in `mev_evidence.rs`, 15 in `monitor`, 7 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`42.52s`, exit code `0`, zero warnings in project crates); Foundry CI passed (`7/7` tests). `DRY_RUN=true`, ₹0 deployed capital, no live broadcasting.
