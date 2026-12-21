@@ -300,10 +300,33 @@ struct LatencyTelemetryAggregator {
     revalidation_rejected: u64,
     revalidation_reject_reasons: BTreeMap<&'static str, u64>,
     reval_us: Vec<u64>,
+    // Authoritative session-lifetime, chain-scoped unique-block sets (independent of bounded
+    // diagnostic retention sets; cleared when the process/session ends). At Base's 2s block time,
+    // 24h = ~43,200 blocks (~700 KB per set).
+    session_exact_scanned: BTreeSet<(u64, u64)>,
+    session_enqueued: BTreeSet<(u64, u64)>,
+    session_recovered: BTreeSet<(u64, u64)>,
+    session_failed: BTreeSet<(u64, u64)>,
 }
 
 impl LatencyTelemetryAggregator {
     fn record(&mut self, ev: PipelineTelemetryEvent) -> bool {
+        self.record_for_chain(BASE_MAINNET_CHAIN_ID, ev)
+    }
+
+    fn session_unique_counts(&self, chain_id: u64) -> (u64, u64, u64, u64) {
+        let count_chain = |set: &BTreeSet<(u64, u64)>| -> u64 {
+            set.range((chain_id, 0)..=(chain_id, u64::MAX)).count() as u64
+        };
+        (
+            count_chain(&self.session_exact_scanned),
+            count_chain(&self.session_enqueued),
+            count_chain(&self.session_recovered),
+            count_chain(&self.session_failed),
+        )
+    }
+
+    fn record_for_chain(&mut self, chain_id: u64, ev: PipelineTelemetryEvent) -> bool {
         let cap = self.retain_cap();
         match ev {
             PipelineTelemetryEvent::BlockScanned {
@@ -342,7 +365,8 @@ impl LatencyTelemetryAggregator {
                 match scan_mode {
                     ScanMode::ExactBlock => {
                         self.exact_block_scans_ok += 1;
-                        if Self::insert_bounded_cap(&mut self.unique_exact_blocks_ok, block_number, cap) {
+                        Self::insert_bounded_cap(&mut self.unique_exact_blocks_ok, block_number, cap);
+                        if self.session_exact_scanned.insert((chain_id, block_number)) {
                             self.unique_exact_blocks_ok_total += 1;
                         }
                         self.recovery_queue_dropped_blocks.remove(&block_number);
@@ -420,12 +444,13 @@ impl LatencyTelemetryAggregator {
                     }
                     "RECOVERY_FAILED" => {
                         Self::insert_bounded_cap(&mut self.recovery_attempted_blocks, block_number, cap);
+                        if self.session_failed.insert((chain_id, block_number)) {
+                            self.unique_recovery_failed_total += 1;
+                        }
                         if !self.recovery_succeeded_blocks.contains(&block_number)
                             && !self.unique_exact_blocks_ok.contains(&block_number)
                         {
-                            if Self::insert_bounded_cap(&mut self.recovery_failed_blocks, block_number, cap) {
-                                self.unique_recovery_failed_total += 1;
-                            }
+                            Self::insert_bounded_cap(&mut self.recovery_failed_blocks, block_number, cap);
                             Self::insert_bounded_cap(&mut self.permanently_unrecovered_blocks, block_number, cap);
                         }
                     }
@@ -440,7 +465,8 @@ impl LatencyTelemetryAggregator {
                 Self::insert_bounded_cap(&mut self.recovery_attempted_blocks, block_number, cap);
                 if succeeded {
                     self.lifetime_recovery_completed += 1;
-                    if Self::insert_bounded_cap(&mut self.recovery_succeeded_blocks, block_number, cap) {
+                    Self::insert_bounded_cap(&mut self.recovery_succeeded_blocks, block_number, cap);
+                    if self.session_recovered.insert((chain_id, block_number)) {
                         self.unique_recovery_completed_total += 1;
                     }
                     self.recovery_failed_blocks.remove(&block_number);
@@ -448,12 +474,13 @@ impl LatencyTelemetryAggregator {
                     self.permanently_unrecovered_blocks.remove(&block_number);
                 } else {
                     self.lifetime_recovery_failed += 1;
+                    if self.session_failed.insert((chain_id, block_number)) {
+                        self.unique_recovery_failed_total += 1;
+                    }
                     if !self.recovery_succeeded_blocks.contains(&block_number)
                         && !self.unique_exact_blocks_ok.contains(&block_number)
                     {
-                        if Self::insert_bounded_cap(&mut self.recovery_failed_blocks, block_number, cap) {
-                            self.unique_recovery_failed_total += 1;
-                        }
+                        Self::insert_bounded_cap(&mut self.recovery_failed_blocks, block_number, cap);
                         Self::insert_bounded_cap(&mut self.permanently_unrecovered_blocks, block_number, cap);
                     }
                 }
@@ -469,7 +496,8 @@ impl LatencyTelemetryAggregator {
             } => {
                 if let Some(blk) = enqueued_block {
                     self.lifetime_recovery_enqueued += 1;
-                    if Self::insert_bounded_cap(&mut self.recovery_enqueued_blocks, blk, cap) {
+                    Self::insert_bounded_cap(&mut self.recovery_enqueued_blocks, blk, cap);
+                    if self.session_enqueued.insert((chain_id, blk)) {
                         self.unique_recovery_enqueued_total += 1;
                     }
                 }
@@ -958,13 +986,14 @@ async fn main() -> Result<()> {
             durable_write_errors = durable_write_errors.saturating_add(1);
             error!(durable_session_id, durable_write_errors, error = %e, "Failed to mark durable session CLEAN_SHUTDOWN");
         }
+        let (mem_exact, mem_enq, mem_rec, mem_fail) = agg.session_unique_counts(BASE_MAINNET_CHAIN_ID);
         match durable_recovery.reconcile_in_memory(
             BASE_MAINNET_CHAIN_ID,
             durable_session_id,
-            Some(agg.unique_exact_blocks_ok_total),
-            Some(agg.unique_recovery_enqueued_total),
-            Some(agg.unique_recovery_completed_total),
-            Some(agg.unique_recovery_failed_total),
+            Some(mem_exact),
+            Some(mem_enq),
+            Some(mem_rec),
+            Some(mem_fail),
         ) {
             Ok(rec) if !rec.in_sync => {
                 warn!(
@@ -1942,17 +1971,117 @@ mod tests {
         assert_eq!(agg.unique_recovery_enqueued_total, 10);
         assert_eq!(write_errors, 0);
 
+        // Re-submit evicted block 100 with SAME context (realtime_scan) AND DIFFERENT context (recovery_scan):
+        // bounded set was evicted, but authoritative lifetime unique counter MUST remain 10!
+        for is_rec in [false, true] {
+            let re_ev = PipelineTelemetryEvent::BlockScanned {
+                block_number: 100,
+                pairs: 4,
+                is_recovery: is_rec,
+                scan_mode: ScanMode::ExactBlock,
+                ws_rx_to_consume_us: Some(10),
+                consume_to_scan_start_us: 1,
+                rpc_quote_us: 100,
+                rate_limit_sleep_us: 0,
+                semaphore_wait_us: 0,
+                leg1_batch_wall_us: 50,
+                leg2_batch_wall_us: 50,
+                total_scan_wall_us: 100,
+                rpc_request_count: 1,
+                rpc_request_start_interval_us: vec![],
+                route_compute_us: 10,
+                prefilter_us: 0,
+                leg1_calls_total: 1,
+                leg1_calls_ok: 1,
+                leg2_calls_raw: 1,
+                leg2_calls_total: 1,
+                leg2_calls_ok: 1,
+                usable_routes: 1,
+                raw_candidates: 0,
+                prefiltered_candidates: 0,
+                best_spread_bps: -1.0,
+            };
+            persist_telemetry_event_durably(&durable, BASE_MAINNET_CHAIN_ID, sess.session_id, &re_ev, &mut write_errors);
+            agg.record(re_ev);
+        }
+
+        let (mem_exact, mem_enq, mem_rec, mem_fail) = agg.session_unique_counts(BASE_MAINNET_CHAIN_ID);
+        assert_eq!(mem_exact, 10);
+        assert_eq!(agg.unique_exact_blocks_ok_total, 10);
+        assert_eq!(mem_enq, 10);
+        assert_eq!(write_errors, 0);
+
         let rec = durable
             .reconcile_in_memory(
                 BASE_MAINNET_CHAIN_ID,
                 sess.session_id,
-                Some(agg.unique_exact_blocks_ok_total),
-                Some(agg.unique_recovery_enqueued_total),
-                Some(agg.unique_recovery_completed_total),
-                Some(agg.unique_recovery_failed_total),
+                Some(mem_exact),
+                Some(mem_enq),
+                Some(mem_rec),
+                Some(mem_fail),
             )
             .unwrap();
-        assert!(rec.in_sync, "Expected in_sync after eviction, got: {:?}", rec.discrepancies);
+        assert!(rec.in_sync, "Expected in_sync after eviction + reappearance, got: {:?}", rec.discrepancies);
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_failed_block_semantics_and_multichain_aggregator_isolation() {
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_failed_semantics_multichain_test.db");
+        let _ = std::fs::remove_file(&db);
+
+        let durable = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
+        let sess = durable.start_session("test_failed_sem").unwrap();
+        let mut agg = LatencyTelemetryAggregator::default();
+        let mut write_errors = 0_u64;
+
+        let mut emit = |chain_id: u64, ev: PipelineTelemetryEvent| {
+            persist_telemetry_event_durably(&durable, chain_id, sess.session_id, &ev, &mut write_errors);
+            agg.record_for_chain(chain_id, ev);
+        };
+
+        // 1. Failure followed by recovery success (block 100 on Base)
+        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 100, succeeded: false });
+        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 100, succeeded: true });
+        // 2. Failure followed by realtime exact scan (block 101 on Base)
+        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 101, succeeded: false });
+        emit(8453, PipelineTelemetryEvent::BlockScanned {
+            block_number: 101, pairs: 1, is_recovery: false, scan_mode: ScanMode::ExactBlock,
+            ws_rx_to_consume_us: None, consume_to_scan_start_us: 0, rpc_quote_us: 0,
+            rate_limit_sleep_us: 0, semaphore_wait_us: 0, leg1_batch_wall_us: 0, leg2_batch_wall_us: 0,
+            total_scan_wall_us: 0, rpc_request_count: 1, rpc_request_start_interval_us: vec![],
+            route_compute_us: 0, prefilter_us: 0, leg1_calls_total: 0, leg1_calls_ok: 0,
+            leg2_calls_raw: 0, leg2_calls_total: 0, leg2_calls_ok: 0, usable_routes: 0,
+            raw_candidates: 0, prefiltered_candidates: 0, best_spread_bps: 0.0,
+        });
+        // 3. Failure followed by another failure + different context RECOVERY_FAILED (block 101 on Base)
+        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 101, succeeded: false });
+        emit(8453, PipelineTelemetryEvent::BlockDeliveryIssue {
+            kind: "RECOVERY_FAILED", block_number: 101, expected_block: 0,
+            first_missing_block: 0, missing_count: 0, unrecovered_count: 0,
+        });
+        // 4. Failure AFTER prior successful recovery (block 100 on Base -> still counts once!)
+        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 100, succeeded: false });
+        // 5. Same block height 100 on Arbitrum (42161) -> independent chain counters
+        emit(42161, PipelineTelemetryEvent::RecoveryOutcome { block_number: 100, succeeded: true });
+
+        assert_eq!(write_errors, 0);
+        let (b_ex, b_enq, b_rec, b_fail) = agg.session_unique_counts(8453);
+        assert_eq!((b_ex, b_enq, b_rec, b_fail), (1, 0, 1, 2)); // blocks 100 & 101 failed once each
+        let (a_ex, a_enq, a_rec, a_fail) = agg.session_unique_counts(42161);
+        assert_eq!((a_ex, a_enq, a_rec, a_fail), (0, 0, 1, 0));
+
+        let rec_base = durable
+            .reconcile_in_memory(8453, sess.session_id, Some(b_ex), Some(b_enq), Some(b_rec), Some(b_fail))
+            .unwrap();
+        assert!(rec_base.in_sync, "Base reconciliation failed: {:?}", rec_base.discrepancies);
+
+        let rec_arb = durable
+            .reconcile_in_memory(42161, sess.session_id, Some(a_ex), Some(a_enq), Some(a_rec), Some(a_fail))
+            .unwrap();
+        assert!(rec_arb.in_sync, "Arbitrum reconciliation failed: {:?}", rec_arb.discrepancies);
 
         let _ = std::fs::remove_file(&db);
     }
