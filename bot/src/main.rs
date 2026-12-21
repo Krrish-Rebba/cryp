@@ -719,6 +719,13 @@ async fn main() -> Result<()> {
     let durable_recovery = DurableRecoveryLedger::new(&cfg.tax_db_path)?;
     let telem_handle = tokio::spawn(async move {
         let mut agg = LatencyTelemetryAggregator::default();
+        let mut durable_write_errors = 0_u64;
+        let record_durable_op = |op: &'static str, block: u64, res: Result<()>, err_cnt: &mut u64| {
+            if let Err(e) = res {
+                *err_cnt = err_cnt.saturating_add(1);
+                error!(op, block, durable_write_errors = *err_cnt, error = %e, "DurableRecoveryLedger write failed");
+            }
+        };
         while let Some(ev) = telem_rx.recv().await {
             match &ev {
                 PipelineTelemetryEvent::BlockScanned {
@@ -726,7 +733,12 @@ async fn main() -> Result<()> {
                     scan_mode: ScanMode::ExactBlock,
                     ..
                 } => {
-                    let _ = durable_recovery.mark_exact_scanned(*block_number);
+                    record_durable_op(
+                        "mark_exact_scanned",
+                        *block_number,
+                        durable_recovery.mark_exact_scanned(*block_number),
+                        &mut durable_write_errors,
+                    );
                 }
                 PipelineTelemetryEvent::BlockDeliveryIssue {
                     kind,
@@ -737,11 +749,21 @@ async fn main() -> Result<()> {
                 } => match *kind {
                     "BLOCK_GAP" => {
                         for blk in *first_missing_block..first_missing_block.saturating_add(*unrecovered_count) {
-                            let _ = durable_recovery.mark_gap_unrecovered(blk);
+                            record_durable_op(
+                                "mark_gap_unrecovered",
+                                blk,
+                                durable_recovery.mark_gap_unrecovered(blk),
+                                &mut durable_write_errors,
+                            );
                         }
                     }
                     "RECOVERY_FAILED" => {
-                        let _ = durable_recovery.mark_failed(*block_number);
+                        record_durable_op(
+                            "mark_failed",
+                            *block_number,
+                            durable_recovery.mark_failed(*block_number),
+                            &mut durable_write_errors,
+                        );
                     }
                     _ => {}
                 },
@@ -750,9 +772,19 @@ async fn main() -> Result<()> {
                     succeeded,
                 } => {
                     if *succeeded {
-                        let _ = durable_recovery.mark_recovered(*block_number);
+                        record_durable_op(
+                            "mark_recovered",
+                            *block_number,
+                            durable_recovery.mark_recovered(*block_number),
+                            &mut durable_write_errors,
+                        );
                     } else {
-                        let _ = durable_recovery.mark_failed(*block_number);
+                        record_durable_op(
+                            "mark_failed",
+                            *block_number,
+                            durable_recovery.mark_failed(*block_number),
+                            &mut durable_write_errors,
+                        );
                     }
                 }
                 PipelineTelemetryEvent::RecoveryBacklogUpdated {
@@ -761,16 +793,33 @@ async fn main() -> Result<()> {
                     ..
                 } => {
                     if let Some(blk) = enqueued_block {
-                        let _ = durable_recovery.mark_enqueued(*blk);
+                        record_durable_op(
+                            "mark_enqueued",
+                            *blk,
+                            durable_recovery.mark_enqueued(*blk),
+                            &mut durable_write_errors,
+                        );
                     }
                     if let Some(blk) = dropped_block {
-                        let _ = durable_recovery.mark_dropped(*blk);
+                        record_durable_op(
+                            "mark_dropped",
+                            *blk,
+                            durable_recovery.mark_dropped(*blk),
+                            &mut durable_write_errors,
+                        );
                     }
                 }
                 _ => {}
             }
             if agg.record(ev) {
-                let durable_sum: DurableRecoverySummary = durable_recovery.summary().unwrap_or_default();
+                let durable_sum: DurableRecoverySummary = match durable_recovery.summary() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        durable_write_errors = durable_write_errors.saturating_add(1);
+                        error!(durable_write_errors, error = %e, "DurableRecoveryLedger summary read failed");
+                        DurableRecoverySummary::default()
+                    }
+                };
                 info!(
                     ws_headers_rx = telem_counters.ws_headers_received.load(Ordering::Relaxed),
                     ws_headers_enqueued = telem_counters.ws_headers_enqueued.load(Ordering::Relaxed),
@@ -798,12 +847,20 @@ async fn main() -> Result<()> {
                     recovery_enqueued_lifetime = agg.lifetime_recovery_enqueued,
                     recovery_attempted_blocks = agg.recovery_attempted_blocks.len(),
                     permanently_unrecovered_retained = agg.permanently_unrecovered_blocks.len(),
+                    durable_observed_blocks = durable_sum.observed_blocks,
+                    durable_rt_scanned_blocks = durable_sum.realtime_scanned_blocks,
                     durable_rec_discovered = durable_sum.discovered,
                     durable_rec_enqueued = durable_sum.enqueued,
                     durable_rec_dropped = durable_sum.dropped,
                     durable_rec_recovered = durable_sum.recovered,
                     durable_rec_failed = durable_sum.failed,
                     durable_perm_unrecovered = durable_sum.permanently_unrecovered,
+                    durable_enqueue_events = durable_sum.enqueue_events,
+                    durable_drop_events = durable_sum.drop_events,
+                    durable_recovery_events = durable_sum.recovery_events,
+                    durable_failure_events = durable_sum.failure_events,
+                    durable_exact_scan_events = durable_sum.exact_scan_events,
+                    durable_write_errors = durable_write_errors,
                     dups = agg.duplicate_headers,
                     ooo = agg.out_of_order_headers,
                     rpc_req_count = agg.rpc_request_count,

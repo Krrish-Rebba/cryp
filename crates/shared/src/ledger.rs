@@ -502,7 +502,8 @@ mod tests {
 
         {
             let ledger = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
-            // Duplicate enqueues and drops for same block must NOT inflate unique totals
+            // Duplicate enqueues and drops for same block must NOT inflate unique totals,
+            // while transition/event counters record every event.
             ledger.mark_enqueued(100).unwrap();
             ledger.mark_enqueued(100).unwrap();
             ledger.mark_dropped(101).unwrap();
@@ -515,12 +516,17 @@ mod tests {
             ledger.mark_recovered(101).unwrap();
 
             let s = ledger.summary().unwrap();
+            assert_eq!(s.observed_blocks, 4);
             assert_eq!(s.discovered, 4);
             assert_eq!(s.enqueued, 1);
+            assert_eq!(s.enqueue_events, 2);
             assert_eq!(s.dropped, 1);
+            assert_eq!(s.drop_events, 2);
             assert_eq!(s.attempted, 2); // 101 (recovered) + 102 (failed)
             assert_eq!(s.recovered, 1);
+            assert_eq!(s.recovery_events, 1);
             assert_eq!(s.failed, 1);
+            assert_eq!(s.failure_events, 1);
             assert_eq!(s.permanently_unrecovered, 2); // 102 (failed) + 103 (gap unrecovered)
         }
 
@@ -528,22 +534,55 @@ mod tests {
         {
             let ledger2 = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
             let s2 = ledger2.summary().unwrap();
+            assert_eq!(s2.observed_blocks, 4);
             assert_eq!(s2.discovered, 4);
             assert_eq!(s2.recovered, 1);
+            assert_eq!(s2.enqueue_events, 2);
+            assert_eq!(s2.drop_events, 2);
             assert_eq!(s2.permanently_unrecovered, 2);
 
             // Exact-scanning 102 clears failed/permanently_unrecovered for 102
             ledger2.mark_exact_scanned(102).unwrap();
             let s3 = ledger2.summary().unwrap();
             assert_eq!(s3.permanently_unrecovered, 1); // only 103 remains
+            assert_eq!(s3.realtime_scanned_blocks, 1);
+            assert_eq!(s3.exact_scan_events, 1);
         }
 
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_durable_recovery_ledger_realtime_only_and_write_errors() {
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_durable_rt_err_test.db");
+        let _ = std::fs::remove_file(&db);
+
+        let ledger = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
+        // Realtime-only block (never entered recovery) must be recorded
+        ledger.mark_exact_scanned(500).unwrap();
+        ledger.mark_exact_scanned(500).unwrap();
+        let s = ledger.summary().unwrap();
+        assert_eq!(s.observed_blocks, 1);
+        assert_eq!(s.realtime_scanned_blocks, 1);
+        assert_eq!(s.discovered, 0);
+        assert_eq!(s.exact_scan_events, 2);
+
+        // Enforce read-only mode to verify SQLite write failures surface as Err(...)
+        ledger.conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+        let err = ledger.mark_exact_scanned(501);
+        assert!(err.is_err(), "SQLite write error must be surfaced, not swallowed");
+
+        drop(ledger);
         let _ = std::fs::remove_file(&db);
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DurableRecoverySummary {
+    // Unique-block state totals (each block contributes 0 or 1)
+    pub observed_blocks: u64,
+    pub realtime_scanned_blocks: u64,
     pub discovered: u64,
     pub enqueued: u64,
     pub dropped: u64,
@@ -551,9 +590,17 @@ pub struct DurableRecoverySummary {
     pub recovered: u64,
     pub failed: u64,
     pub permanently_unrecovered: u64,
+    // Transition/event totals (incremented on every lifecycle event)
+    pub enqueue_events: u64,
+    pub drop_events: u64,
+    pub attempt_events: u64,
+    pub recovery_events: u64,
+    pub failure_events: u64,
+    pub exact_scan_events: u64,
 }
 
-/// Persistent SQLite ledger tracking unique block-level recovery state transitions across restarts.
+/// Persistent SQLite all-observed-blocks lifecycle ledger tracking both unique block states
+/// and lifecycle transition counts across restarts.
 pub struct DurableRecoveryLedger {
     conn: Connection,
 }
@@ -564,6 +611,8 @@ impl DurableRecoveryLedger {
         conn.execute(
             "CREATE TABLE IF NOT EXISTS recovery_blocks (
                 block_number INTEGER PRIMARY KEY,
+                observed INTEGER NOT NULL DEFAULT 1,
+                realtime_scanned INTEGER NOT NULL DEFAULT 0,
                 discovered INTEGER NOT NULL DEFAULT 0,
                 enqueued INTEGER NOT NULL DEFAULT 0,
                 dropped INTEGER NOT NULL DEFAULT 0,
@@ -571,21 +620,58 @@ impl DurableRecoveryLedger {
                 recovered INTEGER NOT NULL DEFAULT 0,
                 failed INTEGER NOT NULL DEFAULT 0,
                 permanently_unrecovered INTEGER NOT NULL DEFAULT 0,
+                enqueue_events INTEGER NOT NULL DEFAULT 0,
+                drop_events INTEGER NOT NULL DEFAULT 0,
+                attempt_events INTEGER NOT NULL DEFAULT 0,
+                recovery_events INTEGER NOT NULL DEFAULT 0,
+                failure_events INTEGER NOT NULL DEFAULT 0,
+                exact_scan_events INTEGER NOT NULL DEFAULT 0,
                 updated_at_utc TEXT NOT NULL
             )",
             [],
         )?;
+
+        // Migrate any existing Phase 0.6.10 recovery_blocks table safely
+        let mut existing_cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(recovery_blocks)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for c in rows {
+                existing_cols.insert(c?);
+            }
+        }
+        let migrations = [
+            ("observed", "INTEGER NOT NULL DEFAULT 1"),
+            ("realtime_scanned", "INTEGER NOT NULL DEFAULT 0"),
+            ("enqueue_events", "INTEGER NOT NULL DEFAULT 0"),
+            ("drop_events", "INTEGER NOT NULL DEFAULT 0"),
+            ("attempt_events", "INTEGER NOT NULL DEFAULT 0"),
+            ("recovery_events", "INTEGER NOT NULL DEFAULT 0"),
+            ("failure_events", "INTEGER NOT NULL DEFAULT 0"),
+            ("exact_scan_events", "INTEGER NOT NULL DEFAULT 0"),
+        ];
+        for (col, ddl) in migrations {
+            if !existing_cols.contains(col) {
+                conn.execute(
+                    &format!("ALTER TABLE recovery_blocks ADD COLUMN {col} {ddl}"),
+                    [],
+                )?;
+            }
+        }
+
         Ok(Self { conn })
     }
 
     pub fn mark_enqueued(&self, block_number: u64) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
-            "INSERT INTO recovery_blocks (block_number, discovered, enqueued, updated_at_utc)
-             VALUES (?1, 1, 1, ?2)
+            "INSERT INTO recovery_blocks (block_number, observed, discovered, enqueued, enqueue_events, updated_at_utc)
+             VALUES (?1, 1, 1, 1, 1, ?2)
              ON CONFLICT(block_number) DO UPDATE SET
+                observed = 1,
                 discovered = 1,
                 enqueued = 1,
+                enqueue_events = recovery_blocks.enqueue_events + 1,
                 updated_at_utc = excluded.updated_at_utc",
             params![block_number as i64, now],
         )?;
@@ -595,12 +681,14 @@ impl DurableRecoveryLedger {
     pub fn mark_dropped(&self, block_number: u64) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
-            "INSERT INTO recovery_blocks (block_number, discovered, dropped, permanently_unrecovered, updated_at_utc)
-             VALUES (?1, 1, 1, 1, ?2)
+            "INSERT INTO recovery_blocks (block_number, observed, discovered, dropped, permanently_unrecovered, drop_events, updated_at_utc)
+             VALUES (?1, 1, 1, 1, 1, 1, ?2)
              ON CONFLICT(block_number) DO UPDATE SET
+                observed = 1,
                 discovered = 1,
                 dropped = 1,
-                permanently_unrecovered = CASE WHEN recovery_blocks.recovered = 1 THEN 0 ELSE 1 END,
+                drop_events = recovery_blocks.drop_events + 1,
+                permanently_unrecovered = CASE WHEN recovery_blocks.recovered = 1 OR recovery_blocks.realtime_scanned = 1 THEN 0 ELSE 1 END,
                 updated_at_utc = excluded.updated_at_utc",
             params![block_number as i64, now],
         )?;
@@ -610,11 +698,13 @@ impl DurableRecoveryLedger {
     pub fn mark_attempted(&self, block_number: u64) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
-            "INSERT INTO recovery_blocks (block_number, discovered, attempted, updated_at_utc)
-             VALUES (?1, 1, 1, ?2)
+            "INSERT INTO recovery_blocks (block_number, observed, discovered, attempted, attempt_events, updated_at_utc)
+             VALUES (?1, 1, 1, 1, 1, ?2)
              ON CONFLICT(block_number) DO UPDATE SET
+                observed = 1,
                 discovered = 1,
                 attempted = 1,
+                attempt_events = recovery_blocks.attempt_events + 1,
                 updated_at_utc = excluded.updated_at_utc",
             params![block_number as i64, now],
         )?;
@@ -624,14 +714,16 @@ impl DurableRecoveryLedger {
     pub fn mark_recovered(&self, block_number: u64) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
-            "INSERT INTO recovery_blocks (block_number, discovered, attempted, recovered, failed, permanently_unrecovered, updated_at_utc)
-             VALUES (?1, 1, 1, 1, 0, 0, ?2)
+            "INSERT INTO recovery_blocks (block_number, observed, discovered, attempted, recovered, failed, permanently_unrecovered, recovery_events, updated_at_utc)
+             VALUES (?1, 1, 1, 1, 1, 0, 0, 1, ?2)
              ON CONFLICT(block_number) DO UPDATE SET
+                observed = 1,
                 discovered = 1,
                 attempted = 1,
                 recovered = 1,
                 failed = 0,
                 permanently_unrecovered = 0,
+                recovery_events = recovery_blocks.recovery_events + 1,
                 updated_at_utc = excluded.updated_at_utc",
             params![block_number as i64, now],
         )?;
@@ -641,13 +733,15 @@ impl DurableRecoveryLedger {
     pub fn mark_failed(&self, block_number: u64) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
-            "INSERT INTO recovery_blocks (block_number, discovered, attempted, failed, permanently_unrecovered, updated_at_utc)
-             VALUES (?1, 1, 1, 1, 1, ?2)
+            "INSERT INTO recovery_blocks (block_number, observed, discovered, attempted, failed, permanently_unrecovered, failure_events, updated_at_utc)
+             VALUES (?1, 1, 1, 1, 1, 1, 1, ?2)
              ON CONFLICT(block_number) DO UPDATE SET
+                observed = 1,
                 discovered = 1,
                 attempted = 1,
-                failed = CASE WHEN recovery_blocks.recovered = 1 THEN 0 ELSE 1 END,
-                permanently_unrecovered = CASE WHEN recovery_blocks.recovered = 1 THEN 0 ELSE 1 END,
+                failure_events = recovery_blocks.failure_events + 1,
+                failed = CASE WHEN recovery_blocks.recovered = 1 OR recovery_blocks.realtime_scanned = 1 THEN 0 ELSE 1 END,
+                permanently_unrecovered = CASE WHEN recovery_blocks.recovered = 1 OR recovery_blocks.realtime_scanned = 1 THEN 0 ELSE 1 END,
                 updated_at_utc = excluded.updated_at_utc",
             params![block_number as i64, now],
         )?;
@@ -657,11 +751,12 @@ impl DurableRecoveryLedger {
     pub fn mark_gap_unrecovered(&self, block_number: u64) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
-            "INSERT INTO recovery_blocks (block_number, discovered, permanently_unrecovered, updated_at_utc)
-             VALUES (?1, 1, 1, ?2)
+            "INSERT INTO recovery_blocks (block_number, observed, discovered, permanently_unrecovered, updated_at_utc)
+             VALUES (?1, 1, 1, 1, ?2)
              ON CONFLICT(block_number) DO UPDATE SET
+                observed = 1,
                 discovered = 1,
-                permanently_unrecovered = CASE WHEN recovery_blocks.recovered = 1 THEN 0 ELSE 1 END,
+                permanently_unrecovered = CASE WHEN recovery_blocks.recovered = 1 OR recovery_blocks.realtime_scanned = 1 THEN 0 ELSE 1 END,
                 updated_at_utc = excluded.updated_at_utc",
             params![block_number as i64, now],
         )?;
@@ -671,9 +766,15 @@ impl DurableRecoveryLedger {
     pub fn mark_exact_scanned(&self, block_number: u64) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
-            "UPDATE recovery_blocks
-             SET failed = 0, permanently_unrecovered = 0, updated_at_utc = ?2
-             WHERE block_number = ?1",
+            "INSERT INTO recovery_blocks (block_number, observed, realtime_scanned, failed, permanently_unrecovered, exact_scan_events, updated_at_utc)
+             VALUES (?1, 1, 1, 0, 0, 1, ?2)
+             ON CONFLICT(block_number) DO UPDATE SET
+                observed = 1,
+                realtime_scanned = 1,
+                failed = 0,
+                permanently_unrecovered = 0,
+                exact_scan_events = recovery_blocks.exact_scan_events + 1,
+                updated_at_utc = excluded.updated_at_utc",
             params![block_number as i64, now],
         )?;
         Ok(())
@@ -682,24 +783,40 @@ impl DurableRecoveryLedger {
     pub fn summary(&self) -> Result<DurableRecoverySummary> {
         let s = self.conn.query_row(
             "SELECT
+                COALESCE(SUM(observed), 0),
+                COALESCE(SUM(realtime_scanned), 0),
                 COALESCE(SUM(discovered), 0),
                 COALESCE(SUM(enqueued), 0),
                 COALESCE(SUM(dropped), 0),
                 COALESCE(SUM(attempted), 0),
                 COALESCE(SUM(recovered), 0),
                 COALESCE(SUM(failed), 0),
-                COALESCE(SUM(permanently_unrecovered), 0)
+                COALESCE(SUM(permanently_unrecovered), 0),
+                COALESCE(SUM(enqueue_events), 0),
+                COALESCE(SUM(drop_events), 0),
+                COALESCE(SUM(attempt_events), 0),
+                COALESCE(SUM(recovery_events), 0),
+                COALESCE(SUM(failure_events), 0),
+                COALESCE(SUM(exact_scan_events), 0)
              FROM recovery_blocks",
             [],
             |r| {
                 Ok(DurableRecoverySummary {
-                    discovered: r.get::<_, i64>(0)? as u64,
-                    enqueued: r.get::<_, i64>(1)? as u64,
-                    dropped: r.get::<_, i64>(2)? as u64,
-                    attempted: r.get::<_, i64>(3)? as u64,
-                    recovered: r.get::<_, i64>(4)? as u64,
-                    failed: r.get::<_, i64>(5)? as u64,
-                    permanently_unrecovered: r.get::<_, i64>(6)? as u64,
+                    observed_blocks: r.get::<_, i64>(0)? as u64,
+                    realtime_scanned_blocks: r.get::<_, i64>(1)? as u64,
+                    discovered: r.get::<_, i64>(2)? as u64,
+                    enqueued: r.get::<_, i64>(3)? as u64,
+                    dropped: r.get::<_, i64>(4)? as u64,
+                    attempted: r.get::<_, i64>(5)? as u64,
+                    recovered: r.get::<_, i64>(6)? as u64,
+                    failed: r.get::<_, i64>(7)? as u64,
+                    permanently_unrecovered: r.get::<_, i64>(8)? as u64,
+                    enqueue_events: r.get::<_, i64>(9)? as u64,
+                    drop_events: r.get::<_, i64>(10)? as u64,
+                    attempt_events: r.get::<_, i64>(11)? as u64,
+                    recovery_events: r.get::<_, i64>(12)? as u64,
+                    failure_events: r.get::<_, i64>(13)? as u64,
+                    exact_scan_events: r.get::<_, i64>(14)? as u64,
                 })
             },
         )?;

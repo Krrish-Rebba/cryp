@@ -6,6 +6,7 @@ use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use alloy::transports::Transport;
 use anyhow::{Context, Result};
+use shared::calldata::{compute_min_onchain_profit, try_to_sol_leg, IFlashArbExecutor};
 use shared::config::SystemConfig;
 use shared::tax::{evaluate_inr_profitability, wei_to_eth};
 use shared::types::{
@@ -20,26 +21,6 @@ use tracing::{info, warn};
 const PAPER_L2_GAS_UNITS: u64 = 350_000;
 
 sol! {
-    #[sol(rpc)]
-    interface IFlashArbExecutor {
-        struct SwapLeg {
-            uint8 kind;
-            address router;
-            address factory;
-            int24 feeOrTickSpacing;
-            bool stable;
-        }
-
-        function executeArbitrageMulti(
-            address _asset,
-            uint256 _amount,
-            SwapLeg calldata _leg1,
-            SwapLeg calldata _leg2,
-            address _tokenOut,
-            uint256 _minOnChainProfit
-        ) external;
-    }
-
     #[sol(rpc)]
     interface IGasPriceOracle {
         function getL1Fee(bytes memory _data) external view returns (uint256);
@@ -57,16 +38,6 @@ sol! {
                 uint256 updatedAt,
                 uint80 answeredInRound
             );
-    }
-}
-
-fn to_sol_leg(leg: SwapLegSpec) -> IFlashArbExecutor::SwapLeg {
-    IFlashArbExecutor::SwapLeg {
-        kind: leg.kind as u8,
-        router: leg.router,
-        factory: leg.factory,
-        feeOrTickSpacing: I24::try_from(leg.fee_or_tick_spacing).unwrap_or_default(),
-        stable: leg.stable,
     }
 }
 
@@ -435,16 +406,38 @@ pub async fn run_simulator(
         }
         let eth_inr_rate = cached_eth_inr.1;
 
-        let flash_fee_wei = (signal.candidate_loan_wei * cfg.flash_loan_fee_bps) / 10_000;
-        let min_profit_wei_approx =
-            ((cfg.min_net_profit_inr / eth_inr_rate) * 1e18_f64) as u128;
-        let min_onchain_profit = U256::from(flash_fee_wei + min_profit_wei_approx);
+        let min_onchain_profit = match compute_min_onchain_profit(
+            signal.candidate_loan_wei,
+            cfg.flash_loan_fee_bps,
+            cfg.min_net_profit_inr,
+            eth_inr_rate,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(block = signal.block_number, "Invalid min_onchain_profit parameters: {e}");
+                continue;
+            }
+        };
+        let sol_leg1 = match try_to_sol_leg(signal.leg1) {
+            Ok(l) => l,
+            Err(e) => {
+                warn!(block = signal.block_number, "Invalid leg1 SwapLegSpec: {e}");
+                continue;
+            }
+        };
+        let sol_leg2 = match try_to_sol_leg(signal.leg2) {
+            Ok(l) => l,
+            Err(e) => {
+                warn!(block = signal.block_number, "Invalid leg2 SwapLegSpec: {e}");
+                continue;
+            }
+        };
 
         let call = executor.executeArbitrageMulti(
             signal.pair.base_token,
             U256::from(signal.candidate_loan_wei),
-            to_sol_leg(signal.leg1),
-            to_sol_leg(signal.leg2),
+            sol_leg1,
+            sol_leg2,
             signal.pair.quote_token,
             min_onchain_profit,
         );

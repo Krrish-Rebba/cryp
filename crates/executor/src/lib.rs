@@ -1,30 +1,22 @@
 use alloy::network::EthereumWallet;
-use alloy::primitives::{aliases::I24, Address, U256};
+use alloy::primitives::{Address, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use alloy::sol_types::SolEvent;
 use anyhow::{Context, Result};
 use chrono::Utc;
+use shared::calldata::{try_to_sol_leg, IFlashArbExecutor};
 use shared::config::SystemConfig;
 use shared::ledger::VirtualLedger;
 use shared::tax::{evaluate_inr_profitability, wei_to_eth};
-use shared::types::{SimulatedTrade, SwapLegSpec};
+use shared::types::SimulatedTrade;
 use std::str::FromStr;
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 sol! {
-    #[sol(rpc)]
-    interface IFlashArbExecutor {
-        struct SwapLeg {
-            uint8 kind;
-            address router;
-            address factory;
-            int24 feeOrTickSpacing;
-            bool stable;
-        }
-
+    interface IFlashArbExecutorEvents {
         event ArbitrageExecuted(
             address indexed asset,
             address indexed tokenOut,
@@ -34,25 +26,6 @@ sol! {
             uint256 savingsTransferred,
             uint256 operatingRetained
         );
-
-        function executeArbitrageMulti(
-            address _asset,
-            uint256 _amount,
-            SwapLeg calldata _leg1,
-            SwapLeg calldata _leg2,
-            address _tokenOut,
-            uint256 _minOnChainProfit
-        ) external;
-    }
-}
-
-fn to_sol_leg(leg: SwapLegSpec) -> IFlashArbExecutor::SwapLeg {
-    IFlashArbExecutor::SwapLeg {
-        kind: leg.kind as u8,
-        router: leg.router,
-        factory: leg.factory,
-        feeOrTickSpacing: I24::try_from(leg.fee_or_tick_spacing).unwrap_or_default(),
-        stable: leg.stable,
     }
 }
 
@@ -141,13 +114,27 @@ pub async fn run_executor(
                 .context("Failed to fetch wallet nonce")?,
         };
 
+        let sol_leg1 = match try_to_sol_leg(trade.signal.leg1) {
+            Ok(l) => l,
+            Err(e) => {
+                warn!("Invalid leg1 SwapLegSpec in executor: {e}");
+                continue;
+            }
+        };
+        let sol_leg2 = match try_to_sol_leg(trade.signal.leg2) {
+            Ok(l) => l,
+            Err(e) => {
+                warn!("Invalid leg2 SwapLegSpec in executor: {e}");
+                continue;
+            }
+        };
         let gas_limit = (trade.estimated_gas_units * 120) / 100;
         let call = executor
             .executeArbitrageMulti(
                 trade.signal.pair.base_token,
                 U256::from(trade.signal.candidate_loan_wei),
-                to_sol_leg(trade.signal.leg1),
-                to_sol_leg(trade.signal.leg2),
+                sol_leg1,
+                sol_leg2,
                 trade.signal.pair.quote_token,
                 trade.min_onchain_profit_wei,
             )
@@ -170,7 +157,7 @@ pub async fn run_executor(
                         // Parse realized netProfit from ArbitrageExecuted event if present
                         let mut realized_profit_wei = trade.signal.expected_final_wei.saturating_sub(trade.signal.candidate_loan_wei);
                         for log in receipt.inner.logs() {
-                            if let Ok(ev) = IFlashArbExecutor::ArbitrageExecuted::decode_log(&log.inner, true) {
+                            if let Ok(ev) = IFlashArbExecutorEvents::ArbitrageExecuted::decode_log(&log.inner, true) {
                                 realized_profit_wei = ev.netProfit.try_into().unwrap_or(realized_profit_wei);
                                 break;
                             }
