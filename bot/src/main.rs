@@ -922,6 +922,24 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        // Final queue-drain flush on shutdown after all telemetry senders are dropped
+        let final_durable = match durable_recovery.summary() {
+            Ok(s) => s,
+            Err(e) => {
+                durable_write_errors = durable_write_errors.saturating_add(1);
+                error!(durable_write_errors, error = %e, "DurableRecoveryLedger final summary read failed");
+                DurableRecoverySummary::default()
+            }
+        };
+        info!(
+            exact_scans_ok = agg.exact_block_scans_ok,
+            durable_observed_blocks = final_durable.observed_blocks,
+            durable_rt_scanned_blocks = final_durable.realtime_scanned_blocks,
+            durable_perm_unrecovered = final_durable.permanently_unrecovered,
+            durable_exact_scan_events = final_durable.exact_scan_events,
+            durable_write_errors,
+            "Telemetry worker drained queue and exited cleanly"
+        );
     });
 
     // Worker 2: Monitor
@@ -1687,5 +1705,71 @@ mod tests {
         assert_eq!(agg.recovery_queue_dropped_blocks, BTreeSet::from([101]));
         assert_eq!(agg.permanently_unrecovered_blocks, BTreeSet::from([101]));
         assert_eq!(agg.unique_exact_blocks_ok_total, 1);
+    }
+
+    #[tokio::test]
+    async fn test_telemetry_shutdown_drains_queue_and_flushes_durable_ledger() {
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_telem_drain_test.db");
+        let _ = std::fs::remove_file(&db);
+
+        let durable = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
+        let (tx, mut rx) = mpsc::channel::<PipelineTelemetryEvent>(16);
+
+        let handle = tokio::spawn(async move {
+            let mut count = 0_u64;
+            while let Some(ev) = rx.recv().await {
+                if let PipelineTelemetryEvent::BlockScanned {
+                    block_number,
+                    scan_mode: ScanMode::ExactBlock,
+                    ..
+                } = ev
+                {
+                    durable.mark_exact_scanned(block_number).unwrap();
+                    count += 1;
+                }
+            }
+            (count, durable.summary().unwrap())
+        });
+
+        for blk in 1000..1005 {
+            tx.try_send(PipelineTelemetryEvent::BlockScanned {
+                block_number: blk,
+                pairs: 4,
+                is_recovery: false,
+                scan_mode: ScanMode::ExactBlock,
+                ws_rx_to_consume_us: Some(50),
+                consume_to_scan_start_us: 10,
+                rpc_quote_us: 500,
+                rate_limit_sleep_us: 0,
+                semaphore_wait_us: 0,
+                leg1_batch_wall_us: 200,
+                leg2_batch_wall_us: 200,
+                total_scan_wall_us: 500,
+                rpc_request_count: 2,
+                rpc_request_start_interval_us: vec![],
+                route_compute_us: 50,
+                prefilter_us: 1,
+                leg1_calls_total: 10,
+                leg1_calls_ok: 10,
+                leg2_calls_raw: 10,
+                leg2_calls_total: 10,
+                leg2_calls_ok: 10,
+                usable_routes: 10,
+                raw_candidates: 0,
+                prefiltered_candidates: 0,
+                best_spread_bps: -1.0,
+            })
+            .unwrap();
+        }
+        // Drop sender to signal shutdown; receiver must drain all 5 buffered events
+        drop(tx);
+        let (drained, summary) = handle.await.unwrap();
+        assert_eq!(drained, 5);
+        assert_eq!(summary.observed_blocks, 5);
+        assert_eq!(summary.realtime_scanned_blocks, 5);
+        assert_eq!(summary.exact_scan_events, 5);
+
+        let _ = std::fs::remove_file(&db);
     }
 }

@@ -40,6 +40,12 @@ contract MockDexRouter is IUniswapV2Router {
 }
 
 contract MockBalancerVault is IBalancerVault {
+    uint256 public feeBps;
+
+    function setFeeBps(uint256 _feeBps) external {
+        feeBps = _feeBps;
+    }
+
     function flashLoan(
         address recipient,
         IERC20[] memory tokens,
@@ -50,12 +56,12 @@ contract MockBalancerVault is IBalancerVault {
         MockToken(address(tokens[0])).mint(recipient, amounts[0]);
 
         uint256[] memory fees = new uint256[](1);
-        fees[0] = 0; // Zero-fee Balancer flash loan
+        fees[0] = (amounts[0] * feeBps) / 10_000;
 
         IFlashLoanRecipient(recipient).receiveFlashLoan(tokens, amounts, fees, userData);
 
         uint256 postBalance = tokens[0].balanceOf(address(this));
-        require(postBalance >= preBalance + amounts[0], "Balancer loan unpaid");
+        require(postBalance >= preBalance + amounts[0] + fees[0], "Balancer loan unpaid");
     }
 }
 
@@ -188,6 +194,36 @@ contract FlashArbExecutorTest is Test {
             address(routerB),
             address(usdc),
             0
+        );
+    }
+
+    function test_NonZeroFlashFee_MinOnChainProfitNotDoubleCounted() public {
+        vault.setFeeBps(5); // 0.05% = 0.5 ether on 1000 ether
+        routerA.setRate(1e18);
+        // Output = 1002 ether: amount (1000) + fee (0.5) + minOnChainProfit (1.5) = 1002 ether
+        routerB.setRate(1.002e18);
+
+        executor.executeArbitrage(
+            address(weth),
+            1000 ether,
+            address(routerA),
+            address(routerB),
+            address(usdc),
+            1.5 ether
+        );
+        // Post-fee netProfit == 1.5 ether (== sweepThreshold, so 0 swept to savings)
+        assertEq(weth.balanceOf(address(executor)), 1.5 ether);
+
+        // Output = 1001.9 ether < amount (1000) + fee (0.5) + minOnChainProfit (1.5) -> reverts
+        routerB.setRate(1.0019e18);
+        vm.expectRevert("Unprofitable trade");
+        executor.executeArbitrage(
+            address(weth),
+            1000 ether,
+            address(routerA),
+            address(routerB),
+            address(usdc),
+            1.5 ether
         );
     }
 }
