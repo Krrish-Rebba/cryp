@@ -879,3 +879,20 @@
   - `test_startup_handoff_and_realtime_scan_failures_recover_or_stay_blocked` (failed startup-handoff scan recovered, exhausted retries keeping cursor blocked, and failed ordinary realtime scan recovered even after later blocks succeed).
   - `test_duplicate_failure_and_shutdown_with_pending_recovery` (duplicate failure scheduling deduplicated, and worker shutdown with unfinished work never marks blocks scanned or advances durable checkpoint).
 - **Verification:** `cargo test --workspace --locked --offline` (`95 passed, 0 failed`: 4 in `candidate_replay.rs`, 22 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 29 in `monitor`, 22 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`33.85s`, exit code `0`, zero warnings in project crates); Foundry CI passed. `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+
+### Step 89: Phase 0.7.0.2.4 — Startup Recovery Deadlock, Checkpoint Truthfulness, and Shutdown Safety (`85c3507`)
+- **CI on `85c3507`:** GitHub Actions run `50824673821` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50824673821`) completed with `conclusion=success` (Foundry Test Suite: 24s, Rust Test Suite: 1m13s).
+- **Startup Deadlock Elimination (`crates/monitor/src/lib.rs`):**
+  1. Extracted `spawn_recovery_worker` and spawned `rec_handle` **after** WS `subscribe_blocks()` + `recv_handle` and **before** `prepare_and_backfill_live_stream` and `reconcile_startup_handoff`, passing `live_stream_start` via `watch::channel::<Option<u64>>(None)` so startup backlogs exceeding `RECOVERY_QUEUE_CAPACITY` drain concurrently with zero deadlock.
+  2. Made `RecoveryCoordinator::enqueue_lossless` interruptible via `shutdown_rx` (`tokio::select!` on `shutdown_rx.changed()` + cooperative 1ms sleep) so a shutdown request immediately terminates a producer waiting on a full recovery channel.
+- **Checkpoint Truthfulness & Shutdown Safety (`crates/shared/src/completeness.rs`, `crates/monitor/src/lib.rs`):**
+  1. Added `CheckpointPersistenceHandle::try_enqueue_block_completed_with_ack` (`Arc<AtomicU8>`: `0`=pending, `1`=SQLite commit ok, `2`=SQLite write failed) and `enqueue_checkpoint_lossless_confirmed` so recovery and exact-block scan handlers await genuine SQLite commit confirmation without blocking Tokio runtime threads.
+  2. Extracted `process_recovery_block`: separates scan success from durable checkpoint confirmation, handles mid-scan cancellation via `tokio::select!` (`finish_work(missed, false)`), never calls `finish_work(missed, true)` if checkpoint persistence fails, and propagates persistence errors through `rec_handle` to `run_ws_monitor` shutdown (`drop(rec_tx)` + `rec_handle.await??`).
+- **Regression Tests Added (`crates/monitor/src/lib.rs`):**
+  - `test_startup_backlog_exceeding_capacity_does_not_deadlock_with_active_worker` (Tests A & B: 15 failed backfill + 3 gap blocks on capacity=1 channel with active recovery worker).
+  - `test_shutdown_while_waiting_on_full_recovery_queue_terminates_cleanly` (Test C).
+  - `test_recovery_checkpoint_persistence_failure_prevents_scanned_and_propagates` (Test D).
+  - `test_recovery_cancellation_during_inflight_scan_leaves_block_recoverable` (Test E).
+  - `test_closed_recovery_channel_and_duplicate_saturation_bounds` (Test F).
+- **Verification:** `cargo test --workspace --locked --offline` (`100 passed, 0 failed`: 4 in `candidate_replay.rs`, 22 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 34 in `monitor`, 22 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`38.94s`, exit code `0`, zero warnings in project crates); Foundry CI passed. `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
