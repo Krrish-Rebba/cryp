@@ -925,8 +925,8 @@ impl CheckpointPersistenceWorker {
         Self::spawn_internal(db_path, queue_capacity, None)
     }
 
-    #[doc(hidden)]
-    pub fn spawn_with_panic_on_block_for_test(
+    #[cfg(test)]
+    fn spawn_with_panic_on_block_for_test(
         db_path: &str,
         queue_capacity: usize,
         panic_on_block: u64,
@@ -1292,6 +1292,84 @@ mod tests {
             let err = worker.shutdown_and_drain().unwrap_err();
             assert!(err.to_string().contains("write error"));
         }
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_real_checkpoint_worker_panic_after_dequeue_unblocks_ack_and_preserves_cursor() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_real_cp_panic_shared_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        let store = DataCompletenessStore::new(&db).unwrap();
+        store.initialize_live_baseline(8453, "real_cp_panic", 100).unwrap();
+        drop(store);
+
+        let cp = CheckpointPersistenceWorker::spawn_with_panic_on_block_for_test(&db, 4, 101).unwrap();
+        let cp_handle = cp.handle().unwrap();
+
+        // Block 100 commits cleanly and ack transitions to 1
+        let ack_100 = cp_handle
+            .try_enqueue_block_completed_with_ack(
+                8453,
+                "real_cp_panic",
+                100,
+                OPEN_ENDED_RANGE_END,
+                100,
+            )
+            .unwrap()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ack_100.load(Ordering::Acquire) == 0 {
+            assert!(std::time::Instant::now() < deadline, "block 100 ack timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(ack_100.load(Ordering::Acquire), 1);
+
+        // Block 101 is dequeued and panics the real worker thread before SQLite write or ack!
+        let ack_101 = cp_handle
+            .try_enqueue_block_completed_with_ack(
+                8453,
+                "real_cp_panic",
+                100,
+                OPEN_ENDED_RANGE_END,
+                101,
+            )
+            .unwrap()
+            .unwrap();
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !cp_handle.is_worker_exited() {
+            assert!(
+                std::time::Instant::now() < exit_deadline,
+                "WorkerExitGuard did not set worker_exited after real panic"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Ack for 101 remained pending (0) while worker_exited became true -> caller unblocks with Err
+        assert_eq!(ack_101.load(Ordering::Acquire), 0);
+        assert!(cp_handle
+            .try_enqueue_block_completed_with_ack(
+                8453,
+                "real_cp_panic",
+                100,
+                OPEN_ENDED_RANGE_END,
+                102,
+            )
+            .is_err());
+
+        drop(cp_handle);
+        let drain_err = cp.shutdown_and_drain().unwrap_err();
+        assert!(drain_err.to_string().contains("panicked"));
+
+        // Block 101 must NOT be durably checkpointed
+        let store = DataCompletenessStore::new(&db).unwrap();
+        assert_eq!(
+            store.latest_live_stream_checkpoint(8453, "real_cp_panic").unwrap(),
+            Some((100, OPEN_ENDED_RANGE_END, Some(100)))
+        );
 
         let _ = std::fs::remove_file(&db);
     }

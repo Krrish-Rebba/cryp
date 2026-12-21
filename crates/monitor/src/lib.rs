@@ -5247,66 +5247,6 @@ mod tests {
         let _ = std::fs::remove_file(&db);
     }
 
-    // Phase 0.7.0.2.5 Follow-up Test 1: Real CheckpointPersistenceWorker thread panic after
-    // dequeuing command unblocks pending acknowledgement via WorkerExitGuard::drop().
-    #[tokio::test]
-    async fn test_real_checkpoint_worker_panic_after_dequeue_unblocks_ack_and_preserves_cursor() {
-        let mut p = std::env::temp_dir();
-        p.push(format!("cryp_real_cp_panic_{}.db", std::process::id()));
-        let db = p.to_string_lossy().to_string();
-        let _ = std::fs::remove_file(&db);
-
-        let store = DataCompletenessStore::new(&db).unwrap();
-        store.initialize_live_baseline(8453, "real_cp_panic", 100).unwrap();
-        drop(store);
-
-        let cp = CheckpointPersistenceWorker::spawn_with_panic_on_block_for_test(&db, 4, 101).unwrap();
-        let cp_handle = cp.handle().unwrap();
-
-        // Block 100 commits cleanly
-        enqueue_checkpoint_lossless_confirmed(
-            &cp_handle,
-            8453,
-            "real_cp_panic",
-            100,
-            OPEN_ENDED_RANGE_END,
-            100,
-        )
-        .await
-        .unwrap();
-
-        // Block 101 is dequeued and panics the real worker thread before SQLite write or ack!
-        let err = tokio::time::timeout(
-            Duration::from_secs(2),
-            enqueue_checkpoint_lossless_confirmed(
-                &cp_handle,
-                8453,
-                "real_cp_panic",
-                100,
-                OPEN_ENDED_RANGE_END,
-                101,
-            ),
-        )
-        .await
-        .expect("enqueue_checkpoint_lossless_confirmed hung after real worker panic")
-        .unwrap_err();
-        assert!(err.to_string().contains("terminated unexpectedly"));
-        assert!(cp_handle.is_worker_exited());
-
-        drop(cp_handle);
-        let drain_err = cp.shutdown_and_drain().unwrap_err();
-        assert!(drain_err.to_string().contains("panicked"));
-
-        // Block 101 must NOT be durably checkpointed
-        let store = DataCompletenessStore::new(&db).unwrap();
-        assert_eq!(
-            store.latest_live_stream_checkpoint(8453, "real_cp_panic").unwrap(),
-            Some((100, OPEN_ENDED_RANGE_END, Some(100)))
-        );
-
-        let _ = std::fs::remove_file(&db);
-    }
-
     // Phase 0.7.0.2.5 Follow-up Test 2: Recovery worker panics during startup backpressure
     #[tokio::test]
     async fn test_prod_orchestration_recovery_worker_panic_during_startup_backpressure() {
@@ -5375,7 +5315,10 @@ mod tests {
         .unwrap_err();
 
         let err_msg = format!("{err:#}");
-        assert!(err_msg.contains("closed") || err_msg.contains("panicked"));
+        assert!(
+            err_msg.contains("Recovery worker panicked"),
+            "Expected recovery worker panic in error chain, got: {err_msg}"
+        );
         assert!(recv_stopped.load(Ordering::SeqCst));
 
         drop(cp_handle);
