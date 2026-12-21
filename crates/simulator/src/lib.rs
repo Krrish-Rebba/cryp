@@ -1,13 +1,15 @@
+use alloy::eips::BlockId;
 use alloy::network::EthereumWallet;
-use alloy::primitives::{aliases::I24, Address, Bytes, U256};
+use alloy::primitives::{aliases::{I24, U24}, Address, Bytes, U160, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
+use alloy::transports::Transport;
 use anyhow::{Context, Result};
 use shared::config::SystemConfig;
 use shared::tax::{evaluate_inr_profitability, wei_to_eth};
 use shared::types::{
-    ArbitrageSignal, PipelineTelemetryEvent, SimulatedTrade, SwapLegSpec, TelemetryCounters,
+    ArbitrageSignal, DexKind, PipelineTelemetryEvent, SimulatedTrade, SwapLegSpec, TelemetryCounters,
 };
 use std::str::FromStr;
 use std::sync::Arc;
@@ -99,6 +101,119 @@ fn emit_telemetry(
     }
 }
 
+sol! {
+    #[sol(rpc)]
+    interface IUniswapV2Router {
+        function getAmountsOut(uint256 amountIn, address[] calldata path) external view returns (uint256[] memory amounts);
+    }
+
+    #[sol(rpc)]
+    interface IUniswapV3QuoterV2 {
+        struct QuoteExactInputSingleParams {
+            address tokenIn;
+            address tokenOut;
+            uint256 amountIn;
+            uint24 fee;
+            uint160 sqrtPriceLimitX96;
+        }
+        function quoteExactInputSingle(QuoteExactInputSingleParams memory params)
+            external
+            returns (uint256 amountOut, uint160 sqrtPriceX96After, uint32 initializedTicksCrossed, uint256 gasEstimate);
+    }
+
+    #[sol(rpc)]
+    interface IAerodromeRouter {
+        struct Route {
+            address from;
+            address to;
+            bool stable;
+            address factory;
+        }
+        function getAmountsOut(uint256 amountIn, Route[] memory routes) external view returns (uint256[] memory amounts);
+    }
+
+    #[sol(rpc)]
+    interface IAeroClQuoter {
+        struct QuoteExactInputSingleParams {
+            address tokenIn;
+            address tokenOut;
+            uint256 amountIn;
+            int24 tickSpacing;
+            uint160 sqrtPriceLimitX96;
+        }
+        function quoteExactInputSingle(QuoteExactInputSingleParams memory params)
+            external
+            returns (uint256 amountOut, uint160 sqrtPriceX96After, uint32 initializedTicksCrossed, uint256 gasEstimate);
+    }
+}
+
+async fn quote_leg_at_block<T, P>(
+    provider: &P,
+    cfg: &SystemConfig,
+    leg: SwapLegSpec,
+    token_in: Address,
+    token_out: Address,
+    amount_in: U256,
+    block_id: BlockId,
+) -> Result<U256>
+where
+    T: Transport + Clone,
+    P: Provider<T>,
+{
+    match leg.kind {
+        DexKind::UniswapV2 => {
+            let r = IUniswapV2Router::new(leg.router, provider);
+            let out = r.getAmountsOut(amount_in, vec![token_in, token_out]).block(block_id).call().await?;
+            Ok(*out.amounts.last().unwrap_or(&U256::ZERO))
+        }
+        DexKind::UniswapV3 => {
+            let q_addr = cfg
+                .uniswap_v3_quoter
+                .as_deref()
+                .and_then(|s| Address::from_str(s).ok())
+                .unwrap_or(leg.router);
+            let q = IUniswapV3QuoterV2::new(q_addr, provider);
+            let params = IUniswapV3QuoterV2::QuoteExactInputSingleParams {
+                tokenIn: token_in,
+                tokenOut: token_out,
+                amountIn: amount_in,
+                fee: U24::from(leg.fee_or_tick_spacing.max(0) as u32),
+                sqrtPriceLimitX96: U160::ZERO,
+            };
+            let out = q.quoteExactInputSingle(params).block(block_id).call().await?;
+            Ok(out.amountOut)
+        }
+        DexKind::AerodromeV2 => {
+            let r = IAerodromeRouter::new(leg.router, provider);
+            let route = IAerodromeRouter::Route {
+                from: token_in,
+                to: token_out,
+                stable: leg.stable,
+                factory: leg.factory,
+            };
+            let out = r.getAmountsOut(amount_in, vec![route]).block(block_id).call().await?;
+            Ok(*out.amounts.last().unwrap_or(&U256::ZERO))
+        }
+        DexKind::AerodromeCL => {
+            let q_addr = cfg
+                .aero_cl_quoter
+                .as_deref()
+                .and_then(|s| Address::from_str(s).ok())
+                .unwrap_or(leg.router);
+            let q = IAeroClQuoter::new(q_addr, provider);
+            let params = IAeroClQuoter::QuoteExactInputSingleParams {
+                tokenIn: token_in,
+                tokenOut: token_out,
+                amountIn: amount_in,
+                tickSpacing: I24::try_from(leg.fee_or_tick_spacing).unwrap_or(I24::ZERO),
+                sqrtPriceLimitX96: U160::ZERO,
+            };
+            let out = q.quoteExactInputSingle(params).block(block_id).call().await?;
+            Ok(out.amountOut)
+        }
+    }
+}
+
 pub async fn run_simulator(
     cfg: SystemConfig,
     mut rx: mpsc::Receiver<ArbitrageSignal>,
@@ -145,25 +260,106 @@ pub async fn run_simulator(
     let mut cached_block_gas: (u64, u128) = (0, 0);
     let mut cached_eth_inr: (u64, f64) = (0, cfg.eth_inr_rate);
 
-    while let Some(signal) = rx.recv().await {
+    while let Some(mut signal) = rx.recv().await {
         let sim_started = Instant::now();
         let signal_queue_wait_us = sim_started
             .saturating_duration_since(signal.detected_at)
             .as_micros() as u64;
         let latest_blk = *latest_block_rx.borrow();
         if latest_blk > signal.block_number.saturating_add(cfg.max_signal_age_blocks) {
-            warn!(
-                signal_block = signal.block_number,
-                latest_block = latest_blk,
-                max_age = cfg.max_signal_age_blocks,
-                "Simulator dropped stale signal"
-            );
-            emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalStale {
-                block_number: signal.block_number,
-                latest_block: latest_blk,
-                reason: "STALE_BLOCK_AGE",
-            });
-            continue;
+            let reval_started = Instant::now();
+            let orig_block = signal.block_number;
+            let orig_gross_wei = signal
+                .expected_final_wei
+                .saturating_sub(signal.candidate_loan_wei);
+            let fresh_block = latest_blk;
+            let fresh_bid = BlockId::number(fresh_block);
+
+            let reval_res = match quote_leg_at_block(
+                &provider,
+                &cfg,
+                signal.leg1,
+                signal.pair.base_token,
+                signal.pair.quote_token,
+                U256::from(signal.candidate_loan_wei),
+                fresh_bid,
+            )
+            .await
+            {
+                Ok(mid_out) if !mid_out.is_zero() => {
+                    quote_leg_at_block(
+                        &provider,
+                        &cfg,
+                        signal.leg2,
+                        signal.pair.quote_token,
+                        signal.pair.base_token,
+                        mid_out,
+                        fresh_bid,
+                    )
+                    .await
+                }
+                Ok(_) => Ok(U256::ZERO),
+                Err(e) => Err(e),
+            };
+            let reval_us = reval_started.elapsed().as_micros() as u64;
+
+            match reval_res {
+                Err(e) => {
+                    warn!(
+                        orig_block,
+                        fresh_block,
+                        symbol = %signal.pair.symbol,
+                        "Fresh-state revalidation RPC failed: {e:#}"
+                    );
+                    emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalRevalidationRejected {
+                        orig_block,
+                        fresh_block,
+                        symbol: signal.pair.symbol.clone(),
+                        reason: "REVALIDATION_RPC_ERROR",
+                        reval_us,
+                    });
+                    continue;
+                }
+                Ok(fresh_final_u256) => {
+                    let fresh_final_wei: u128 = fresh_final_u256.try_into().unwrap_or(u128::MAX);
+                    if fresh_final_wei <= signal.candidate_loan_wei {
+                        warn!(
+                            orig_block,
+                            fresh_block,
+                            symbol = %signal.pair.symbol,
+                            "Fresh-state revalidation rejected: opportunity disappeared"
+                        );
+                        emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalRevalidationRejected {
+                            orig_block,
+                            fresh_block,
+                            symbol: signal.pair.symbol.clone(),
+                            reason: "OPPORTUNITY_DISAPPEARED",
+                            reval_us,
+                        });
+                        continue;
+                    }
+                    let now_latest = *latest_block_rx.borrow();
+                    if now_latest > fresh_block.saturating_add(cfg.max_signal_age_blocks) {
+                        emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalStale {
+                            block_number: fresh_block,
+                            latest_block: now_latest,
+                            reason: "STALE_AFTER_REVALIDATION",
+                        });
+                        continue;
+                    }
+                    let fresh_gross_wei = fresh_final_wei - signal.candidate_loan_wei;
+                    emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalRevalidated {
+                        orig_block,
+                        fresh_block,
+                        symbol: signal.pair.symbol.clone(),
+                        orig_gross_wei,
+                        fresh_gross_wei,
+                        reval_us,
+                    });
+                    signal.block_number = fresh_block;
+                    signal.expected_final_wei = fresh_final_wei;
+                }
+            }
         }
 
         let gas_price_wei = if cached_block_gas.0 == signal.block_number && cached_block_gas.1 > 0 {

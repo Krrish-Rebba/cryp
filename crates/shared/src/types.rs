@@ -145,6 +145,21 @@ pub enum PipelineTelemetryEvent {
         latest_block: u64,
         reason: &'static str,
     },
+    SignalRevalidated {
+        orig_block: u64,
+        fresh_block: u64,
+        symbol: String,
+        orig_gross_wei: u128,
+        fresh_gross_wei: u128,
+        reval_us: u64,
+    },
+    SignalRevalidationRejected {
+        orig_block: u64,
+        fresh_block: u64,
+        symbol: String,
+        reason: &'static str,
+        reval_us: u64,
+    },
     SignalSimFailed {
         block_number: u64,
         symbol: String,

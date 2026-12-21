@@ -293,6 +293,10 @@ struct LatencyTelemetryAggregator {
     recovery_succeeded_blocks: BTreeSet<u64>,
     recovery_failed_blocks: BTreeSet<u64>,
     permanently_unrecovered_blocks: BTreeSet<u64>,
+    lifetime_recovery_enqueued: u64,
+    lifetime_recovery_queue_dropped: u64,
+    lifetime_recovery_completed: u64,
+    lifetime_recovery_failed: u64,
     rpc_errors: u64,
     rpc_429_errors: u64,
     rpc_retries: u64,
@@ -300,6 +304,10 @@ struct LatencyTelemetryAggregator {
     signal_send_failures: u64,
     signal_backpressure_events: u64,
     max_signal_queue_depth: usize,
+    revalidated_signals: u64,
+    revalidation_rejected: u64,
+    revalidation_reject_reasons: BTreeMap<&'static str, u64>,
+    reval_us: Vec<u64>,
 }
 
 impl LatencyTelemetryAggregator {
@@ -437,15 +445,19 @@ impl LatencyTelemetryAggregator {
             } => {
                 Self::insert_bounded_cap(&mut self.recovery_attempted_blocks, block_number, cap);
                 if succeeded {
+                    self.lifetime_recovery_completed += 1;
                     Self::insert_bounded_cap(&mut self.recovery_succeeded_blocks, block_number, cap);
                     self.recovery_failed_blocks.remove(&block_number);
                     self.recovery_queue_dropped_blocks.remove(&block_number);
                     self.permanently_unrecovered_blocks.remove(&block_number);
-                } else if !self.recovery_succeeded_blocks.contains(&block_number)
-                    && !self.unique_exact_blocks_ok.contains(&block_number)
-                {
-                    Self::insert_bounded_cap(&mut self.recovery_failed_blocks, block_number, cap);
-                    Self::insert_bounded_cap(&mut self.permanently_unrecovered_blocks, block_number, cap);
+                } else {
+                    self.lifetime_recovery_failed += 1;
+                    if !self.recovery_succeeded_blocks.contains(&block_number)
+                        && !self.unique_exact_blocks_ok.contains(&block_number)
+                    {
+                        Self::insert_bounded_cap(&mut self.recovery_failed_blocks, block_number, cap);
+                        Self::insert_bounded_cap(&mut self.permanently_unrecovered_blocks, block_number, cap);
+                    }
                 }
                 let total = self.blocks_scanned_realtime + self.blocks_scanned_recovery;
                 total > 0 && total % 20 == 0
@@ -458,9 +470,11 @@ impl LatencyTelemetryAggregator {
                 backlog_total,
             } => {
                 if let Some(blk) = enqueued_block {
+                    self.lifetime_recovery_enqueued += 1;
                     Self::insert_bounded_cap(&mut self.recovery_enqueued_blocks, blk, cap);
                 }
                 if let Some(blk) = dropped_block {
+                    self.lifetime_recovery_queue_dropped += 1;
                     Self::insert_bounded_cap(&mut self.recovery_queue_dropped_blocks, blk, cap);
                     if !self.unique_exact_blocks_ok.contains(&blk)
                         && !self.recovery_succeeded_blocks.contains(&blk)
@@ -547,6 +561,17 @@ impl LatencyTelemetryAggregator {
             }
             PipelineTelemetryEvent::SignalStale { .. } => {
                 self.stale_signals += 1;
+                false
+            }
+            PipelineTelemetryEvent::SignalRevalidated { reval_us, .. } => {
+                self.revalidated_signals += 1;
+                Self::push_capped(&mut self.reval_us, reval_us);
+                false
+            }
+            PipelineTelemetryEvent::SignalRevalidationRejected { reason, reval_us, .. } => {
+                self.revalidation_rejected += 1;
+                *self.revalidation_reject_reasons.entry(reason).or_insert(0) += 1;
+                Self::push_capped(&mut self.reval_us, reval_us);
                 false
             }
             PipelineTelemetryEvent::SignalSimFailed { reason, .. } => {
@@ -716,9 +741,13 @@ async fn main() -> Result<()> {
                     recovery_backlog_total = agg.recovery_backlog_total,
                     recovery_completed = agg.recovery_succeeded_blocks.len(),
                     recovery_failed = agg.recovery_failed_blocks.len(),
-                    recovery_queue_dropped = agg.recovery_queue_dropped_blocks.len(),
+                    recovery_queue_dropped_retained = agg.recovery_queue_dropped_blocks.len(),
+                    recovery_queue_dropped_lifetime = agg.lifetime_recovery_queue_dropped,
+                    recovery_completed_lifetime = agg.lifetime_recovery_completed,
+                    recovery_failed_lifetime = agg.lifetime_recovery_failed,
+                    recovery_enqueued_lifetime = agg.lifetime_recovery_enqueued,
                     recovery_attempted_blocks = agg.recovery_attempted_blocks.len(),
-                    permanently_unrecovered_blocks = agg.permanently_unrecovered_blocks.len(),
+                    permanently_unrecovered_retained = agg.permanently_unrecovered_blocks.len(),
                     dups = agg.duplicate_headers,
                     ooo = agg.out_of_order_headers,
                     rpc_req_count = agg.rpc_request_count,
@@ -745,6 +774,10 @@ async fn main() -> Result<()> {
                     filter_floor_ratio_bps = ?LatencyTelemetryAggregator::percentiles_u64(&agg.filter_floor_ratio_bps),
                     filtered_samples = ?agg.filtered_samples,
                     stale = agg.stale_signals,
+                    revalidated = agg.revalidated_signals,
+                    reval_rejected = agg.revalidation_rejected,
+                    reval_reject_reasons = ?agg.revalidation_reject_reasons,
+                    reval = %LatencyTelemetryAggregator::fmt_stats(&agg.reval_us),
                     sim_total = agg.simulated_total,
                     sim_ok = agg.simulated_approved,
                     sim_fail = agg.sim_failures,
