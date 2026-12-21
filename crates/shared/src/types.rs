@@ -171,6 +171,8 @@ pub struct TelemetryCounters {
     pub dropped: AtomicU64,
     pub ws_headers_received: AtomicU64,
     pub ws_headers_enqueued: AtomicU64,
+    pub rt_rpc_starts: AtomicU64,
+    pub rec_rpc_starts: AtomicU64,
 }
 
 impl TelemetryCounters {

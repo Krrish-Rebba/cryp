@@ -632,3 +632,16 @@
   - **Scheduler Fairness & Backlog:** `realtime_blocks=274`, `recovered_blocks=106`, `exact_scans_ok=380`, `overflow_dropped_headers=0`, `scan_failures=0`. `rpc_req_count=6462` (`rt_rpc_req=4660` [72.1%], `rec_rpc_req=1802` [27.9%], `rpc_errors=2`, `rpc_retries=2`, `rpc_429_errors=0`). `rt_sem_wait p50=3017.60ms`, `rec_sem_wait p50=32926.18ms`. Recovery backlog stayed bounded (`recovery_queued=256`, `recovery_in_flight=1`, `recovery_backlog_total=257`, `recovery_completed=106`, `recovery_failed=0`, `recovery_queue_dropped=460`).
   - **Leg 2 Dedup Measurement:** `leg2_calls_raw=364,800`, `leg2_calls_total=364,800`, `leg2_dedup_saved=0` (proving Leg 2 `(target, call_data)` calls are unique per Leg 1 `mid_out`, and Phase 0.6.5's Leg 2 wall-time gain came from priority-aware scheduling).
   - **Structured Rejections:** `raw=28`, `prefiltered=0`, `filtered_out=28`, `filter_reasons={"BELOW_LOWER_BOUND_FLOOR": 28}`, `filter_by_symbol={"CFG_0": 28}`, `filter_max_gross_wei=735,042,753,885` (block `73248952`, `ratio_bps=1486` = 14.86% of `min_cost_floor_wei=4,944,961,240,310`, ~₹0.22 at 300k/ETH or ~₹0.09 at 123k/ETH).
+
+
+### Step 70: Phase 0.6.7 — Economic Model Verification, On-Chain Balancer Fee Check, Scheduler Start Accounting & Historical Replay
+- **Complete RPC Start Accounting (`crates/shared/src/types.rs`, `crates/monitor/src/lib.rs`, `bot/src/main.rs`):**
+  - Added `rt_rpc_starts` and `rec_rpc_starts` (`AtomicU64`) on `TelemetryCounters`, incremented directly inside `GlobalRpcScheduler::acquire_rpc_slot()` immediately before invoking `aggregate3` (capturing all actual starts, retries, and failed scans). Logged as `sched_rt_starts` and `sched_rec_starts`.
+- **On-Chain Balancer Fee Verification (`bot/src/main.rs`):**
+  - Added `verify_balancer_flash_loan_fee()` at startup reading `IVault.getProtocolFeesCollector()` and `IProtocolFeesCollector.getFlashLoanFeePercentage()` on Base Mainnet:
+    - `balancer_vault=0xBA12222222228d8Ba445958a75a0704d566BF2C8`, `fee_collector=0xce88686553686DA562CE7Cea497CE749DA109f9F`, `fee_pct_1e18=0`, `onchain_flash_fee_bps=0` (matches `configured_flash_fee_bps=0`).
+- **Cost-Model Boundary Tests & Phase 0.6.6 Candidate Replay (`crates/simulator/src/lib.rs`, `bot/src/main.rs`):**
+  - Added `test_simulator_threshold_boundaries_and_phase_0_6_6_replay` (verifying `evaluate_inr_profitability` below/above `MIN_NET_PROFIT_INR=1.0` at both `₹300,000/ETH` and `₹123,000/ETH`, `dex_fees_inr == 0.0` when `dex_fees_included_in_quote=true`, and replaying all 8 distinct `gross_wei` values from the 28 Phase 0.6.6 `CFG_0` rejections — all rejected with negative net INR).
+  - Added `test_prefilter_never_rejects_simulator_approved_under_same_rate` proving `evaluate_cheap_prefilter` never rejects any candidate approved by `evaluate_inr_profitability` under the same `eth_inr_rate`.
+  - Added `test_recovery_accounting_reconciliation_after_retention_eviction` verifying `insert_bounded_cap` retention eviction and reconciliation.
+- **Verification:** `cargo test --workspace --locked --offline` (`46 passed, 0 failed`: 11 in `main.rs`, 15 in `mev_evidence.rs`, 15 in `monitor`, 3 in `shared`, 2 in `simulator`) and `cargo build --release --workspace --locked --offline` (`31.66s`, exit code `0`). `DRY_RUN=true`, ₹0 deployed capital.

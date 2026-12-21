@@ -1,3 +1,6 @@
+use alloy::primitives::Address;
+use alloy::providers::ProviderBuilder;
+use alloy::sol;
 use anyhow::Result;
 use shared::config::SystemConfig;
 use shared::ledger::VirtualLedger;
@@ -5,10 +8,66 @@ use shared::types::{
     ArbitrageSignal, PipelineTelemetryEvent, ScanMode, SimulatedTrade, TelemetryCounters,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::str::FromStr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
+
+sol! {
+    #[sol(rpc)]
+    interface IBalancerVaultFee {
+        function getProtocolFeesCollector() external view returns (address);
+    }
+
+    #[sol(rpc)]
+    interface IProtocolFeesCollector {
+        function getFlashLoanFeePercentage() external view returns (uint256);
+    }
+}
+
+async fn verify_balancer_flash_loan_fee(cfg: &SystemConfig) {
+    let Ok(url) = cfg.rpc_url.parse() else {
+        return;
+    };
+    let Ok(vault_addr) = Address::from_str(&cfg.balancer_vault) else {
+        return;
+    };
+    let provider = ProviderBuilder::new().on_http(url);
+    let vault = IBalancerVaultFee::new(vault_addr, &provider);
+    match vault.getProtocolFeesCollector().call().await {
+        Ok(col_ret) => {
+            let collector = col_ret._0;
+            let pfc = IProtocolFeesCollector::new(collector, &provider);
+            match pfc.getFlashLoanFeePercentage().call().await {
+                Ok(fee_ret) => {
+                    let fee_pct_1e18 = fee_ret._0;
+                    // 1e18 = 100% = 10_000 bps -> bps = fee_pct_1e18 / 1e14
+                    let onchain_bps: u128 = (fee_pct_1e18 / alloy::primitives::U256::from(100_000_000_000_000_u128))
+                        .try_into()
+                        .unwrap_or(u128::MAX);
+                    info!(
+                        balancer_vault = %vault_addr,
+                        fee_collector = %collector,
+                        fee_pct_1e18 = %fee_pct_1e18,
+                        onchain_flash_fee_bps = onchain_bps,
+                        configured_flash_fee_bps = cfg.flash_loan_fee_bps,
+                        "Verified on-chain Balancer Vault flash loan fee"
+                    );
+                    if onchain_bps != cfg.flash_loan_fee_bps {
+                        warn!(
+                            onchain_flash_fee_bps = onchain_bps,
+                            configured_flash_fee_bps = cfg.flash_loan_fee_bps,
+                            "Configured FLASH_LOAN_FEE_BPS differs from on-chain Balancer fee"
+                        );
+                    }
+                }
+                Err(e) => warn!("Failed to read Balancer getFlashLoanFeePercentage: {e:#}"),
+            }
+        }
+        Err(e) => warn!("Failed to read Balancer getProtocolFeesCollector: {e:#}"),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FilteredCandidateRecord {
@@ -455,6 +514,8 @@ async fn main() -> Result<()> {
         "Starting 4-Worker L2 Flash Loan Arbitrage Pipeline"
     );
 
+    verify_balancer_flash_loan_fee(&cfg).await;
+
     // Worker 1: Discovery
     let mut watchlist = discovery::discover_active_pairs(&cfg).await?;
     if watchlist.is_empty() {
@@ -515,6 +576,8 @@ async fn main() -> Result<()> {
                     rpc_req_count = agg.rpc_request_count,
                     rt_rpc_req = agg.rt_rpc_requests,
                     rec_rpc_req = agg.rec_rpc_requests,
+                    sched_rt_starts = telem_counters.rt_rpc_starts.load(Ordering::Relaxed),
+                    sched_rec_starts = telem_counters.rec_rpc_starts.load(Ordering::Relaxed),
                     rpc_errors = agg.rpc_errors,
                     rpc_429_errors = agg.rpc_429_errors,
                     rpc_retries = agg.rpc_retries,
@@ -1106,5 +1169,63 @@ mod tests {
         let ratio_st = LatencyTelemetryAggregator::percentiles_u64(&agg.filter_floor_ratio_bps).unwrap();
         assert_eq!(ratio_st.p50, 5000);
         assert_eq!(ratio_st.max, 8000);
+    }
+
+    #[test]
+    fn test_prefilter_never_rejects_simulator_approved_under_same_rate() {
+        let loan_wei: u128 = 10_000_000_000_000_000;
+        let sim_gas_wei: u128 = 350_000 * 5_000_000 + 100_000_000_000;
+        for eth_inr in [300_000.0_f64, 123_000.0_f64] {
+            let min_gross_for_1_inr =
+                ((1.0_f64 / shared::tax::POST_TAX_RETENTION) / eth_inr * 1e18_f64).ceil() as u128;
+            let exact_threshold_gross = sim_gas_wei + min_gross_for_1_inr;
+
+            for delta in [-500_000_000_000_i128, 0_i128, 500_000_000_000_i128] {
+                let gross = (exact_threshold_gross as i128 + delta).max(0) as u128;
+                let sim_eval = shared::tax::evaluate_inr_profitability(
+                    loan_wei,
+                    loan_wei + gross,
+                    0,
+                    true,
+                    60,
+                    sim_gas_wei,
+                    eth_inr,
+                    1.0,
+                );
+                let pre = monitor::evaluate_cheap_prefilter(
+                    loan_wei,
+                    loan_wei + gross,
+                    1.0,
+                    Some(eth_inr),
+                    100_000,
+                    1_000_000,
+                );
+                if sim_eval.meets_target {
+                    assert!(
+                        pre.passed,
+                        "prefilter rejected simulator-approved candidate at eth_inr={eth_inr}, gross={gross}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_recovery_accounting_reconciliation_after_retention_eviction() {
+        let mut dropped = BTreeSet::new();
+        let mut perm_unrec = BTreeSet::new();
+        for blk in [100_u64, 101, 102, 103] {
+            LatencyTelemetryAggregator::insert_bounded_cap(&mut dropped, blk, 3);
+            LatencyTelemetryAggregator::insert_bounded_cap(&mut perm_unrec, blk, 3);
+        }
+        // Oldest block (100) evicted; 101..=103 retained
+        assert_eq!(dropped, BTreeSet::from([101, 102, 103]));
+        assert_eq!(perm_unrec, BTreeSet::from([101, 102, 103]));
+
+        // Recovering 102 removes it from both retained sets cleanly
+        dropped.remove(&102);
+        perm_unrec.remove(&102);
+        assert_eq!(dropped, BTreeSet::from([101, 103]));
+        assert_eq!(perm_unrec, BTreeSet::from([101, 103]));
     }
 }

@@ -502,6 +502,7 @@ pub async fn run_monitor(
     let rpc_scheduler = Arc::new(GlobalRpcScheduler::new(
         cfg.multicall_max_concurrent,
         cfg.multicall_pace_ms,
+        telemetry.as_ref().map(|t| Arc::clone(&t.1)),
     ));
     info!(
         rpc = %cfg.rpc_url,
@@ -573,6 +574,7 @@ async fn run_ws_monitor(
     let rpc_scheduler = Arc::new(GlobalRpcScheduler::new(
         cfg.multicall_max_concurrent,
         cfg.multicall_pace_ms,
+        telemetry.map(|t| Arc::clone(&t.1)),
     ));
 
     // Independent bounded historical recovery worker (never blocks the WS real-time loop)
@@ -985,10 +987,15 @@ struct GlobalRpcScheduler {
     rt_in_flight: AtomicUsize,
     rec_in_flight: AtomicUsize,
     notify: Notify,
+    counters: Option<Arc<TelemetryCounters>>,
 }
 
 impl GlobalRpcScheduler {
-    fn new(max_concurrent: usize, pace_ms: u64) -> Self {
+    fn new(
+        max_concurrent: usize,
+        pace_ms: u64,
+        counters: Option<Arc<TelemetryCounters>>,
+    ) -> Self {
         let max_c = max_concurrent.max(1);
         let max_rec_concurrent = if max_c >= 2 { 1 } else { 1 };
         Self {
@@ -1000,6 +1007,7 @@ impl GlobalRpcScheduler {
             rt_in_flight: AtomicUsize::new(0),
             rec_in_flight: AtomicUsize::new(0),
             notify: Notify::new(),
+            counters,
         }
     }
 
@@ -1062,6 +1070,9 @@ impl GlobalRpcScheduler {
                         };
                         let in_flight_guard = match priority {
                             RpcPriority::Realtime => {
+                                if let Some(c) = &self.counters {
+                                    c.rt_rpc_starts.fetch_add(1, Ordering::Relaxed);
+                                }
                                 self.rt_in_flight.fetch_add(1, Ordering::AcqRel);
                                 AtomicDecGuard {
                                     counter: &self.rt_in_flight,
@@ -1069,6 +1080,9 @@ impl GlobalRpcScheduler {
                                 }
                             }
                             RpcPriority::Recovery => {
+                                if let Some(c) = &self.counters {
+                                    c.rec_rpc_starts.fetch_add(1, Ordering::Relaxed);
+                                }
                                 self.rec_in_flight.fetch_add(1, Ordering::AcqRel);
                                 AtomicDecGuard {
                                     counter: &self.rec_in_flight,
@@ -1266,7 +1280,7 @@ where
     T: Transport + Clone,
     P: Provider<T>,
 {
-    let scheduler = GlobalRpcScheduler::new(cfg.multicall_max_concurrent, cfg.multicall_pace_ms);
+    let scheduler = GlobalRpcScheduler::new(cfg.multicall_max_concurrent, cfg.multicall_pace_ms, None);
     scan_watchlist_inner(
         provider,
         block_number,
@@ -2175,7 +2189,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_global_rpc_scheduler_shared_concurrency_and_pacing() {
-        let scheduler = Arc::new(GlobalRpcScheduler::new(2, 40));
+        let counters = Arc::new(TelemetryCounters::default());
+        let scheduler = Arc::new(GlobalRpcScheduler::new(2, 40, Some(Arc::clone(&counters))));
         let in_flight = Arc::new(AtomicU64::new(0));
         let max_seen = Arc::new(AtomicU64::new(0));
         let intervals = Arc::new(Mutex::new(Vec::new()));
@@ -2219,6 +2234,8 @@ mod tests {
         // 5 total RPC starts (4 initial + 1 retry) -> 4 actual start intervals >= 30ms
         let ivs = intervals.lock().await;
         assert_eq!(ivs.len(), 4);
+        assert_eq!(counters.rt_rpc_starts.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.rec_rpc_starts.load(Ordering::Relaxed), 3);
         for &iv_us in ivs.iter() {
             assert!(iv_us >= 30_000, "expected global actual start spacing >= 30ms, got {}us", iv_us);
         }
@@ -2226,7 +2243,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_global_rpc_scheduler_prioritizes_realtime_over_recovery() {
-        let scheduler = Arc::new(GlobalRpcScheduler::new(4, 10));
+        let scheduler = Arc::new(GlobalRpcScheduler::new(4, 10, None));
         // Hold 1 recovery slot (max_rec_concurrent = 1)
         let (rec_permit, _, _, _) = scheduler.acquire_rpc_slot(RpcPriority::Recovery).await;
 
@@ -2356,7 +2373,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_global_rpc_scheduler_sustained_realtime_and_bounded_recovery() {
-        let scheduler = Arc::new(GlobalRpcScheduler::new(4, 15));
+        let scheduler = Arc::new(GlobalRpcScheduler::new(4, 15, None));
         let rt_done = Arc::new(AtomicU64::new(0));
         let rec_done = Arc::new(AtomicU64::new(0));
 
@@ -2394,7 +2411,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_global_rpc_scheduler_cancellation_safety() {
-        let scheduler = Arc::new(GlobalRpcScheduler::new(1, 20));
+        let scheduler = Arc::new(GlobalRpcScheduler::new(1, 20, None));
         // Hold the single permit
         let (held, _, _, _) = scheduler.acquire_rpc_slot(RpcPriority::Realtime).await;
 

@@ -413,4 +413,73 @@ mod tests {
         let tip = compute_priority_fee_wei(10_000_000_000_000_000, 350_000, 500_000_000);
         assert_eq!(tip, 250_000_000);
     }
+
+    #[test]
+    fn test_simulator_threshold_boundaries_and_phase_0_6_6_replay() {
+        let loan_wei: u128 = 10_000_000_000_000_000; // 0.01 ETH
+        let total_gas_wei: u128 = 350_000 * 5_000_000 + 100_000_000_000; // 350k * 0.005 gwei + 1e11 L1
+
+        // 1. Threshold boundary checks at both ETH=300k INR and live-like ETH=123k INR
+        for eth_inr in [300_000.0_f64, 123_000.0_f64] {
+            let min_gross_for_1_inr =
+                ((1.0_f64 / shared::tax::POST_TAX_RETENTION) / eth_inr * 1e18_f64).ceil() as u128;
+            let exact_threshold_gross = total_gas_wei + min_gross_for_1_inr;
+
+            // Just below threshold -> rejected
+            let below = shared::tax::evaluate_inr_profitability(
+                loan_wei,
+                loan_wei + exact_threshold_gross - 1_000_000_000_000,
+                0,
+                true,
+                60,
+                total_gas_wei,
+                eth_inr,
+                1.0,
+            );
+            assert!(!below.meets_target);
+            assert_eq!(below.dex_fees_inr, 0.0); // dex_fees_included_in_quote=true
+
+            // Just above threshold -> approved
+            let above = shared::tax::evaluate_inr_profitability(
+                loan_wei,
+                loan_wei + exact_threshold_gross + 1_000_000_000_000,
+                0,
+                true,
+                60,
+                total_gas_wei,
+                eth_inr,
+                1.0,
+            );
+            assert!(above.meets_target);
+            assert!(above.true_net_profit_inr >= 1.0);
+        }
+
+        // 2. Replay all 8 distinct gross_wei values from the 28 Phase 0.6.6 CFG_0 rejections
+        let phase_0_6_6_gross_samples: [u128; 8] = [
+            2_686_938_524,
+            13_847_819_015,
+            25_472_298_769,
+            85_367_499_972,
+            284_907_268_484,
+            463_834_676_377,
+            524_452_151_606,
+            735_042_753_885,
+        ];
+        for gross_wei in phase_0_6_6_gross_samples {
+            for eth_inr in [300_000.0_f64, 123_000.0_f64] {
+                let eval = shared::tax::evaluate_inr_profitability(
+                    loan_wei,
+                    loan_wei + gross_wei,
+                    0,
+                    true,
+                    60,
+                    total_gas_wei,
+                    eth_inr,
+                    1.0,
+                );
+                assert!(!eval.meets_target);
+                assert!(eval.true_net_profit_inr < 0.0);
+            }
+        }
+    }
 }
