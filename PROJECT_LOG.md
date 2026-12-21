@@ -645,3 +645,17 @@
   - Added `test_prefilter_never_rejects_simulator_approved_under_same_rate` proving `evaluate_cheap_prefilter` never rejects any candidate approved by `evaluate_inr_profitability` under the same `eth_inr_rate`.
   - Added `test_recovery_accounting_reconciliation_after_retention_eviction` verifying `insert_bounded_cap` retention eviction and reconciliation.
 - **Verification:** `cargo test --workspace --locked --offline` (`46 passed, 0 failed`: 11 in `main.rs`, 15 in `mev_evidence.rs`, 15 in `monitor`, 3 in `shared`, 2 in `simulator`) and `cargo build --release --workspace --locked --offline` (`31.66s`, exit code `0`). `DRY_RUN=true`, ₹0 deployed capital.
+
+
+### Step 71: Phase 0.6.8 — Fee Gate Hardening, Full Candidate Inputs, Prefilter Matrix & Shadow Run (`b74509c`)
+- **CI on `b74509c`:** GitHub Actions run `50759638714` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50759638714`) completed with `conclusion=success`.
+- **Implementation (`crates/shared/src/types.rs`, `crates/monitor/src/lib.rs`, `bot/src/main.rs`):**
+  - Hardened `verify_balancer_flash_loan_fee()` with Base Mainnet `chain_id == 8453` validation, full `U256` fixed-point comparison (`BALANCER_PCT_PER_BPS = 1e14`, no fractional-bps truncation), and fail-closed `Err(...)` when `!cfg.dry_run`.
+  - Preserved `direction_label`, `loan_wei`, and `expected_final_wei` on `SignalFilteredOut` and `FilteredCandidateRecord`, and added `replay_candidate_through_cost_model()` (reporting gross INR, L2 gas INR, L1 fee INR, flash fee INR, tax INR, net INR, and missing data separately).
+  - Expanded `test_prefilter_never_rejects_simulator_approved_under_same_rate` to a 960-case deterministic matrix (5 loan sizes × 4 ETH/INR rates × 4 gas/L1 assumptions × 4 flash-loan bps × 4 boundary deltas) and `test_recovery_accounting_reconciliation_after_retention_eviction` to exercise production `LatencyTelemetryAggregator::record()` under retention eviction.
+  - **Tests:** `cargo test --workspace --locked --offline` (`48 passed, 0 failed`: 13 in `main.rs`, 15 in `mev_evidence.rs`, 15 in `monitor`, 3 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`17.84s`, exit code `0`).
+- **Controlled 15-Minute Shadow Run (`2026-12-21T08:24:10Z` to `08:38:55Z`, `DRY_RUN=true`, ₹0 Capital, `MULTICALL_PACE_MS=120`, `MULTICALL_MAX_CONCURRENT=4`):**
+  - **Startup Fee Gate:** `chain_id=8453`, `fee_collector=0xce88686553686DA562CE7Cea497CE749DA109f9F`, `fee_pct_1e18=0`, `expected_fee_pct_1e18=0`, `configured_flash_fee_bps=0`.
+  - **Scheduler-Admitted Starts vs Completed-Scan Totals:** `sched_rt_starts=3302` vs `rt_rpc_req=3301`; `sched_rec_starts=1133` vs `rec_rpc_req=1124` (`rpc_errors=5`, `rpc_retries=5`, `rpc_429_errors=0`).
+  - **Coverage & Backlog:** `exact_scans_ok=260` (`realtime_blocks=194`, `recovered_blocks=66`), `overflow_dropped_headers=157`, `coalesced_headers=3665`, `recovery_queued=256`, `recovery_in_flight=1`, `recovery_backlog_total=257`, `recovery_completed=66`, `recovery_failed=0`, `recovery_queue_dropped=256`, `permanently_unrecovered_blocks=3618`.
+  - **Candidates:** `raw=9`, **`prefiltered=1`**, `filtered_out=8`, **`stale=1`** (`sig_send_wait=0.01ms`; dropped by simulator as stale due to `scan_wall p50=3867.00ms` vs `MAX_SIGNAL_AGE_BLOCKS=2`). All 8 rejected candidates preserved full inputs (`CFG_0`: 7, `CFG_6`: 1; max `gross_wei=994,661,391,427` at block `73258544`, `ratio_bps=2011` = 20.11% of floor).
