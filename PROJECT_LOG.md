@@ -659,3 +659,18 @@
   - **Scheduler-Admitted Starts vs Completed-Scan Totals:** `sched_rt_starts=3302` vs `rt_rpc_req=3301`; `sched_rec_starts=1133` vs `rec_rpc_req=1124` (`rpc_errors=5`, `rpc_retries=5`, `rpc_429_errors=0`).
   - **Coverage & Backlog:** `exact_scans_ok=260` (`realtime_blocks=194`, `recovered_blocks=66`), `overflow_dropped_headers=157`, `coalesced_headers=3665`, `recovery_queued=256`, `recovery_in_flight=1`, `recovery_backlog_total=257`, `recovery_completed=66`, `recovery_failed=0`, `recovery_queue_dropped=256`, `permanently_unrecovered_blocks=3618`.
   - **Candidates:** `raw=9`, **`prefiltered=1`**, `filtered_out=8`, **`stale=1`** (`sig_send_wait=0.01ms`; dropped by simulator as stale due to `scan_wall p50=3867.00ms` vs `MAX_SIGNAL_AGE_BLOCKS=2`). All 8 rejected candidates preserved full inputs (`CFG_0`: 7, `CFG_6`: 1; max `gross_wei=994,661,391,427` at block `73258544`, `ratio_bps=2011` = 20.11% of floor).
+
+
+### Step 72: Phase 0.6.9 — Fresh-State Revalidation, Operational `candidate_replay`, Lifetime Recovery Ledger & Shadow Run (`1872662`)
+- **CI on `1872662`:** GitHub Actions run `50764223834` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50764223834`) completed with `conclusion=success`.
+- **Implementation (`crates/shared/src/types.rs`, `crates/simulator/src/lib.rs`, `bot/src/main.rs`, `bot/src/bin/candidate_replay.rs`):**
+  - Added `SignalRevalidated` and `SignalRevalidationRejected` telemetry and fresh-state 2-hop route revalidation (`quote_leg_at_block` at `fresh_block = latest_blk`) in `run_simulator` without relaxing `MAX_SIGNAL_AGE_BLOCKS=2`.
+  - Built operational `candidate_replay` CLI (`bot/src/bin/candidate_replay.rs`, supporting UTF-8 & UTF-16LE logs) querying block-specific `baseFeePerGas`, `GasPriceOracle.getL1Fee()` at `BlockId::number(block)`, and Chainlink ETH/USD * `USD_INR_RATE`, keeping missing fields as `UNKNOWN` / `Incomplete`.
+  - Added lifetime recovery counters (`recovery_queue_dropped_lifetime`, `recovery_completed_lifetime`, `recovery_failed_lifetime`, `recovery_enqueued_lifetime`) alongside retained-window sets.
+  - **Tests:** `cargo test --workspace --locked --offline` (`49 passed, 0 failed`); `cargo build --release --workspace --locked --offline` (`38.67s`, exit code `0`).
+- **Operational `candidate_replay` on Phase 0.6.8 (`8` candidates):** `8/8` `completeness=Complete`, all `net < 0` (`INR -0.1360` to `INR -0.2222`).
+- **Controlled 15-Minute Shadow Run (`2026-12-21T08:53:16Z` to `09:08:24Z`, `DRY_RUN=true`, ₹0 Capital, `MULTICALL_PACE_MS=120`, `MULTICALL_MAX_CONCURRENT=4`):**
+  - **Fresh-State Revalidation:** `raw=30`, `prefiltered=2`, `filtered_out=28`, `stale=0`, `revalidated=0`, `reval_rejected=2`, `reval_reject_reasons={"OPPORTUNITY_DISAPPEARED": 2}`, `reval p50=550.45ms max=785.95ms`, `sim_total=0`. Both prefilter-passing candidates were revalidated against fresh state and rejected because the arbitrage had already closed.
+  - **Scheduler & Coverage:** `exact_scans_ok=360` (`realtime_blocks=265`, `recovered_blocks=95`), `overflow_dropped_headers=0`, `sched_rt_starts=4508` vs `rt_rpc_req=4507`, `sched_rec_starts=1615` vs `rec_rpc_req=1615` (`rpc_errors=2`, `rpc_retries=2`, `rpc_429_errors=0`).
+  - **Recovery Ledger:** `recovery_enqueued_lifetime=351`, `recovery_completed_lifetime=95`, `recovery_failed_lifetime=0`, `recovery_queue_dropped_lifetime=444`, `permanently_unrecovered_retained=3756`.
+  - **Operational `candidate_replay` on Phase 0.6.9 (`28` unique rejected candidates):** `28/28` `completeness=Complete`; `25/28` `net < 0`, `3/28` slightly positive (`INR +0.2066` at block `73265951` `CFG_6`, `INR +0.0295` at block `73264652` `CFG_0`, `INR +0.0008` at block `73266903` `CFG_2`) — all below `MIN_NET_PROFIT_INR=1.0`.
