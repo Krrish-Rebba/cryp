@@ -3,9 +3,10 @@ use alloy::providers::{Provider, ProviderBuilder};
 use alloy::sol;
 use anyhow::{Context, Result};
 use shared::config::SystemConfig;
-use shared::ledger::VirtualLedger;
+use shared::ledger::{DurableRecoveryLedger, DurableRecoverySummary, VirtualLedger};
 use shared::types::{
-    ArbitrageSignal, PipelineTelemetryEvent, ScanMode, SimulatedTrade, TelemetryCounters,
+    ArbitrageSignal, FilteredCandidateRecord, PipelineTelemetryEvent, ScanMode, SimulatedTrade,
+    TelemetryCounters,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::str::FromStr;
@@ -135,26 +136,12 @@ async fn verify_balancer_flash_loan_fee(cfg: &SystemConfig) -> Result<()> {
     validate_balancer_fee_state(chain_id, fee_pct_1e18, cfg.flash_loan_fee_bps, cfg.dry_run)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FilteredCandidateRecord {
-    block_number: u64,
-    symbol: String,
-    direction_label: &'static str,
-    loan_wei: u128,
-    expected_final_wei: u128,
-    reason: &'static str,
-    gross_wei: u128,
-    min_cost_floor_wei: u128,
-    ratio_bps: u64,
-    prefilter_us: u64,
-}
-
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 struct CandidateReplayResult {
     block_number: u64,
     symbol: String,
-    direction_label: &'static str,
+    direction_label: String,
     gross_inr: f64,
     l2_gas_inr: Option<f64>,
     l1_fee_inr: Option<f64>,
@@ -193,7 +180,7 @@ fn replay_candidate_through_cost_model(
             CandidateReplayResult {
                 block_number: rec.block_number,
                 symbol: rec.symbol.clone(),
-                direction_label: rec.direction_label,
+                direction_label: rec.direction_label.clone(),
                 gross_inr: eval.gross_gain_inr,
                 l2_gas_inr: Some((l2 as f64 / 1e18_f64) * eth_inr_rate),
                 l1_fee_inr: Some((l1 as f64 / 1e18_f64) * eth_inr_rate),
@@ -207,7 +194,7 @@ fn replay_candidate_through_cost_model(
         (l2_opt, l1_opt) => CandidateReplayResult {
             block_number: rec.block_number,
             symbol: rec.symbol.clone(),
-            direction_label: rec.direction_label,
+            direction_label: rec.direction_label.clone(),
             gross_inr,
             l2_gas_inr: l2_opt.map(|v| (v as f64 / 1e18_f64) * eth_inr_rate),
             l1_fee_inr: l1_opt.map(|v| (v as f64 / 1e18_f64) * eth_inr_rate),
@@ -501,6 +488,10 @@ impl LatencyTelemetryAggregator {
                 block_number,
                 symbol,
                 direction_label,
+                base_token,
+                quote_token,
+                leg1,
+                leg2,
                 loan_wei,
                 expected_final_wei,
                 reason,
@@ -525,18 +516,26 @@ impl LatencyTelemetryAggregator {
                 if self.filtered_samples.len() >= 50 {
                     self.filtered_samples.pop_front();
                 }
-                self.filtered_samples.push_back(FilteredCandidateRecord {
+                let rec = FilteredCandidateRecord {
                     block_number,
                     symbol,
-                    direction_label,
+                    direction_label: direction_label.to_string(),
+                    base_token,
+                    quote_token,
+                    leg1,
+                    leg2,
                     loan_wei,
                     expected_final_wei,
-                    reason,
+                    reason: reason.to_string(),
                     gross_wei,
                     min_cost_floor_wei,
                     ratio_bps,
                     prefilter_us,
-                });
+                };
+                if let Ok(json_line) = serde_json::to_string(&rec) {
+                    info!("FILTERED_CANDIDATE_JSON={json_line}");
+                }
+                self.filtered_samples.push_back(rec);
                 Self::push_capped(&mut self.prefilter_us, prefilter_us);
                 false
             }
@@ -717,10 +716,61 @@ async fn main() -> Result<()> {
     let (latest_block_tx, latest_block_rx) = tokio::sync::watch::channel(0_u64);
 
     // Background Telemetry Worker (non-blocking; never stalls detection or simulation)
+    let durable_recovery = DurableRecoveryLedger::new(&cfg.tax_db_path)?;
     let telem_handle = tokio::spawn(async move {
         let mut agg = LatencyTelemetryAggregator::default();
         while let Some(ev) = telem_rx.recv().await {
+            match &ev {
+                PipelineTelemetryEvent::BlockScanned {
+                    block_number,
+                    scan_mode: ScanMode::ExactBlock,
+                    ..
+                } => {
+                    let _ = durable_recovery.mark_exact_scanned(*block_number);
+                }
+                PipelineTelemetryEvent::BlockDeliveryIssue {
+                    kind,
+                    block_number,
+                    first_missing_block,
+                    unrecovered_count,
+                    ..
+                } => match *kind {
+                    "BLOCK_GAP" => {
+                        for blk in *first_missing_block..first_missing_block.saturating_add(*unrecovered_count) {
+                            let _ = durable_recovery.mark_gap_unrecovered(blk);
+                        }
+                    }
+                    "RECOVERY_FAILED" => {
+                        let _ = durable_recovery.mark_failed(*block_number);
+                    }
+                    _ => {}
+                },
+                PipelineTelemetryEvent::RecoveryOutcome {
+                    block_number,
+                    succeeded,
+                } => {
+                    if *succeeded {
+                        let _ = durable_recovery.mark_recovered(*block_number);
+                    } else {
+                        let _ = durable_recovery.mark_failed(*block_number);
+                    }
+                }
+                PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                    enqueued_block,
+                    dropped_block,
+                    ..
+                } => {
+                    if let Some(blk) = enqueued_block {
+                        let _ = durable_recovery.mark_enqueued(*blk);
+                    }
+                    if let Some(blk) = dropped_block {
+                        let _ = durable_recovery.mark_dropped(*blk);
+                    }
+                }
+                _ => {}
+            }
             if agg.record(ev) {
+                let durable_sum: DurableRecoverySummary = durable_recovery.summary().unwrap_or_default();
                 info!(
                     ws_headers_rx = telem_counters.ws_headers_received.load(Ordering::Relaxed),
                     ws_headers_enqueued = telem_counters.ws_headers_enqueued.load(Ordering::Relaxed),
@@ -748,6 +798,12 @@ async fn main() -> Result<()> {
                     recovery_enqueued_lifetime = agg.lifetime_recovery_enqueued,
                     recovery_attempted_blocks = agg.recovery_attempted_blocks.len(),
                     permanently_unrecovered_retained = agg.permanently_unrecovered_blocks.len(),
+                    durable_rec_discovered = durable_sum.discovered,
+                    durable_rec_enqueued = durable_sum.enqueued,
+                    durable_rec_dropped = durable_sum.dropped,
+                    durable_rec_recovered = durable_sum.recovered,
+                    durable_rec_failed = durable_sum.failed,
+                    durable_perm_unrecovered = durable_sum.permanently_unrecovered,
                     dups = agg.duplicate_headers,
                     ooo = agg.out_of_order_headers,
                     rpc_req_count = agg.rpc_request_count,
@@ -845,6 +901,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::types::SwapLegSpec;
 
     #[test]
     fn test_percentiles_small_and_empty_samples() {
@@ -1330,6 +1387,22 @@ mod tests {
             block_number: 10,
             symbol: "CFG_0".to_string(),
             direction_label: "AeroCL->V3",
+            base_token: Address::repeat_byte(0x01),
+            quote_token: Address::repeat_byte(0x02),
+            leg1: SwapLegSpec {
+                kind: shared::types::DexKind::AerodromeCL,
+                router: Address::repeat_byte(0x03),
+                factory: Address::ZERO,
+                fee_or_tick_spacing: 100,
+                stable: false,
+            },
+            leg2: SwapLegSpec {
+                kind: shared::types::DexKind::UniswapV3,
+                router: Address::repeat_byte(0x04),
+                factory: Address::ZERO,
+                fee_or_tick_spacing: 100,
+                stable: false,
+            },
             loan_wei: 10_000_000_000_000_000,
             expected_final_wei: 10_002_500_000_000_000,
             reason: "BELOW_LOWER_BOUND_FLOOR",
@@ -1341,6 +1414,22 @@ mod tests {
             block_number: 11,
             symbol: "CFG_5".to_string(),
             direction_label: "V3->AeroCL",
+            base_token: Address::repeat_byte(0x01),
+            quote_token: Address::repeat_byte(0x05),
+            leg1: SwapLegSpec {
+                kind: shared::types::DexKind::UniswapV3,
+                router: Address::repeat_byte(0x04),
+                factory: Address::ZERO,
+                fee_or_tick_spacing: 500,
+                stable: false,
+            },
+            leg2: SwapLegSpec {
+                kind: shared::types::DexKind::AerodromeCL,
+                router: Address::repeat_byte(0x03),
+                factory: Address::ZERO,
+                fee_or_tick_spacing: 1,
+                stable: false,
+            },
             loan_wei: 10_000_000_000_000_000,
             expected_final_wei: 10_004_000_000_000_000,
             reason: "BELOW_LOWER_BOUND_FLOOR",
@@ -1380,10 +1469,26 @@ mod tests {
         let rec = FilteredCandidateRecord {
             block_number: 73248952,
             symbol: "CFG_0".to_string(),
-            direction_label: "AeroCL->V3",
+            direction_label: "AeroCL->V3".to_string(),
+            base_token: Address::repeat_byte(0x01),
+            quote_token: Address::repeat_byte(0x02),
+            leg1: SwapLegSpec {
+                kind: shared::types::DexKind::AerodromeCL,
+                router: Address::repeat_byte(0x03),
+                factory: Address::ZERO,
+                fee_or_tick_spacing: 100,
+                stable: false,
+            },
+            leg2: SwapLegSpec {
+                kind: shared::types::DexKind::UniswapV3,
+                router: Address::repeat_byte(0x04),
+                factory: Address::ZERO,
+                fee_or_tick_spacing: 100,
+                stable: false,
+            },
             loan_wei: 10_000_000_000_000_000,
             expected_final_wei: 10_000_735_042_753_885,
-            reason: "BELOW_LOWER_BOUND_FLOOR",
+            reason: "BELOW_LOWER_BOUND_FLOOR".to_string(),
             gross_wei: 735_042_753_885,
             min_cost_floor_wei: 4_944_961_240_310,
             ratio_bps: 1486,

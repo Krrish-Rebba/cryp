@@ -12,7 +12,7 @@ pub enum DexKind {
     AerodromeCL = 3,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwapLegSpec {
     pub kind: DexKind,
     pub router: Address,
@@ -28,6 +28,24 @@ pub struct WatchedPair {
     pub quote_token: Address,
     pub router_a: Address,
     pub router_b: Address,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilteredCandidateRecord {
+    pub block_number: u64,
+    pub symbol: String,
+    pub direction_label: String,
+    pub base_token: Address,
+    pub quote_token: Address,
+    pub leg1: SwapLegSpec,
+    pub leg2: SwapLegSpec,
+    pub loan_wei: u128,
+    pub expected_final_wei: u128,
+    pub reason: String,
+    pub gross_wei: u128,
+    pub min_cost_floor_wei: u128,
+    pub ratio_bps: u64,
+    pub prefilter_us: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +144,10 @@ pub enum PipelineTelemetryEvent {
         block_number: u64,
         symbol: String,
         direction_label: &'static str,
+        base_token: Address,
+        quote_token: Address,
+        leg1: SwapLegSpec,
+        leg2: SwapLegSpec,
         loan_wei: u128,
         expected_final_wei: u128,
         reason: &'static str,
