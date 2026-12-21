@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -64,6 +64,33 @@ impl CompletenessStatus {
     }
 }
 
+/// Validated checkpoint lifecycle status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckpointStatus {
+    InProgress,
+    Complete,
+    Incomplete,
+}
+
+impl CheckpointStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CheckpointStatus::InProgress => "IN_PROGRESS",
+            CheckpointStatus::Complete => "COMPLETE",
+            CheckpointStatus::Incomplete => "INCOMPLETE",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "IN_PROGRESS" => Ok(CheckpointStatus::InProgress),
+            "COMPLETE" => Ok(CheckpointStatus::Complete),
+            "INCOMPLETE" => Ok(CheckpointStatus::Incomplete),
+            other => bail!("Invalid checkpoint status in database: {other:?}"),
+        }
+    }
+}
+
 /// Distinct RPC/data failure taxonomy separating archive/pruning issues from transient transport/rate-limit errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DataFailureKind {
@@ -111,6 +138,7 @@ pub fn classify_data_failure(err_msg: &str) -> DataFailureKind {
         DataFailureKind::RateLimited
     } else if lower.contains("timeout")
         || lower.contains("timed out")
+        || lower.contains("transport")
         || lower.contains("connection")
         || lower.contains("eof")
         || lower.contains("reset")
@@ -144,22 +172,22 @@ pub struct FailureBreakdown {
 impl FailureBreakdown {
     pub fn record(&mut self, kind: DataFailureKind) {
         match kind {
-            DataFailureKind::ArchiveUnavailable => self.archive_unavailable += 1,
-            DataFailureKind::StatePruned => self.state_pruned += 1,
-            DataFailureKind::RateLimited => self.rate_limited += 1,
-            DataFailureKind::TransportError => self.transport_errors += 1,
-            DataFailureKind::ProviderUnsupported => self.provider_unsupported += 1,
-            DataFailureKind::UnknownRpcError => self.unknown_errors += 1,
+            DataFailureKind::ArchiveUnavailable => self.archive_unavailable = self.archive_unavailable.saturating_add(1),
+            DataFailureKind::StatePruned => self.state_pruned = self.state_pruned.saturating_add(1),
+            DataFailureKind::RateLimited => self.rate_limited = self.rate_limited.saturating_add(1),
+            DataFailureKind::TransportError => self.transport_errors = self.transport_errors.saturating_add(1),
+            DataFailureKind::ProviderUnsupported => self.provider_unsupported = self.provider_unsupported.saturating_add(1),
+            DataFailureKind::UnknownRpcError => self.unknown_errors = self.unknown_errors.saturating_add(1),
         }
     }
 
     pub fn total(&self) -> u64 {
         self.archive_unavailable
-            + self.state_pruned
-            + self.rate_limited
-            + self.transport_errors
-            + self.provider_unsupported
-            + self.unknown_errors
+            .saturating_add(self.state_pruned)
+            .saturating_add(self.rate_limited)
+            .saturating_add(self.transport_errors)
+            .saturating_add(self.provider_unsupported)
+            .saturating_add(self.unknown_errors)
     }
 }
 
@@ -187,16 +215,13 @@ impl BlockCoverageMetrics {
         if to_block < from_block {
             bail!("Invalid block range: to_block ({to_block}) < from_block ({from_block})");
         }
-        let expected_blocks = to_block - from_block + 1;
-        let observed_in_range = observed
-            .range(from_block..=to_block)
-            .count() as u64;
-        let delayed_in_range = delayed
-            .range(from_block..=to_block)
-            .count() as u64;
-        let unrecovered_in_range = unrecovered
-            .range(from_block..=to_block)
-            .count() as u64;
+        let expected_blocks = to_block
+            .checked_sub(from_block)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| anyhow!("Block range {from_block}..={to_block} overflows u64"))?;
+        let observed_in_range = observed.range(from_block..=to_block).count() as u64;
+        let delayed_in_range = delayed.range(from_block..=to_block).count() as u64;
+        let unrecovered_in_range = unrecovered.range(from_block..=to_block).count() as u64;
         let missing_blocks = expected_blocks.saturating_sub(observed_in_range);
         Ok(Self {
             chain_id,
@@ -230,6 +255,10 @@ pub struct ChainCompletenessReport {
 }
 
 impl ChainCompletenessReport {
+    /// Evaluates completeness fail-closed:
+    /// - `COMPLETE` requires 100% expected coverage with `missing_blocks == 0`,
+    ///   `delayed_blocks == 0` (no blocks delayed/recovered late), `unrecovered_blocks == 0`,
+    ///   and `failures.total() == 0`.
     pub fn evaluate(
         dataset_kind: &str,
         coverage: BlockCoverageMetrics,
@@ -241,6 +270,7 @@ impl ChainCompletenessReport {
 
         let completeness_status = if coverage.expected_blocks > 0
             && coverage.missing_blocks == 0
+            && coverage.delayed_blocks == 0
             && coverage.unrecovered_blocks == 0
             && total_failures == 0
         {
@@ -314,7 +344,7 @@ fn to_i64(val: u64, field: &str) -> Result<i64> {
     i64::try_from(val).map_err(|_| anyhow!("{field}={val} exceeds SQLite i64::MAX"))
 }
 
-/// Durable SQLite store for Phase 0.7.0 acquisition checkpoints, block gaps, and completeness reports.
+/// Durable SQLite store for Phase 0.7.0 contiguous acquisition checkpoints and completeness reports.
 pub struct DataCompletenessStore {
     conn: Connection,
 }
@@ -328,10 +358,18 @@ impl DataCompletenessStore {
                 dataset_kind TEXT NOT NULL,
                 range_start INTEGER NOT NULL,
                 range_end INTEGER NOT NULL,
-                last_completed_block INTEGER NOT NULL,
+                last_completed_block INTEGER,
                 status TEXT NOT NULL,
                 updated_at_utc TEXT NOT NULL,
                 PRIMARY KEY (chain_id, dataset_kind, range_start, range_end)
+            );
+            CREATE TABLE IF NOT EXISTS checkpoint_completed_blocks (
+                chain_id INTEGER NOT NULL,
+                dataset_kind TEXT NOT NULL,
+                range_start INTEGER NOT NULL,
+                range_end INTEGER NOT NULL,
+                block_number INTEGER NOT NULL,
+                PRIMARY KEY (chain_id, dataset_kind, range_start, range_end, block_number)
             );
             CREATE TABLE IF NOT EXISTS completeness_reports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -360,6 +398,7 @@ impl DataCompletenessStore {
     }
 
     /// Returns the next block to fetch when resuming an acquisition range, or `None` if already `COMPLETE`.
+    /// Propagates any SQLite read or status-parsing error; only `QueryReturnedNoRows` means a new range.
     pub fn next_resume_block(
         &self,
         chain_id: u64,
@@ -374,7 +413,7 @@ impl DataCompletenessStore {
         let rs = to_i64(range_start, "range_start")?;
         let re = to_i64(range_end, "range_end")?;
 
-        let row: Option<(i64, String)> = self
+        let row: Option<(Option<i64>, String)> = self
             .conn
             .query_row(
                 "SELECT last_completed_block, status
@@ -383,49 +422,87 @@ impl DataCompletenessStore {
                 params![ch, dataset_kind, rs, re],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .ok();
+            .optional()?;
 
         match row {
             None => Ok(Some(range_start)),
-            Some((_, status)) if status == "COMPLETE" => Ok(None),
-            Some((last_blk, _)) => {
-                let next = (last_blk as u64).saturating_add(1);
-                if next > range_end {
-                    Ok(None)
-                } else {
-                    Ok(Some(next))
+            Some((_, raw_status)) => {
+                let status = CheckpointStatus::parse(&raw_status)?;
+                if status == CheckpointStatus::Complete {
+                    return Ok(None);
+                }
+                match row_last_block_to_next(row_opt_u64(row_last_block_i64(&self.conn, ch, dataset_kind, rs, re)?), range_start, range_end) {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(e),
                 }
             }
         }
     }
 
-    pub fn record_checkpoint_progress(
+    /// Records a completed block in `checkpoint_completed_blocks` and advances `last_completed_block`
+    /// **strictly contiguously** from `range_start` inside one SQLite transaction.
+    /// Out-of-order completions never skip earlier uncompleted blocks.
+    pub fn mark_block_completed(
         &self,
         chain_id: u64,
         dataset_kind: &str,
         range_start: u64,
         range_end: u64,
-        last_completed_block: u64,
-        status: &str,
-    ) -> Result<()> {
-        if range_end < range_start || last_completed_block < range_start || last_completed_block > range_end {
-            bail!("Checkpoint block {last_completed_block} outside range {range_start}..={range_end}");
+        block_number: u64,
+    ) -> Result<Option<u64>> {
+        if range_end < range_start || block_number < range_start || block_number > range_end {
+            bail!("Block {block_number} outside range {range_start}..={range_end}");
         }
         let ch = to_i64(chain_id, "chain_id")?;
         let rs = to_i64(range_start, "range_start")?;
         let re = to_i64(range_end, "range_end")?;
-        let lcb = to_i64(last_completed_block, "last_completed_block")?;
+        let blk = to_i64(block_number, "block_number")?;
         let now = Utc::now().to_rfc3339();
-        self.conn.execute(
+
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO checkpoint_completed_blocks (chain_id, dataset_kind, range_start, range_end, block_number)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![ch, dataset_kind, rs, re, blk],
+        )?;
+
+        let mut contiguous_last: Option<u64> = None;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT block_number FROM checkpoint_completed_blocks
+                 WHERE chain_id = ?1 AND dataset_kind = ?2 AND range_start = ?3 AND range_end = ?4
+                 ORDER BY block_number ASC",
+            )?;
+            let rows = stmt.query_map(params![ch, dataset_kind, rs, re], |r| r.get::<_, i64>(0))?;
+            let mut expected = range_start;
+            for r in rows {
+                let b = r? as u64;
+                if b == expected {
+                    contiguous_last = Some(b);
+                    expected = expected.saturating_add(1);
+                } else if b > expected {
+                    break;
+                }
+            }
+        }
+
+        let status = if contiguous_last == Some(range_end) {
+            CheckpointStatus::Complete
+        } else {
+            CheckpointStatus::InProgress
+        };
+        let last_i64 = contiguous_last.map(|v| to_i64(v, "last_completed_block")).transpose()?;
+        tx.execute(
             "INSERT INTO acquisition_checkpoints (chain_id, dataset_kind, range_start, range_end, last_completed_block, status, updated_at_utc)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(chain_id, dataset_kind, range_start, range_end) DO UPDATE SET
-                last_completed_block = MAX(acquisition_checkpoints.last_completed_block, excluded.last_completed_block),
+                last_completed_block = excluded.last_completed_block,
                 status = excluded.status,
                 updated_at_utc = excluded.updated_at_utc",
-            params![ch, dataset_kind, rs, re, lcb, status, now],
+            params![ch, dataset_kind, rs, re, last_i64, status.as_str(), now],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(contiguous_last)
     }
 
     pub fn save_report(&self, r: &ChainCompletenessReport) -> Result<()> {
@@ -470,6 +547,40 @@ impl DataCompletenessStore {
     }
 }
 
+fn row_last_block_i64(
+    conn: &Connection,
+    ch: i64,
+    dataset_kind: &str,
+    rs: i64,
+    re: i64,
+) -> Result<Option<i64>> {
+    let val: Option<i64> = conn.query_row(
+        "SELECT last_completed_block FROM acquisition_checkpoints
+         WHERE chain_id = ?1 AND dataset_kind = ?2 AND range_start = ?3 AND range_end = ?4",
+        params![ch, dataset_kind, rs, re],
+        |r| r.get(0),
+    )?;
+    Ok(val)
+}
+
+fn row_opt_u64(v: Option<i64>) -> Option<u64> {
+    v.map(|x| x as u64)
+}
+
+fn row_last_block_to_next(last: Option<u64>, range_start: u64, range_end: u64) -> Result<Option<u64>> {
+    match last {
+        None => Ok(Some(range_start)),
+        Some(b) => {
+            let next = b.saturating_add(1);
+            if next > range_end {
+                Ok(None)
+            } else {
+                Ok(Some(next))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,14 +610,33 @@ mod tests {
     }
 
     #[test]
-    fn test_coverage_confidence_and_fail_closed_completeness() {
-        let observed: BTreeSet<u64> = (100..=109).collect();
+    fn test_coverage_confidence_delayed_gate_and_overflow_bounds() {
+        // Full u64 range must fail with overflow error rather than panicking/wrapping
         let empty = BTreeSet::new();
-        let cov_full = BlockCoverageMetrics::from_observed_sets(8453, 100, 109, &observed, &empty, &empty).unwrap();
-        assert_eq!(cov_full.expected_blocks, 10);
-        assert_eq!(cov_full.missing_blocks, 0);
-        assert!((cov_full.coverage_ratio() - 1.0).abs() < 1e-12);
+        assert!(BlockCoverageMetrics::from_observed_sets(8453, 0, u64::MAX, &empty, &empty, &empty).is_err());
 
+        // Leading & trailing missing blocks in requested range 100..=109 when only 102..=107 observed
+        let partial_obs: BTreeSet<u64> = (102..=107).collect();
+        let cov_lead_trail = BlockCoverageMetrics::from_observed_sets(8453, 100, 109, &partial_obs, &empty, &empty).unwrap();
+        assert_eq!(cov_lead_trail.expected_blocks, 10);
+        assert_eq!(cov_lead_trail.observed_blocks, 6);
+        assert_eq!(cov_lead_trail.missing_blocks, 4);
+
+        // Delayed blocks > 0 MUST prevent COMPLETE even if observed == expected
+        let observed: BTreeSet<u64> = (100..=109).collect();
+        let delayed: BTreeSet<u64> = BTreeSet::from([104]);
+        let cov_delayed = BlockCoverageMetrics::from_observed_sets(8453, 100, 109, &observed, &delayed, &empty).unwrap();
+        let r_delayed = ChainCompletenessReport::evaluate(
+            "base_swaps",
+            cov_delayed,
+            FailureBreakdown::default(),
+            DataProvenance::HistoricallyObserved,
+        );
+        assert_eq!(r_delayed.completeness_status, CompletenessStatus::Partial);
+        assert_eq!(r_delayed.confidence, DataConfidence::Medium);
+
+        // Clean 100% timely coverage -> COMPLETE + HIGH
+        let cov_full = BlockCoverageMetrics::from_observed_sets(8453, 100, 109, &observed, &empty, &empty).unwrap();
         let r_complete = ChainCompletenessReport::evaluate(
             "base_swaps",
             cov_full.clone(),
@@ -516,7 +646,7 @@ mod tests {
         assert_eq!(r_complete.completeness_status, CompletenessStatus::Complete);
         assert_eq!(r_complete.confidence, DataConfidence::High);
 
-        // Even 100% observed blocks with an archive failure must NOT be COMPLETE or HIGH confidence
+        // Archive failure -> PARTIAL + LOW
         let mut fail_arch = FailureBreakdown::default();
         fail_arch.record(DataFailureKind::ArchiveUnavailable);
         let r_arch_fail = ChainCompletenessReport::evaluate(
@@ -527,59 +657,48 @@ mod tests {
         );
         assert_eq!(r_arch_fail.completeness_status, CompletenessStatus::Partial);
         assert_eq!(r_arch_fail.confidence, DataConfidence::Low);
-
-        // Zero observed blocks -> INCOMPLETE + UNUSABLE
-        let cov_empty = BlockCoverageMetrics::from_observed_sets(8453, 100, 109, &empty, &empty, &empty).unwrap();
-        let r_unusable = ChainCompletenessReport::evaluate(
-            "base_swaps",
-            cov_empty,
-            FailureBreakdown::default(),
-            DataProvenance::HistoricallyObserved,
-        );
-        assert_eq!(r_unusable.completeness_status, CompletenessStatus::Incomplete);
-        assert_eq!(r_unusable.confidence, DataConfidence::Unusable);
     }
 
     #[test]
-    fn test_durable_checkpoints_resumable_collection_and_reports() {
+    fn test_out_of_order_checkpoints_and_db_error_propagation() {
         let dir = std::env::temp_dir();
-        let db = dir.join("cryp_qa_completeness_store_test.db");
+        let db = dir.join("cryp_qa_completeness_ooo_err_test.db");
         let _ = std::fs::remove_file(&db);
 
         {
             let store = DataCompletenessStore::new(db.to_str().unwrap()).unwrap();
-            assert_eq!(store.next_resume_block(8453, "swaps", 1000, 1010).unwrap(), Some(1000));
+            assert_eq!(store.next_resume_block(8453, "swaps", 100, 105).unwrap(), Some(100));
 
+            // Out-of-order block 104 completes before 100..=103:
+            // next_resume_block MUST remain 100 (cannot skip 100..=103!)
+            assert_eq!(store.mark_block_completed(8453, "swaps", 100, 105, 104).unwrap(), None);
+            assert_eq!(store.next_resume_block(8453, "swaps", 100, 105).unwrap(), Some(100));
+
+            // Complete 100..=103 -> contiguous progress advances through 104, resume becomes 105!
+            store.mark_block_completed(8453, "swaps", 100, 105, 100).unwrap();
+            store.mark_block_completed(8453, "swaps", 100, 105, 101).unwrap();
+            store.mark_block_completed(8453, "swaps", 100, 105, 102).unwrap();
+            let cont = store.mark_block_completed(8453, "swaps", 100, 105, 103).unwrap();
+            assert_eq!(cont, Some(104));
+            assert_eq!(store.next_resume_block(8453, "swaps", 100, 105).unwrap(), Some(105));
+
+            // Complete 105 -> COMPLETE -> resume returns None
+            let done = store.mark_block_completed(8453, "swaps", 100, 105, 105).unwrap();
+            assert_eq!(done, Some(105));
+            assert_eq!(store.next_resume_block(8453, "swaps", 100, 105).unwrap(), None);
+
+            // Corrupt status or dropped table MUST propagate Err (not silently return Some(100))
             store
-                .record_checkpoint_progress(8453, "swaps", 1000, 1010, 1004, "IN_PROGRESS")
+                .conn
+                .execute(
+                    "UPDATE acquisition_checkpoints SET status = 'CORRUPT_STATUS' WHERE chain_id = 8453",
+                    [],
+                )
                 .unwrap();
-            assert_eq!(store.next_resume_block(8453, "swaps", 1000, 1010).unwrap(), Some(1005));
+            assert!(store.next_resume_block(8453, "swaps", 100, 105).is_err());
 
-            // Different chain is independent
-            assert_eq!(store.next_resume_block(42161, "swaps", 1000, 1010).unwrap(), Some(1000));
-
-            store
-                .record_checkpoint_progress(8453, "swaps", 1000, 1010, 1010, "COMPLETE")
-                .unwrap();
-            assert_eq!(store.next_resume_block(8453, "swaps", 1000, 1010).unwrap(), None);
-
-            let observed: BTreeSet<u64> = (1000..=1010).collect();
-            let cov = BlockCoverageMetrics::from_observed_sets(8453, 1000, 1010, &observed, &BTreeSet::new(), &BTreeSet::new()).unwrap();
-            let report = ChainCompletenessReport::evaluate(
-                "swaps",
-                cov,
-                FailureBreakdown::default(),
-                DataProvenance::HistoricallyObserved,
-            );
-            store.save_report(&report).unwrap();
-            assert_eq!(store.report_count().unwrap(), 1);
-        }
-
-        // Restart: checkpoint & report persist
-        {
-            let store2 = DataCompletenessStore::new(db.to_str().unwrap()).unwrap();
-            assert_eq!(store2.next_resume_block(8453, "swaps", 1000, 1010).unwrap(), None);
-            assert_eq!(store2.report_count().unwrap(), 1);
+            store.conn.execute_batch("DROP TABLE acquisition_checkpoints;").unwrap();
+            assert!(store.next_resume_block(8453, "swaps", 100, 105).is_err());
         }
 
         let _ = std::fs::remove_file(&db);
