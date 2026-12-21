@@ -78,6 +78,9 @@ pub struct SystemConfig {
     pub scale_out_target_inr: f64,
     pub tax_db_path: String,
     pub tax_csv_path: String,
+    pub acquisition_from_block: Option<u64>,
+    pub acquisition_to_block: Option<u64>,
+    pub acquisition_dataset_kind: String,
     pub dry_run: bool,
     pub research_mode: bool,
 }
@@ -314,6 +317,15 @@ impl SystemConfig {
                 .context("Invalid SCALE_OUT_TARGET_INR")?,
             tax_db_path: get_or("TAX_DB_PATH", "trades.db"),
             tax_csv_path: get_or("TAX_CSV_PATH", "trades_vda.csv"),
+            acquisition_from_block: match get_opt("ACQUISITION_FROM_BLOCK") {
+                Some(v) => Some(v.parse::<u64>().context("Invalid ACQUISITION_FROM_BLOCK")?),
+                None => None,
+            },
+            acquisition_to_block: match get_opt("ACQUISITION_TO_BLOCK") {
+                Some(v) => Some(v.parse::<u64>().context("Invalid ACQUISITION_TO_BLOCK")?),
+                None => None,
+            },
+            acquisition_dataset_kind: get_or("ACQUISITION_DATASET_KIND", "shadow_realtime_monitor"),
             dry_run,
             research_mode,
         };
@@ -409,6 +421,18 @@ impl SystemConfig {
         if self.max_daily_reverts == 0 {
             bail!("MAX_DAILY_REVERTS must be >= 1");
         }
+        if self.acquisition_dataset_kind.trim().is_empty() {
+            bail!("ACQUISITION_DATASET_KIND cannot be empty");
+        }
+        match (self.acquisition_from_block, self.acquisition_to_block) {
+            (None, Some(_)) => {
+                bail!("ACQUISITION_TO_BLOCK requires ACQUISITION_FROM_BLOCK to be set");
+            }
+            (Some(from), Some(to)) if to < from => {
+                bail!("Invalid acquisition range: ACQUISITION_TO_BLOCK ({to}) < ACQUISITION_FROM_BLOCK ({from})");
+            }
+            _ => {}
+        }
         if !self.dry_run {
             if contract == Address::ZERO {
                 bail!("Live mode (DRY_RUN=false) requires non-zero CONTRACT_ADDRESS");
@@ -464,6 +488,9 @@ mod tests {
             scale_out_target_inr: 1500.0,
             tax_db_path: "trades.db".to_string(),
             tax_csv_path: "trades_vda.csv".to_string(),
+            acquisition_from_block: None,
+            acquisition_to_block: None,
+            acquisition_dataset_kind: "shadow_realtime_monitor".to_string(),
             dry_run: true,
             research_mode: true,
         }

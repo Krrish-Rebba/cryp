@@ -1,8 +1,16 @@
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use tracing::{error, warn};
+
+/// Sentinel `range_end` used for open-ended live-stream checkpoints so all blocks in a
+/// live session share one stable checkpoint key in SQLite.
+pub const OPEN_ENDED_RANGE_END: u64 = i64::MAX as u64;
 
 /// Canonical data provenance classification (Master Directive Section 5.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,10 +251,26 @@ impl BlockCoverageMetrics {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RangeSource {
+    ExplicitlyRequested,
+    ObservedSessionWindow,
+}
+
+impl RangeSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RangeSource::ExplicitlyRequested => "EXPLICIT_REQUESTED",
+            RangeSource::ObservedSessionWindow => "OBSERVED_SESSION_WINDOW",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChainCompletenessReport {
     pub chain_id: u64,
     pub dataset_kind: String,
+    pub range_source: RangeSource,
     pub coverage: BlockCoverageMetrics,
     pub failures: FailureBreakdown,
     pub provenance: DataProvenance,
@@ -255,12 +279,29 @@ pub struct ChainCompletenessReport {
 }
 
 impl ChainCompletenessReport {
+    /// Evaluates completeness fail-closed with `RangeSource::ObservedSessionWindow`.
+    pub fn evaluate(
+        dataset_kind: &str,
+        coverage: BlockCoverageMetrics,
+        failures: FailureBreakdown,
+        provenance: DataProvenance,
+    ) -> Self {
+        Self::evaluate_with_range_source(
+            dataset_kind,
+            RangeSource::ObservedSessionWindow,
+            coverage,
+            failures,
+            provenance,
+        )
+    }
+
     /// Evaluates completeness fail-closed:
     /// - `COMPLETE` requires 100% expected coverage with `missing_blocks == 0`,
     ///   `delayed_blocks == 0` (no blocks delayed/recovered late), `unrecovered_blocks == 0`,
     ///   and `failures.total() == 0`.
-    pub fn evaluate(
+    pub fn evaluate_with_range_source(
         dataset_kind: &str,
+        range_source: RangeSource,
         coverage: BlockCoverageMetrics,
         failures: FailureBreakdown,
         provenance: DataProvenance,
@@ -306,6 +347,7 @@ impl ChainCompletenessReport {
         Self {
             chain_id: coverage.chain_id,
             dataset_kind: dataset_kind.to_string(),
+            range_source,
             coverage,
             failures,
             provenance,
@@ -316,9 +358,10 @@ impl ChainCompletenessReport {
 
     pub fn summary_line(&self) -> String {
         format!(
-            "chain={} dataset={} range={}..={} expected={} observed={} missing={} delayed={} unrecovered={} coverage={:.2}% status={} confidence={} provenance={} failures(archive={},pruned={},rate_limit={},transport={},unsupported={},unknown={})",
+            "chain={} dataset={} range_source={} range={}..={} expected={} observed={} missing={} delayed={} unrecovered={} coverage={:.2}% status={} confidence={} provenance={} failures(archive={},pruned={},rate_limit={},transport={},unsupported={},unknown={})",
             self.chain_id,
             self.dataset_kind,
+            self.range_source.as_str(),
             self.coverage.from_block,
             self.coverage.to_block,
             self.coverage.expected_blocks,
@@ -391,9 +434,27 @@ impl DataCompletenessStore {
                 provenance TEXT NOT NULL,
                 confidence TEXT NOT NULL,
                 completeness_status TEXT NOT NULL,
+                range_source TEXT NOT NULL DEFAULT 'OBSERVED_SESSION_WINDOW',
                 created_at_utc TEXT NOT NULL
             );",
         )?;
+        let mut has_range_source = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(completeness_reports)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for c in cols {
+                if c? == "range_source" {
+                    has_range_source = true;
+                    break;
+                }
+            }
+        }
+        if !has_range_source {
+            conn.execute(
+                "ALTER TABLE completeness_reports ADD COLUMN range_source TEXT NOT NULL DEFAULT 'OBSERVED_SESSION_WINDOW'",
+                [],
+            )?;
+        }
         Ok(Self { conn })
     }
 
@@ -512,8 +573,8 @@ impl DataCompletenessStore {
                 chain_id, dataset_kind, from_block, to_block, expected_blocks, observed_blocks,
                 missing_blocks, delayed_blocks, unrecovered_blocks, archive_unavailable, state_pruned,
                 rate_limited, transport_errors, provider_unsupported, unknown_errors,
-                provenance, confidence, completeness_status, created_at_utc
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                provenance, confidence, completeness_status, range_source, created_at_utc
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 to_i64(r.chain_id, "chain_id")?,
                 r.dataset_kind,
@@ -533,6 +594,7 @@ impl DataCompletenessStore {
                 r.provenance.as_str(),
                 r.confidence.as_str(),
                 r.completeness_status.as_str(),
+                r.range_source.as_str(),
                 now,
             ],
         )?;
@@ -578,6 +640,178 @@ fn row_last_block_to_next(last: Option<u64>, range_start: u64, range_end: u64) -
                 Ok(Some(next))
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckpointWorkerStats {
+    pub persisted_blocks: u64,
+    pub queue_full_events: u64,
+    pub write_errors: u64,
+    pub last_contiguous_block: Option<u64>,
+}
+
+struct CheckpointCmd {
+    chain_id: u64,
+    dataset_kind: String,
+    range_start: u64,
+    range_end: u64,
+    block_number: u64,
+}
+
+/// Bounded background persistence worker for durable contiguous acquisition checkpoints.
+/// Never silently drops updates on queue saturation; tracks queue-full and SQLite write errors
+/// explicitly and drains all queued writes on `shutdown_and_drain`.
+pub struct CheckpointPersistenceWorker {
+    tx: Option<mpsc::SyncSender<CheckpointCmd>>,
+    handle: Option<JoinHandle<Result<()>>>,
+    persisted_blocks: Arc<AtomicU64>,
+    queue_full_events: Arc<AtomicU64>,
+    write_errors: Arc<AtomicU64>,
+    last_contiguous: Arc<Mutex<Option<u64>>>,
+    last_error: Arc<Mutex<Option<String>>>,
+}
+
+impl CheckpointPersistenceWorker {
+    pub fn spawn(db_path: &str, queue_capacity: usize) -> Result<Self> {
+        let cap = queue_capacity.max(1);
+        // Fail fast if the SQLite checkpoint store cannot be opened/initialized at startup.
+        let store = DataCompletenessStore::new(db_path)?;
+        let (tx, rx) = mpsc::sync_channel::<CheckpointCmd>(cap);
+        let persisted_blocks = Arc::new(AtomicU64::new(0));
+        let queue_full_events = Arc::new(AtomicU64::new(0));
+        let write_errors = Arc::new(AtomicU64::new(0));
+        let last_contiguous = Arc::new(Mutex::new(None));
+        let last_error = Arc::new(Mutex::new(None));
+
+        let p_cnt = Arc::clone(&persisted_blocks);
+        let w_err = Arc::clone(&write_errors);
+        let l_cont = Arc::clone(&last_contiguous);
+        let l_err = Arc::clone(&last_error);
+
+        let handle = std::thread::Builder::new()
+            .name("cryp-checkpoint-writer".to_string())
+            .spawn(move || -> Result<()> {
+                while let Ok(cmd) = rx.recv() {
+                    match store.mark_block_completed(
+                        cmd.chain_id,
+                        &cmd.dataset_kind,
+                        cmd.range_start,
+                        cmd.range_end,
+                        cmd.block_number,
+                    ) {
+                        Ok(cont) => {
+                            p_cnt.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(mut guard) = l_cont.lock() {
+                                *guard = cont;
+                            }
+                        }
+                        Err(e) => {
+                            let errs = w_err.fetch_add(1, Ordering::Relaxed) + 1;
+                            let msg = format!("{e:#}");
+                            error!(
+                                chain_id = cmd.chain_id,
+                                block_number = cmd.block_number,
+                                write_errors = errs,
+                                error = %msg,
+                                "CheckpointPersistenceWorker SQLite write failed"
+                            );
+                            if let Ok(mut guard) = l_err.lock() {
+                                *guard = Some(msg);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .context("Failed to spawn CheckpointPersistenceWorker thread")?;
+
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+            persisted_blocks,
+            queue_full_events,
+            write_errors,
+            last_contiguous,
+            last_error,
+        })
+    }
+
+    /// Enqueues a completed block for durable checkpoint persistence.
+    /// When the bounded queue is full, increments `queue_full_events` and applies blocking
+    /// backpressure so updates are never silently lost.
+    pub fn enqueue_block_completed(
+        &self,
+        chain_id: u64,
+        dataset_kind: &str,
+        range_start: u64,
+        range_end: u64,
+        block_number: u64,
+    ) -> Result<()> {
+        let Some(tx) = &self.tx else {
+            bail!("CheckpointPersistenceWorker already shut down");
+        };
+        let cmd = CheckpointCmd {
+            chain_id,
+            dataset_kind: dataset_kind.to_string(),
+            range_start,
+            range_end,
+            block_number,
+        };
+        match tx.try_send(cmd) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(cmd)) => {
+                let qf = self.queue_full_events.fetch_add(1, Ordering::Relaxed) + 1;
+                warn!(
+                    block_number = cmd.block_number,
+                    queue_full_events = qf,
+                    "Checkpoint persistence queue saturated; applying backpressure to avoid silent loss"
+                );
+                tx.send(cmd).map_err(|_| {
+                    self.write_errors.fetch_add(1, Ordering::Relaxed);
+                    anyhow!("Checkpoint persistence worker channel disconnected while draining backpressure")
+                })
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.write_errors.fetch_add(1, Ordering::Relaxed);
+                bail!("Checkpoint persistence worker channel disconnected");
+            }
+        }
+    }
+
+    pub fn stats(&self) -> CheckpointWorkerStats {
+        CheckpointWorkerStats {
+            persisted_blocks: self.persisted_blocks.load(Ordering::Relaxed),
+            queue_full_events: self.queue_full_events.load(Ordering::Relaxed),
+            write_errors: self.write_errors.load(Ordering::Relaxed),
+            last_contiguous_block: self.last_contiguous.lock().ok().and_then(|g| *g),
+        }
+    }
+
+    /// Closes the queue, drains all pending checkpoint writes, and propagates any write errors.
+    pub fn shutdown_and_drain(mut self) -> Result<CheckpointWorkerStats> {
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            match handle.join() {
+                Ok(res) => res?,
+                Err(_) => bail!("CheckpointPersistenceWorker thread panicked"),
+            }
+        }
+        let st = self.stats();
+        if st.write_errors > 0 {
+            let detail = self
+                .last_error
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "unknown SQLite write error".to_string());
+            bail!(
+                "CheckpointPersistenceWorker encountered {} write error(s) during acquisition (last: {})",
+                st.write_errors,
+                detail
+            );
+        }
+        Ok(st)
     }
 }
 
@@ -699,6 +933,57 @@ mod tests {
 
             store.conn.execute_batch("DROP TABLE acquisition_checkpoints;").unwrap();
             assert!(store.next_resume_block(8453, "swaps", 100, 105).is_err());
+        }
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_checkpoint_worker_queue_saturation_write_failure_and_clean_drain() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_cp_worker_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        // 1. Bounded queue saturation (capacity=2) + clean drain: no updates silently lost
+        {
+            let worker = CheckpointPersistenceWorker::spawn(&db, 2).unwrap();
+            for blk in 200..=219 {
+                worker
+                    .enqueue_block_completed(8453, "live_stream", 200, 219, blk)
+                    .unwrap();
+            }
+            let stats = worker.shutdown_and_drain().unwrap();
+            assert_eq!(stats.persisted_blocks, 20);
+            assert_eq!(stats.write_errors, 0);
+            assert_eq!(stats.last_contiguous_block, Some(219));
+
+            let store = DataCompletenessStore::new(&db).unwrap();
+            assert_eq!(store.next_resume_block(8453, "live_stream", 200, 219).unwrap(), None);
+        }
+
+        // 2. Crash before uncommitted/unpersisted blocks -> resume stops at last durable block
+        {
+            let worker = CheckpointPersistenceWorker::spawn(&db, 4).unwrap();
+            worker.enqueue_block_completed(8453, "crash_sim", 300, 305, 300).unwrap();
+            worker.enqueue_block_completed(8453, "crash_sim", 300, 305, 301).unwrap();
+            let stats = worker.shutdown_and_drain().unwrap();
+            assert_eq!(stats.last_contiguous_block, Some(301));
+            // 302..=305 were never committed before simulated crash
+            let store = DataCompletenessStore::new(&db).unwrap();
+            assert_eq!(store.next_resume_block(8453, "crash_sim", 300, 305).unwrap(), Some(302));
+        }
+
+        // 3. Database write failure -> shutdown_and_drain propagates Err with write_errors > 0
+        {
+            let worker = CheckpointPersistenceWorker::spawn(&db, 4).unwrap();
+            {
+                let conn = Connection::open(&db).unwrap();
+                conn.execute_batch("DROP TABLE checkpoint_completed_blocks;").unwrap();
+            }
+            worker.enqueue_block_completed(8453, "err_sim", 400, 405, 400).unwrap();
+            let err = worker.shutdown_and_drain().unwrap_err();
+            assert!(err.to_string().contains("write error"));
         }
 
         let _ = std::fs::remove_file(&db);

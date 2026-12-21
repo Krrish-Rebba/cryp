@@ -1,3 +1,4 @@
+use crate::completeness::DataFailureKind;
 use alloy::primitives::{Address, U256};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -127,6 +128,8 @@ pub enum PipelineTelemetryEvent {
     RecoveryOutcome {
         block_number: u64,
         succeeded: bool,
+        failure_kind: Option<DataFailureKind>,
+        error_summary: Option<String>,
     },
     RecoveryBacklogUpdated {
         enqueued_block: Option<u64>,
@@ -139,6 +142,8 @@ pub enum PipelineTelemetryEvent {
         rpc_errors: u64,
         rate_limit_429s: u64,
         retries: u64,
+        failure_kinds: Vec<DataFailureKind>,
+        sample_error: Option<String>,
     },
     SignalFilteredOut {
         block_number: u64,
@@ -190,6 +195,8 @@ pub enum PipelineTelemetryEvent {
     BlockScanFailed {
         block_number: u64,
         is_recovery: bool,
+        failure_kind: DataFailureKind,
+        error_summary: Option<String>,
     },
     SignalSimulated {
         block_number: u64,

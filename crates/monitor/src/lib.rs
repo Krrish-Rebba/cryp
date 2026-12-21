@@ -9,7 +9,10 @@ use alloy::sol_types::SolCall;
 use alloy::transports::Transport;
 use anyhow::{Context, Result};
 use futures::future::join_all;
-use shared::config::SystemConfig;
+use shared::completeness::{
+    classify_data_failure, CheckpointPersistenceWorker, DataCompletenessStore, DataFailureKind,
+};
+use shared::config::{redact_url_credentials, SystemConfig};
 use shared::tax::POST_TAX_RETENTION;
 use shared::types::{
     ArbitrageSignal, DexKind, PipelineTelemetryEvent, ScanMode, SwapLegSpec, TelemetryCounters,
@@ -358,14 +361,20 @@ where
             emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryOutcome {
                 block_number: missed,
                 succeeded: true,
+                failure_kind: None,
+                error_summary: None,
             });
         } else {
             let err_msg = last_err.unwrap_or_else(|| "unknown recovery error".to_string());
-            tracker.record_recovery_exhausted(missed, attempt, err_msg.clone());
+            let redacted = redact_url_credentials(&err_msg);
+            let failure_kind = classify_data_failure(&redacted);
+            let summary = truncate_error_summary(&redacted, 240);
+            tracker.record_recovery_exhausted(missed, attempt, redacted.clone());
             warn!(
                 block = missed,
                 attempts = attempt,
-                error = %err_msg,
+                failure_kind = failure_kind.as_str(),
+                error = %summary,
                 "Historical block recovery exhausted retries"
             );
             emit_telemetry(telemetry, PipelineTelemetryEvent::BlockDeliveryIssue {
@@ -379,6 +388,8 @@ where
             emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryOutcome {
                 block_number: missed,
                 succeeded: false,
+                failure_kind: Some(failure_kind),
+                error_summary: Some(summary),
             });
         }
         outcomes.push((missed, succeeded));
@@ -452,6 +463,95 @@ fn emit_telemetry(sink: Option<&TelemetrySink>, ev: PipelineTelemetryEvent) {
     }
 }
 
+fn truncate_error_summary(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        raw.to_string()
+    } else {
+        raw.chars().take(max_chars).collect()
+    }
+}
+
+/// Resumable bounded-range acquisition runner backed by `DataCompletenessStore::next_resume_block`
+/// and `CheckpointPersistenceWorker`. Fails closed if checkpoint state cannot be read, persists
+/// completed blocks during acquisition, and never advances the contiguous cursor past a failed block.
+pub async fn run_resumable_acquisition_range<F, Fut>(
+    db_path: &str,
+    checkpoint_worker: &CheckpointPersistenceWorker,
+    chain_id: u64,
+    dataset_kind: &str,
+    range_start: u64,
+    range_end: u64,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    telemetry: Option<&TelemetrySink>,
+    mut scan_fn: F,
+) -> Result<u64>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let resume_opt = {
+        let store = DataCompletenessStore::new(db_path)?;
+        store.next_resume_block(chain_id, dataset_kind, range_start, range_end)?
+    };
+    let Some(resume_from) = resume_opt else {
+        info!(
+            chain_id,
+            dataset_kind,
+            range_start,
+            range_end,
+            "Acquisition range already COMPLETE in checkpoint store; skipping"
+        );
+        return Ok(0);
+    };
+
+    info!(
+        chain_id,
+        dataset_kind,
+        range_start,
+        range_end,
+        resume_from,
+        "Resuming bounded acquisition range from durable contiguous checkpoint"
+    );
+
+    let mut completed = 0_u64;
+    for blk in resume_from..=range_end {
+        if *shutdown_rx.borrow() {
+            warn!(block = blk, "Shutdown requested during resumable acquisition range");
+            break;
+        }
+        match scan_fn(blk).await {
+            Ok(()) => {
+                checkpoint_worker.enqueue_block_completed(
+                    chain_id,
+                    dataset_kind,
+                    range_start,
+                    range_end,
+                    blk,
+                )?;
+                completed += 1;
+            }
+            Err(e) => {
+                let redacted = redact_url_credentials(&format!("{e:#}"));
+                let failure_kind = classify_data_failure(&redacted);
+                let summary = truncate_error_summary(&redacted, 240);
+                error!(
+                    block = blk,
+                    failure_kind = failure_kind.as_str(),
+                    error = %summary,
+                    "Resumable acquisition block scan failed"
+                );
+                emit_telemetry(telemetry, PipelineTelemetryEvent::BlockScanFailed {
+                    block_number: blk,
+                    is_recovery: false,
+                    failure_kind,
+                    error_summary: Some(summary),
+                });
+            }
+        }
+    }
+    Ok(completed)
+}
+
 pub async fn run_monitor(
     cfg: SystemConfig,
     watchlist: Vec<WatchedPair>,
@@ -460,6 +560,58 @@ pub async fn run_monitor(
     latest_block_tx: watch::Sender<u64>,
     telemetry: Option<TelemetrySink>,
 ) -> Result<()> {
+    if let (Some(from_blk), Some(to_blk)) = (cfg.acquisition_from_block, cfg.acquisition_to_block) {
+        let url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
+        let provider = ProviderBuilder::new().on_http(url);
+        let rpc_scheduler = Arc::new(GlobalRpcScheduler::new(
+            cfg.multicall_max_concurrent,
+            cfg.multicall_pace_ms,
+            telemetry.as_ref().map(|t| Arc::clone(&t.1)),
+        ));
+        let cp_worker = CheckpointPersistenceWorker::spawn(&cfg.tax_db_path, 256)?;
+        let res = run_resumable_acquisition_range(
+            &cfg.tax_db_path,
+            &cp_worker,
+            8453,
+            &cfg.acquisition_dataset_kind,
+            from_blk,
+            to_blk,
+            &mut shutdown_rx,
+            telemetry.as_ref(),
+            |blk| {
+                let prov = &provider;
+                let cfg_ref = &cfg;
+                let wl_ref = &watchlist;
+                let sig_tx = &tx;
+                let telem_ref = telemetry.as_ref();
+                let sched = &rpc_scheduler;
+                let blk_tx = &latest_block_tx;
+                async move {
+                    let (scanned_blk, _, _) = scan_watchlist(
+                        prov,
+                        blk,
+                        Some(BlockId::number(blk)),
+                        None,
+                        false,
+                        ScanMode::ExactBlock,
+                        cfg_ref,
+                        wl_ref,
+                        sig_tx,
+                        telem_ref,
+                        sched,
+                    )
+                    .await?;
+                    let _ = blk_tx.send(scanned_blk.max(blk));
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        let drain_res = cp_worker.shutdown_and_drain();
+        res?;
+        drain_res?;
+        return Ok(());
+    }
     if let Some(ws_url) = &cfg.ws_url {
         let mut consecutive_short_disconnects: u32 = 0;
         loop {
@@ -784,10 +936,19 @@ async fn run_ws_monitor(
                         }
                     }
                     Err(e) => {
-                        error!(block = ev.block_number, "Monitor block scan error: {e:#}");
+                        let redacted = redact_url_credentials(&format!("{e:#}"));
+                        let failure_kind = classify_data_failure(&redacted);
+                        let summary = truncate_error_summary(&redacted, 240);
+                        error!(
+                            block = ev.block_number,
+                            failure_kind = failure_kind.as_str(),
+                            "Monitor block scan error: {summary}"
+                        );
                         emit_telemetry(telemetry, PipelineTelemetryEvent::BlockScanFailed {
                             block_number: ev.block_number,
                             is_recovery: false,
+                            failure_kind,
+                            error_summary: Some(summary),
                         });
                     }
                 }
@@ -1156,6 +1317,8 @@ where
             let mut rpc_errors = 0_u64;
             let mut rate_limit_429s = 0_u64;
             let mut retries = 0_u64;
+            let mut failure_kinds: Vec<DataFailureKind> = Vec::new();
+            let mut sample_error: Option<String> = None;
             let mut req_count = 0_u64;
             let mut intervals = Vec::new();
             let mut attempt = 0_u32;
@@ -1184,10 +1347,14 @@ where
                     Ok(data) => break Ok(data),
                     Err(e) => {
                         rpc_errors += 1;
-                        let err_str = format!("{e:#}");
-                        let lower = err_str.to_ascii_lowercase();
-                        if lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit") {
+                        let redacted = redact_url_credentials(&format!("{e:#}"));
+                        let kind = classify_data_failure(&redacted);
+                        if kind == DataFailureKind::RateLimited {
                             rate_limit_429s += 1;
+                        }
+                        failure_kinds.push(kind);
+                        if sample_error.is_none() {
+                            sample_error = Some(truncate_error_summary(&redacted, 240));
                         }
                         if attempt < MAX_MULTICALL_RETRIES {
                             attempt += 1;
@@ -1212,6 +1379,8 @@ where
                 rpc_errors,
                 rate_limit_429s,
                 retries,
+                failure_kinds,
+                sample_error,
             )
         }
     });
@@ -1226,8 +1395,10 @@ where
     let mut batch_rpc_errors = 0_u64;
     let mut batch_429s = 0_u64;
     let mut batch_retries = 0_u64;
+    let mut batch_failure_kinds: Vec<DataFailureKind> = Vec::new();
+    let mut batch_sample_error: Option<String> = None;
     let mut first_err = None;
-    for (res, rpc_us, sleep_us, sem_wait_us, req_cnt, ivs, errs, r429s, ret) in chunk_results {
+    for (res, rpc_us, sleep_us, sem_wait_us, req_cnt, ivs, errs, r429s, ret, f_kinds, s_err) in chunk_results {
         total_rpc_us = total_rpc_us.max(rpc_us);
         total_sleep_us = total_sleep_us.saturating_add(sleep_us);
         total_sem_wait_us = total_sem_wait_us.saturating_add(sem_wait_us);
@@ -1236,6 +1407,10 @@ where
         batch_rpc_errors += errs;
         batch_429s += r429s;
         batch_retries += ret;
+        batch_failure_kinds.extend(f_kinds);
+        if batch_sample_error.is_none() {
+            batch_sample_error = s_err;
+        }
         match res {
             Ok(data) => {
                 if first_err.is_none() {
@@ -1254,6 +1429,8 @@ where
             rpc_errors: batch_rpc_errors,
             rate_limit_429s: batch_429s,
             retries: batch_retries,
+            failure_kinds: batch_failure_kinds,
+            sample_error: batch_sample_error,
         });
     }
     if let Some(e) = first_err {
@@ -2322,6 +2499,9 @@ mod tests {
             scale_out_target_inr: 1500.0,
             tax_db_path: String::new(),
             tax_csv_path: String::new(),
+            acquisition_from_block: None,
+            acquisition_to_block: None,
+            acquisition_dataset_kind: "shadow_realtime_monitor".to_string(),
             dry_run: true,
             research_mode: true,
         };
@@ -2446,5 +2626,176 @@ mod tests {
         assert_eq!(scheduler.rec_in_flight.load(Ordering::SeqCst), 0);
         let (p_next, _, _, _) = scheduler.acquire_rpc_slot(RpcPriority::Realtime).await;
         drop(p_next);
+    }
+
+    #[tokio::test]
+    async fn test_resumable_acquisition_interruption_restart_and_resume() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_resumable_int_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        // Run 1: acquires 100, 101, 102 then interrupts via shutdown_rx before 103..=105
+        {
+            let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
+            let (sh_tx, mut sh_rx) = watch::channel(false);
+            let mut seen_run1 = Vec::new();
+            let count = run_resumable_acquisition_range(
+                &db,
+                &cp,
+                8453,
+                "resumable_test",
+                100,
+                105,
+                &mut sh_rx,
+                None,
+                |blk| {
+                    seen_run1.push(blk);
+                    if blk == 102 {
+                        let _ = sh_tx.send(true);
+                    }
+                    async move { Ok(()) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(count, 3);
+            assert_eq!(seen_run1, vec![100, 101, 102]);
+            let st = cp.shutdown_and_drain().unwrap();
+            assert_eq!(st.persisted_blocks, 3);
+            assert_eq!(st.last_contiguous_block, Some(102));
+        }
+
+        // Run 2 (restart): resumes at 103, finishes 103..=105, never re-fetches 100..=102
+        {
+            let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
+            let (_sh_tx, mut sh_rx) = watch::channel(false);
+            let mut seen_run2 = Vec::new();
+            let count = run_resumable_acquisition_range(
+                &db,
+                &cp,
+                8453,
+                "resumable_test",
+                100,
+                105,
+                &mut sh_rx,
+                None,
+                |blk| {
+                    seen_run2.push(blk);
+                    async move { Ok(()) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(count, 3);
+            assert_eq!(seen_run2, vec![103, 104, 105]);
+            let st = cp.shutdown_and_drain().unwrap();
+            assert_eq!(st.last_contiguous_block, Some(105));
+            let store = DataCompletenessStore::new(&db).unwrap();
+            assert_eq!(store.next_resume_block(8453, "resumable_test", 100, 105).unwrap(), None);
+        }
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn test_resumable_acquisition_failure_never_skips_gap_and_classifies_errors() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_resumable_err_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
+        let (telem_tx, mut telem_rx) = mpsc::channel(32);
+        let sink: TelemetrySink = (telem_tx, Arc::new(TelemetryCounters::default()));
+
+        let count = run_resumable_acquisition_range(
+            &db,
+            &cp,
+            8453,
+            "err_test",
+            100,
+            105,
+            &mut sh_rx,
+            Some(&sink),
+            |blk| async move {
+                match blk {
+                    102 => Err(anyhow::anyhow!("missing trie node at block 102")),
+                    103 => Err(anyhow::anyhow!("opaque provider anomaly xyz")),
+                    _ => Ok(()),
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(count, 4); // 100, 101, 104, 105
+        let st = cp.shutdown_and_drain().unwrap();
+        // Out-of-order 104, 105 must NOT advance contiguous cursor past failed 102
+        assert_eq!(st.last_contiguous_block, Some(101));
+
+        let store = DataCompletenessStore::new(&db).unwrap();
+        assert_eq!(store.next_resume_block(8453, "err_test", 100, 105).unwrap(), Some(102));
+
+        let mut failed_events = Vec::new();
+        while let Ok(ev) = telem_rx.try_recv() {
+            if let PipelineTelemetryEvent::BlockScanFailed { block_number, failure_kind, .. } = ev {
+                failed_events.push((block_number, failure_kind));
+            }
+        }
+        assert_eq!(
+            failed_events,
+            vec![
+                (102, DataFailureKind::ArchiveUnavailable),
+                (103, DataFailureKind::UnknownRpcError),
+            ]
+        );
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn test_recovery_retries_classify_error_and_succeed_after_earlier_failure() {
+        let (telem_tx, mut telem_rx) = mpsc::channel(32);
+        let sink: TelemetrySink = (telem_tx, Arc::new(TelemetryCounters::default()));
+        let mut tracker = BlockDeliveryTracker::default();
+
+        // Block 700 fails once with 429, then succeeds on retry
+        let mut attempts_700 = 0_u32;
+        let out_ok = recover_missed_blocks_with(&mut tracker, &[700], Some(&sink), |_blk, _bid| {
+            attempts_700 += 1;
+            let cur = attempts_700;
+            async move {
+                if cur == 1 {
+                    Err(anyhow::anyhow!("HTTP 429 Too Many Requests"))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert_eq!(out_ok, vec![(700, true)]);
+
+        // Block 701 exhausts retries with pruned state error -> classified as StatePruned
+        let out_fail = recover_missed_blocks_with(&mut tracker, &[701], Some(&sink), |_blk, _bid| async {
+            Err(anyhow::anyhow!("distance to target block exceeds maximum"))
+        })
+        .await;
+        assert_eq!(out_fail, vec![(701, false)]);
+
+        let mut outcomes = Vec::new();
+        while let Ok(ev) = telem_rx.try_recv() {
+            if let PipelineTelemetryEvent::RecoveryOutcome { block_number, succeeded, failure_kind, .. } = ev {
+                outcomes.push((block_number, succeeded, failure_kind));
+            }
+        }
+        assert_eq!(
+            outcomes,
+            vec![
+                (700, true, None),
+                (701, false, Some(DataFailureKind::StatePruned)),
+            ]
+        );
     }
 }

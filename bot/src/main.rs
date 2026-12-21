@@ -3,8 +3,9 @@ use alloy::providers::{Provider, ProviderBuilder};
 use alloy::sol;
 use anyhow::{Context, Result};
 use shared::completeness::{
-    classify_data_failure, BlockCoverageMetrics, ChainCompletenessReport, DataCompletenessStore,
-    DataFailureKind, DataProvenance, FailureBreakdown,
+    BlockCoverageMetrics, ChainCompletenessReport, CheckpointPersistenceWorker,
+    DataCompletenessStore, DataFailureKind, DataProvenance, FailureBreakdown, RangeSource,
+    OPEN_ENDED_RANGE_END,
 };
 use shared::config::{redact_url_credentials, SystemConfig};
 use shared::ledger::{
@@ -498,6 +499,8 @@ impl LatencyTelemetryAggregator {
             PipelineTelemetryEvent::RecoveryOutcome {
                 block_number,
                 succeeded,
+                failure_kind,
+                ..
             } => {
                 self.note_scheduled_block(block_number);
                 Self::insert_bounded_cap(&mut self.recovery_attempted_blocks, block_number, cap);
@@ -516,6 +519,8 @@ impl LatencyTelemetryAggregator {
                     if self.session_failed.insert((chain_id, block_number)) {
                         self.unique_recovery_failed_total += 1;
                     }
+                    self.session_failures
+                        .record(failure_kind.unwrap_or(DataFailureKind::UnknownRpcError));
                     if !self.session_recovered.contains(&(chain_id, block_number))
                         && !self.session_exact_scanned.contains(&(chain_id, block_number))
                     {
@@ -571,15 +576,23 @@ impl LatencyTelemetryAggregator {
                 rpc_errors,
                 rate_limit_429s,
                 retries,
+                failure_kinds,
+                ..
             } => {
                 self.rpc_errors += rpc_errors;
                 self.rpc_429_errors += rate_limit_429s;
                 self.rpc_retries += retries;
-                for _ in 0..rate_limit_429s {
-                    self.session_failures.record(DataFailureKind::RateLimited);
-                }
-                for _ in 0..rpc_errors.saturating_sub(rate_limit_429s) {
-                    self.session_failures.record(classify_data_failure("rpc transport/provider error"));
+                if !failure_kinds.is_empty() {
+                    for kind in failure_kinds {
+                        self.session_failures.record(kind);
+                    }
+                } else if rpc_errors > 0 {
+                    for _ in 0..rate_limit_429s {
+                        self.session_failures.record(DataFailureKind::RateLimited);
+                    }
+                    for _ in 0..rpc_errors.saturating_sub(rate_limit_429s) {
+                        self.session_failures.record(DataFailureKind::UnknownRpcError);
+                    }
                 }
                 false
             }
@@ -677,7 +690,12 @@ impl LatencyTelemetryAggregator {
                 *self.sim_failure_reasons.entry(reason).or_insert(0) += 1;
                 false
             }
-            PipelineTelemetryEvent::BlockScanFailed { block_number, is_recovery } => {
+            PipelineTelemetryEvent::BlockScanFailed {
+                block_number,
+                is_recovery,
+                failure_kind,
+                ..
+            } => {
                 self.note_scheduled_block(block_number);
                 if is_recovery {
                     self.session_delayed_blocks.insert(block_number);
@@ -687,7 +705,8 @@ impl LatencyTelemetryAggregator {
                 {
                     self.session_unrecovered_blocks.insert(block_number);
                 }
-                self.session_failures.record(classify_data_failure("rpc block scan failed"));
+                self.session_failures.record(failure_kind);
+                self.session_failed.insert((chain_id, block_number));
                 self.block_scan_failures += 1;
                 false
             }
@@ -837,6 +856,7 @@ fn persist_telemetry_event_durably(
         PipelineTelemetryEvent::RecoveryOutcome {
             block_number,
             succeeded,
+            ..
         } => {
             if *succeeded {
                 record_op("RECOVERED", *block_number, "outcome_ok", durable_write_errors);
@@ -916,6 +936,26 @@ async fn main() -> Result<()> {
     // Background Telemetry Worker (non-blocking; never stalls detection or simulation)
     let durable_recovery = DurableRecoveryLedger::new(&cfg.tax_db_path)?;
     let completeness_store = DataCompletenessStore::new(&cfg.tax_db_path)?;
+    let explicit_range = cfg.acquisition_from_block.zip(cfg.acquisition_to_block);
+    let dataset_kind = cfg.acquisition_dataset_kind.clone();
+    if let Some((from_blk, to_blk)) = explicit_range {
+        match completeness_store.next_resume_block(BASE_MAINNET_CHAIN_ID, &dataset_kind, from_blk, to_blk)? {
+            Some(resume_from) => info!(
+                from_blk,
+                to_blk,
+                resume_from,
+                dataset_kind = %dataset_kind,
+                "Startup checkpoint verified; resumable acquisition cursor ready"
+            ),
+            None => info!(
+                from_blk,
+                to_blk,
+                dataset_kind = %dataset_kind,
+                "Startup checkpoint indicates explicit acquisition range is already COMPLETE"
+            ),
+        }
+    }
+    let checkpoint_worker = CheckpointPersistenceWorker::spawn(&cfg.tax_db_path, 256)?;
     let telem_latest_blk_rx = latest_block_rx.clone();
     let session_info = durable_recovery.start_session(env!("CARGO_PKG_VERSION"))?;
     if session_info.prior_unclean_sessions > 0 {
@@ -934,6 +974,7 @@ async fn main() -> Result<()> {
     let telem_handle = tokio::spawn(async move {
         let mut agg = LatencyTelemetryAggregator::default();
         let mut durable_write_errors = 0_u64;
+        let mut live_stream_range_start: Option<u64> = None;
         while let Some(ev) = telem_rx.recv().await {
             persist_telemetry_event_durably(
                 &durable_recovery,
@@ -942,6 +983,35 @@ async fn main() -> Result<()> {
                 &ev,
                 &mut durable_write_errors,
             );
+            if explicit_range.is_none() {
+                if let PipelineTelemetryEvent::BlockScanned {
+                    block_number,
+                    scan_mode: ScanMode::ExactBlock,
+                    ..
+                } = &ev
+                {
+                    if *block_number > 0 {
+                        let start = *live_stream_range_start.get_or_insert(*block_number);
+                        if *block_number >= start {
+                            if let Err(e) = checkpoint_worker.enqueue_block_completed(
+                                BASE_MAINNET_CHAIN_ID,
+                                &dataset_kind,
+                                start,
+                                OPEN_ENDED_RANGE_END,
+                                *block_number,
+                            ) {
+                                durable_write_errors = durable_write_errors.saturating_add(1);
+                                error!(
+                                    block = *block_number,
+                                    durable_write_errors,
+                                    error = %e,
+                                    "Live acquisition checkpoint enqueue failed"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             if agg.record(ev) {
                 let durable_sum: DurableRecoverySummary = match durable_recovery.summary() {
                     Ok(s) => s,
@@ -1091,13 +1161,28 @@ async fn main() -> Result<()> {
                 DurableRecoverySummary::default()
             }
         };
+        match checkpoint_worker.shutdown_and_drain() {
+            Ok(cp_stats) => {
+                info!(
+                    persisted_blocks = cp_stats.persisted_blocks,
+                    queue_full_events = cp_stats.queue_full_events,
+                    last_contiguous_block = ?cp_stats.last_contiguous_block,
+                    "CheckpointPersistenceWorker drained cleanly"
+                );
+            }
+            Err(e) => {
+                durable_write_errors = durable_write_errors.saturating_add(1);
+                error!(durable_write_errors, error = %e, "CheckpointPersistenceWorker shutdown drain reported write error(s)");
+            }
+        }
         let trailing_latest_blk = *telem_latest_blk_rx.borrow();
-        match build_and_persist_session_completeness_report(
+        match build_and_persist_session_completeness_report_with_range(
             &completeness_store,
             BASE_MAINNET_CHAIN_ID,
-            "shadow_realtime_monitor",
+            &dataset_kind,
             &agg,
             trailing_latest_blk,
+            explicit_range,
         ) {
             Ok(Some(report)) => {
                 info!(completeness_report = %report.summary_line(), "Phase 0.7.0 session completeness report persisted");
@@ -1155,6 +1240,7 @@ async fn main() -> Result<()> {
 /// Builds, checkpoints, and persists the Phase 0.7.0 `ChainCompletenessReport` using the explicit
 /// scheduled block window (including leading gaps from `first_missing_block`/`expected_block` and
 /// trailing gaps up to `trailing_latest_block`), real delayed/unrecovered sets, and classified failures.
+#[cfg(test)]
 fn build_and_persist_session_completeness_report(
     store: &DataCompletenessStore,
     chain_id: u64,
@@ -1162,11 +1248,38 @@ fn build_and_persist_session_completeness_report(
     agg: &LatencyTelemetryAggregator,
     trailing_latest_block: u64,
 ) -> Result<Option<ChainCompletenessReport>> {
-    let Some(from_blk) = agg.scheduled_from_block else {
-        return Ok(None);
+    build_and_persist_session_completeness_report_with_range(
+        store,
+        chain_id,
+        dataset_kind,
+        agg,
+        trailing_latest_block,
+        None,
+    )
+}
+
+fn build_and_persist_session_completeness_report_with_range(
+    store: &DataCompletenessStore,
+    chain_id: u64,
+    dataset_kind: &str,
+    agg: &LatencyTelemetryAggregator,
+    trailing_latest_block: u64,
+    explicit_range: Option<(u64, u64)>,
+) -> Result<Option<ChainCompletenessReport>> {
+    let (from_blk, mut to_blk, range_source) = match explicit_range {
+        Some((from_b, to_b)) => (from_b, to_b, RangeSource::ExplicitlyRequested),
+        None => {
+            let Some(from_b) = agg.scheduled_from_block else {
+                return Ok(None);
+            };
+            (
+                from_b,
+                agg.scheduled_to_block.unwrap_or(from_b),
+                RangeSource::ObservedSessionWindow,
+            )
+        }
     };
-    let mut to_blk = agg.scheduled_to_block.unwrap_or(from_blk);
-    if trailing_latest_block > to_blk {
+    if explicit_range.is_none() && trailing_latest_block > to_blk {
         to_blk = trailing_latest_block;
     }
 
@@ -1188,8 +1301,9 @@ fn build_and_persist_session_completeness_report(
         &agg.session_delayed_blocks,
         &agg.session_unrecovered_blocks,
     )?;
-    let report = ChainCompletenessReport::evaluate(
+    let report = ChainCompletenessReport::evaluate_with_range_source(
         dataset_kind,
+        range_source,
         cov,
         agg.session_failures.clone(),
         DataProvenance::HistoricallyObserved,
@@ -1344,6 +1458,8 @@ mod tests {
         agg.record(PipelineTelemetryEvent::RecoveryOutcome {
             block_number: 101,
             succeeded: true,
+            failure_kind: None,
+            error_summary: None,
         });
         assert_eq!(agg.overflow_dropped_headers, 1);
         assert_eq!(agg.overflow_dropped_blocks.len(), 1);
@@ -1377,6 +1493,8 @@ mod tests {
         agg.record(PipelineTelemetryEvent::RecoveryOutcome {
             block_number: 201,
             succeeded: true,
+            failure_kind: None,
+            error_summary: None,
         });
         agg.record(PipelineTelemetryEvent::BlockDeliveryIssue {
             kind: "RECOVERY_FAILED",
@@ -1389,6 +1507,8 @@ mod tests {
         agg.record(PipelineTelemetryEvent::RecoveryOutcome {
             block_number: 202,
             succeeded: false,
+            failure_kind: None,
+            error_summary: None,
         });
         assert_eq!(agg.overflow_dropped_headers, 2);
         assert_eq!(agg.recovery_attempted_blocks.len(), 2);
@@ -1413,8 +1533,8 @@ mod tests {
             missing_count: 2,
             unrecovered_count: 0,
         });
-        full.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 301, succeeded: true });
-        full.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 302, succeeded: true });
+        full.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 301, succeeded: true, failure_kind: None, error_summary: None });
+        full.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 302, succeeded: true, failure_kind: None, error_summary: None });
         assert_eq!(full.coalesced_headers, 2);
         assert_eq!(full.recovery_succeeded_blocks.len(), 2);
         assert_eq!(full.permanently_unrecovered_blocks.len(), 0);
@@ -1433,8 +1553,8 @@ mod tests {
             missing_count: 2,
             unrecovered_count: 0,
         });
-        partial.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 401, succeeded: true });
-        partial.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 402, succeeded: false });
+        partial.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 401, succeeded: true, failure_kind: None, error_summary: None });
+        partial.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 402, succeeded: false, failure_kind: None, error_summary: None });
         assert_eq!(partial.coalesced_headers, 2);
         assert_eq!(partial.recovery_succeeded_blocks, BTreeSet::from([401]));
         assert_eq!(partial.recovery_failed_blocks, BTreeSet::from([402]));
@@ -1470,9 +1590,9 @@ mod tests {
             missing_count: 5,
             unrecovered_count: 2,
         });
-        agg.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 503, succeeded: true });
-        agg.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 504, succeeded: true });
-        agg.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 505, succeeded: false });
+        agg.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 503, succeeded: true, failure_kind: None, error_summary: None });
+        agg.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 504, succeeded: true, failure_kind: None, error_summary: None });
+        agg.record(PipelineTelemetryEvent::RecoveryOutcome { block_number: 505, succeeded: false, failure_kind: None, error_summary: None });
         agg.record(PipelineTelemetryEvent::BlockDeliveryIssue {
             kind: "RECOVERY_FAILED",
             block_number: 505,
@@ -1485,6 +1605,8 @@ mod tests {
             rpc_errors: 2,
             rate_limit_429s: 1,
             retries: 1,
+            failure_kinds: vec![DataFailureKind::RateLimited, DataFailureKind::TransportError],
+            sample_error: None,
         });
 
         assert_eq!(agg.overflow_dropped_headers, 2);
@@ -1566,6 +1688,8 @@ mod tests {
         let trigger_on_outcome = agg.record(PipelineTelemetryEvent::RecoveryOutcome {
             block_number: 18,
             succeeded: true,
+            failure_kind: None,
+            error_summary: None,
         });
         assert!(trigger_on_outcome);
         assert_eq!(agg.blocks_scanned_recovery, 1);
@@ -1644,6 +1768,8 @@ mod tests {
         agg.record(PipelineTelemetryEvent::RecoveryOutcome {
             block_number: 800,
             succeeded: true,
+            failure_kind: None,
+            error_summary: None,
         });
         assert_eq!(agg.recovery_queue_dropped_blocks, BTreeSet::from([801, 802]));
         assert_eq!(agg.permanently_unrecovered_blocks, BTreeSet::from([801, 802]));
@@ -1897,6 +2023,8 @@ mod tests {
         agg.record(PipelineTelemetryEvent::RecoveryOutcome {
             block_number: 102,
             succeeded: true,
+            failure_kind: None,
+            error_summary: None,
         });
         agg.record(PipelineTelemetryEvent::BlockScanned {
             block_number: 103,
@@ -2181,10 +2309,10 @@ mod tests {
         };
 
         // 1. Failure followed by recovery success (block 100 on Base)
-        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 100, succeeded: false });
-        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 100, succeeded: true });
+        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 100, succeeded: false, failure_kind: None, error_summary: None });
+        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 100, succeeded: true, failure_kind: None, error_summary: None });
         // 2. Failure followed by realtime exact scan (block 101 on Base)
-        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 101, succeeded: false });
+        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 101, succeeded: false, failure_kind: None, error_summary: None });
         emit(8453, PipelineTelemetryEvent::BlockScanned {
             block_number: 101, pairs: 1, is_recovery: false, scan_mode: ScanMode::ExactBlock,
             ws_rx_to_consume_us: None, consume_to_scan_start_us: 0, rpc_quote_us: 0,
@@ -2195,15 +2323,15 @@ mod tests {
             raw_candidates: 0, prefiltered_candidates: 0, best_spread_bps: 0.0,
         });
         // 3. Failure followed by another failure + different context RECOVERY_FAILED (block 101 on Base)
-        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 101, succeeded: false });
+        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 101, succeeded: false, failure_kind: None, error_summary: None });
         emit(8453, PipelineTelemetryEvent::BlockDeliveryIssue {
             kind: "RECOVERY_FAILED", block_number: 101, expected_block: 0,
             first_missing_block: 0, missing_count: 0, unrecovered_count: 0,
         });
         // 4. Failure AFTER prior successful recovery (block 100 on Base -> still counts once!)
-        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 100, succeeded: false });
+        emit(8453, PipelineTelemetryEvent::RecoveryOutcome { block_number: 100, succeeded: false, failure_kind: None, error_summary: None });
         // 5. Same block height 100 on Arbitrum (42161) -> independent chain counters
-        emit(42161, PipelineTelemetryEvent::RecoveryOutcome { block_number: 100, succeeded: true });
+        emit(42161, PipelineTelemetryEvent::RecoveryOutcome { block_number: 100, succeeded: true, failure_kind: None, error_summary: None });
 
         assert_eq!(write_errors, 0);
         let (b_ex, b_enq, b_rec, b_fail) = agg.session_unique_counts(8453);
@@ -2275,6 +2403,8 @@ mod tests {
             rpc_errors: 2,
             rate_limit_429s: 1,
             retries: 1,
+            failure_kinds: vec![DataFailureKind::RateLimited, DataFailureKind::TransportError],
+            sample_error: None,
         });
 
         let report = build_and_persist_session_completeness_report(
@@ -2301,6 +2431,163 @@ mod tests {
         // Contiguous checkpoint cannot skip leading gap 100..=102 -> resume starts at 100
         assert_eq!(
             store.next_resume_block(BASE_MAINNET_CHAIN_ID, "shadow_realtime_monitor", 100, 110).unwrap(),
+            Some(100)
+        );
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_production_evidence_based_failure_classification_and_unknown_fallback() {
+        let mut agg = LatencyTelemetryAggregator::default();
+
+        // Actual typed failures from RPC batch and block scans
+        agg.record(PipelineTelemetryEvent::RpcBatchResult {
+            rpc_errors: 5,
+            rate_limit_429s: 1,
+            retries: 2,
+            failure_kinds: vec![
+                DataFailureKind::ArchiveUnavailable,
+                DataFailureKind::StatePruned,
+                DataFailureKind::RateLimited,
+                DataFailureKind::TransportError,
+                DataFailureKind::ProviderUnsupported,
+            ],
+            sample_error: Some("archive missing trie node".to_string()),
+        });
+        // Legacy/empty failure_kinds with non-429 errors MUST remain UnknownRpcError (not TransportError!)
+        agg.record(PipelineTelemetryEvent::RpcBatchResult {
+            rpc_errors: 2,
+            rate_limit_429s: 0,
+            retries: 0,
+            failure_kinds: vec![],
+            sample_error: None,
+        });
+        // Duplicate retries on block 500 must NOT inflate unique failed block count
+        for _ in 0..3 {
+            agg.record(PipelineTelemetryEvent::BlockScanFailed {
+                block_number: 500,
+                is_recovery: false,
+                failure_kind: DataFailureKind::UnknownRpcError,
+                error_summary: Some("opaque failure".to_string()),
+            });
+        }
+
+        assert_eq!(agg.session_failures.archive_unavailable, 1);
+        assert_eq!(agg.session_failures.state_pruned, 1);
+        assert_eq!(agg.session_failures.rate_limited, 1);
+        assert_eq!(agg.session_failures.transport_errors, 1);
+        assert_eq!(agg.session_failures.provider_unsupported, 1);
+        assert_eq!(agg.session_failures.unknown_errors, 5); // 2 from empty RpcBatchResult + 3 attempts on block 500
+        assert_eq!(agg.block_scan_failures, 3);
+        let (_, _, _, unique_failed) = agg.session_unique_counts(BASE_MAINNET_CHAIN_ID);
+        assert_eq!(unique_failed, 1); // block 500 counted once in unique failed blocks
+    }
+
+    #[test]
+    fn test_production_restart_leading_trailing_gaps_and_delayed_recovery() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_prod_restart_gaps_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        let store = DataCompletenessStore::new(&db).unwrap();
+        let mut agg = LatencyTelemetryAggregator::default();
+
+        // Explicit requested range 100..=106:
+        // - 100..=101 leading gap
+        // - 102 failed initially then recovered (delayed, NOT unrecovered)
+        // - 103 exact-scanned
+        // - 104..=106 trailing gap
+        agg.record(PipelineTelemetryEvent::RecoveryBacklogUpdated {
+            enqueued_block: Some(102),
+            dropped_block: None,
+            queued: 1,
+            in_flight: 0,
+            backlog_total: 1,
+        });
+        agg.record(PipelineTelemetryEvent::RecoveryOutcome {
+            block_number: 102,
+            succeeded: true,
+            failure_kind: None,
+            error_summary: None,
+        });
+        agg.record(PipelineTelemetryEvent::BlockScanned {
+            block_number: 102,
+            pairs: 1,
+            is_recovery: true,
+            scan_mode: ScanMode::ExactBlock,
+            ws_rx_to_consume_us: None,
+            consume_to_scan_start_us: 0,
+            rpc_quote_us: 0,
+            rate_limit_sleep_us: 0,
+            semaphore_wait_us: 0,
+            leg1_batch_wall_us: 0,
+            leg2_batch_wall_us: 0,
+            total_scan_wall_us: 0,
+            rpc_request_count: 1,
+            rpc_request_start_interval_us: vec![],
+            route_compute_us: 0,
+            prefilter_us: 0,
+            leg1_calls_total: 0,
+            leg1_calls_ok: 0,
+            leg2_calls_raw: 0,
+            leg2_calls_total: 0,
+            leg2_calls_ok: 0,
+            usable_routes: 0,
+            raw_candidates: 0,
+            prefiltered_candidates: 0,
+            best_spread_bps: 0.0,
+        });
+        agg.record(PipelineTelemetryEvent::BlockScanned {
+            block_number: 103,
+            pairs: 1,
+            is_recovery: false,
+            scan_mode: ScanMode::ExactBlock,
+            ws_rx_to_consume_us: None,
+            consume_to_scan_start_us: 0,
+            rpc_quote_us: 0,
+            rate_limit_sleep_us: 0,
+            semaphore_wait_us: 0,
+            leg1_batch_wall_us: 0,
+            leg2_batch_wall_us: 0,
+            total_scan_wall_us: 0,
+            rpc_request_count: 1,
+            rpc_request_start_interval_us: vec![],
+            route_compute_us: 0,
+            prefilter_us: 0,
+            leg1_calls_total: 0,
+            leg1_calls_ok: 0,
+            leg2_calls_raw: 0,
+            leg2_calls_total: 0,
+            leg2_calls_ok: 0,
+            usable_routes: 0,
+            raw_candidates: 0,
+            prefiltered_candidates: 0,
+            best_spread_bps: 0.0,
+        });
+
+        let report = build_and_persist_session_completeness_report_with_range(
+            &store,
+            BASE_MAINNET_CHAIN_ID,
+            "explicit_gap_test",
+            &agg,
+            106,
+            Some((100, 106)),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(report.range_source, RangeSource::ExplicitlyRequested);
+        assert_eq!(report.coverage.from_block, 100);
+        assert_eq!(report.coverage.to_block, 106);
+        assert_eq!(report.coverage.expected_blocks, 7);
+        assert_eq!(report.coverage.observed_blocks, 2);
+        assert_eq!(report.coverage.missing_blocks, 5); // 100..=101 + 104..=106
+        assert_eq!(report.coverage.delayed_blocks, 1); // 102 recovered late
+        assert_eq!(report.coverage.unrecovered_blocks, 0); // 102 is no longer unrecovered
+        assert_eq!(
+            store.next_resume_block(BASE_MAINNET_CHAIN_ID, "explicit_gap_test", 100, 106).unwrap(),
             Some(100)
         );
 

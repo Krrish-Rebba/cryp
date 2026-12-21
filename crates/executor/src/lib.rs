@@ -365,6 +365,9 @@ mod tests {
             scale_out_target_inr: 1500.0,
             tax_db_path: "trades.db".to_string(),
             tax_csv_path: "trades_vda.csv".to_string(),
+            acquisition_from_block: None,
+            acquisition_to_block: None,
+            acquisition_dataset_kind: "shadow_realtime_monitor".to_string(),
             dry_run,
             research_mode,
         }
