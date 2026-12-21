@@ -716,3 +716,13 @@
   - Added `test_NonZeroFlashFee_MinOnChainProfitNotDoubleCounted` to `contracts/test/FlashArbExecutor.t.sol` verifying non-zero Balancer flash-loan fee (`feeBps = 5`) against `amount + fee + minOnChainProfit`.
   - Added final queue-drain flush and `DurableRecoveryLedger` summary logging on telemetry worker shutdown in `bot/src/main.rs`, plus `test_telemetry_shutdown_drains_queue_and_flushes_durable_ledger`.
 - **Verification:** `cargo test --workspace --locked --offline` (`57 passed, 0 failed`: 4 in `candidate_replay.rs`, 14 in `main.rs`, 15 in `mev_evidence.rs`, 15 in `monitor`, 7 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`42.52s`, exit code `0`, zero warnings in project crates); Foundry CI passed (`7/7` tests). `DRY_RUN=true`, ₹0 deployed capital, no live broadcasting.
+
+
+### Step 76: Phase 0.6.13 — End-to-End Accounting Invariants (`660e606`)
+- **CI on `660e606`:** GitHub Actions run `50783871940` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50783871940`) completed with `conclusion=success` (Rust Test Suite: 50s, Foundry Test Suite: 24s).
+- **Implementation (`crates/shared/src/tax.rs`, `crates/executor/src/lib.rs`, `bot/src/bin/candidate_replay.rs`):**
+  - Added canonical `evaluate_inr_profitability_exact_fee_wei` and `reconstruct_pre_fee_output_wei` in `crates/shared/src/tax.rs` (with fail-closed guard on non-finite/non-positive `eth_inr_rate`).
+  - Fixed double-counting of `flash_loan_fee` in `crates/executor/src/lib.rs` when decoding Solidity's `ArbitrageExecuted` event (`netProfit` is already post-`feePaid`; executor now reconstructs pre-fee `final_amount_wei = loan + feePaid + netProfit` and passes exact `feePaid` into `evaluate_inr_profitability_exact_fee_wei`, ensuring fees are counted once and `tax_liability_inr` / `gross_gain_inr` are computed on pre-fee gross).
+  - Updated `bot/src/bin/candidate_replay.rs` to call `evaluate_inr_profitability_exact_fee_wei` directly with exact historical `flash_fee_wei`.
+  - Added `test_accounting_invariants_single_fee_count_and_executor_replay_parity` (proving simulator, Solidity/executor, and replay produce identical `InrTaxEvaluation`) and `test_accounting_edge_cases_rounding_and_tax_separation` (negative gross -> zero tax, NaN rate -> fail-closed zero, exact sum invariant).
+- **Verification:** `cargo test --workspace --locked --offline` (`59 passed, 0 failed`: 4 in `candidate_replay.rs`, 14 in `main.rs`, 15 in `mev_evidence.rs`, 15 in `monitor`, 9 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`42.00s`, exit code `0`, zero warnings in project crates); Foundry CI passed (`7/7` tests). `DRY_RUN=true`, ₹0 deployed capital, no live broadcasting.
