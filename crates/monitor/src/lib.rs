@@ -17,10 +17,10 @@ use shared::types::{
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch, Mutex, Semaphore, SemaphorePermit};
+use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore, SemaphorePermit};
 use tokio::time::{sleep, sleep_until};
 use tracing::{error, info, warn};
 
@@ -947,32 +947,103 @@ struct PacerState {
     last_actual_start: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RpcPriority {
+    Realtime,
+    Recovery,
+}
+
+struct AtomicDecGuard<'a> {
+    counter: &'a AtomicUsize,
+    notify: Option<&'a Notify>,
+}
+
+impl Drop for AtomicDecGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+        if let Some(n) = self.notify {
+            n.notify_waiters();
+        }
+    }
+}
+
+struct RpcSlotPermit<'a> {
+    _permit: Option<SemaphorePermit<'a>>,
+    _in_flight_guard: AtomicDecGuard<'a>,
+}
+
 /// Global RPC scheduler shared across realtime and recovery paths.
-/// Coordinates concurrency (`Semaphore`) and request-start pacing (`Mutex<PacerState>`)
-/// without ever holding a semaphore permit during a pacing sleep or allowing post-semaphore bursts.
+/// Coordinates concurrency (`Semaphore`), priority-aware recovery throttling
+/// (realtime always preempts queued recovery; recovery is capped to `max_rec_concurrent`),
+/// and request-start pacing (`Mutex<PacerState>`) without holding a permit during sleep.
 struct GlobalRpcScheduler {
     sem: Semaphore,
+    max_rec_concurrent: usize,
     pace: Duration,
     pacer: Mutex<PacerState>,
+    rt_waiting: AtomicUsize,
+    rt_in_flight: AtomicUsize,
+    rec_in_flight: AtomicUsize,
+    notify: Notify,
 }
 
 impl GlobalRpcScheduler {
     fn new(max_concurrent: usize, pace_ms: u64) -> Self {
+        let max_c = max_concurrent.max(1);
+        let max_rec_concurrent = if max_c >= 2 { 1 } else { 1 };
         Self {
-            sem: Semaphore::new(max_concurrent.max(1)),
+            sem: Semaphore::new(max_c),
+            max_rec_concurrent,
             pace: Duration::from_millis(pace_ms),
             pacer: Mutex::new(PacerState::default()),
+            rt_waiting: AtomicUsize::new(0),
+            rt_in_flight: AtomicUsize::new(0),
+            rec_in_flight: AtomicUsize::new(0),
+            notify: Notify::new(),
         }
     }
 
-    async fn acquire_rpc_slot(&self) -> (Option<SemaphorePermit<'_>>, u64, u64, Option<u64>) {
+    async fn acquire_rpc_slot(
+        &self,
+        priority: RpcPriority,
+    ) -> (RpcSlotPermit<'_>, u64, u64, Option<u64>) {
         let mut total_sleep_us = 0_u64;
         let mut total_sem_wait_us = 0_u64;
         loop {
+            if priority == RpcPriority::Recovery {
+                // Yield to any waiting realtime work or if recovery concurrency budget is full
+                while self.rt_waiting.load(Ordering::Acquire) > 0
+                    || self.rec_in_flight.load(Ordering::Acquire) >= self.max_rec_concurrent
+                {
+                    let sem_started = Instant::now();
+                    let _ = tokio::time::timeout(Duration::from_millis(25), self.notify.notified()).await;
+                    total_sem_wait_us =
+                        total_sem_wait_us.saturating_add(sem_started.elapsed().as_micros() as u64);
+                }
+            }
+
+            let rt_wait_guard = if priority == RpcPriority::Realtime {
+                self.rt_waiting.fetch_add(1, Ordering::AcqRel);
+                Some(AtomicDecGuard {
+                    counter: &self.rt_waiting,
+                    notify: Some(&self.notify),
+                })
+            } else {
+                None
+            };
+
             let sem_started = Instant::now();
             let permit = self.sem.acquire().await.ok();
             total_sem_wait_us =
                 total_sem_wait_us.saturating_add(sem_started.elapsed().as_micros() as u64);
+            drop(rt_wait_guard);
+
+            // If a realtime request arrived while this recovery task was waiting, yield permit
+            if priority == RpcPriority::Recovery && self.rt_waiting.load(Ordering::Acquire) > 0 {
+                drop(permit);
+                tokio::task::yield_now().await;
+                continue;
+            }
 
             let wait_until = {
                 let mut st = self.pacer.lock().await;
@@ -989,7 +1060,31 @@ impl GlobalRpcScheduler {
                         } else {
                             Some(now + self.pace)
                         };
-                        return (permit, total_sleep_us, total_sem_wait_us, interval_us);
+                        let in_flight_guard = match priority {
+                            RpcPriority::Realtime => {
+                                self.rt_in_flight.fetch_add(1, Ordering::AcqRel);
+                                AtomicDecGuard {
+                                    counter: &self.rt_in_flight,
+                                    notify: Some(&self.notify),
+                                }
+                            }
+                            RpcPriority::Recovery => {
+                                self.rec_in_flight.fetch_add(1, Ordering::AcqRel);
+                                AtomicDecGuard {
+                                    counter: &self.rec_in_flight,
+                                    notify: Some(&self.notify),
+                                }
+                            }
+                        };
+                        return (
+                            RpcSlotPermit {
+                                _permit: permit,
+                                _in_flight_guard: in_flight_guard,
+                            },
+                            total_sleep_us,
+                            total_sem_wait_us,
+                            interval_us,
+                        );
                     }
                 }
             };
@@ -1022,6 +1117,7 @@ async fn execute_multicall_chunks<T, P>(
     calls: Vec<IMulticall3::Call3>,
     block_id: Option<BlockId>,
     pace_ms: u64,
+    priority: RpcPriority,
     scheduler: &GlobalRpcScheduler,
     telemetry: Option<&TelemetrySink>,
 ) -> Result<BatchExecStats>
@@ -1051,9 +1147,9 @@ where
             let mut attempt = 0_u32;
 
             let res = loop {
-                // Global semaphore + request-start pacing (never holds permit during sleep)
+                // Global priority-aware semaphore + request-start pacing (never holds permit during sleep)
                 let (permit, slot_sleep_us, sem_wait_us, interval_us) =
-                    scheduler.acquire_rpc_slot().await;
+                    scheduler.acquire_rpc_slot(priority).await;
                 total_sleep_us = total_sleep_us.saturating_add(slot_sleep_us);
                 total_sem_wait_us = total_sem_wait_us.saturating_add(sem_wait_us);
                 if let Some(iv) = interval_us {
@@ -1265,33 +1361,7 @@ fn deduplicate_leg1_calls(
     (unique_calls, route_to_unique_idx)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn scan_watchlist_inner<T, P>(
-    provider: &P,
-    ws_block_hint: u64,
-    block_id: Option<BlockId>,
-    ws_timing: Option<(Instant, u64, Instant)>,
-    is_recovery: bool,
-    scan_mode: ScanMode,
-    cfg: &SystemConfig,
-    watchlist: &[WatchedPair],
-    telemetry: Option<&TelemetrySink>,
-    scheduler: &GlobalRpcScheduler,
-) -> Result<(u64, f64, String, Vec<ArbitrageSignal>)>
-where
-    T: Transport + Clone,
-    P: Provider<T>,
-{
-    let scan_started = Instant::now();
-    let (ws_rx_to_consume_us, consume_to_scan_start_us, ws_received_at) = match ws_timing {
-        Some((ws_rx, rx_to_consume, consumed_at)) => (
-            Some(rx_to_consume),
-            scan_started.saturating_duration_since(consumed_at).as_micros() as u64,
-            Some(ws_rx),
-        ),
-        None => (None, 0, None),
-    };
-    let multicall_addr = Address::from_str(&cfg.multicall3).context("Invalid MULTICALL3")?;
+fn build_candidate_routes(cfg: &SystemConfig, watchlist: &[WatchedPair]) -> Vec<CandidateRoute> {
     let v3_quoter = cfg.uniswap_v3_quoter.as_deref().and_then(|s| Address::from_str(s).ok());
     let v3_router = cfg
         .uniswap_v3_router
@@ -1310,30 +1380,38 @@ where
     let mut routes = Vec::new();
     for pair in watchlist {
         for &loan_wei in &cfg.loan_sizes_wei {
-            let v2a = LegQuoter::V2 { router: pair.router_a };
-            let v2b = LegQuoter::V2 { router: pair.router_b };
-
-            routes.push(CandidateRoute {
-                pair: pair.clone(),
-                leg1: v2a,
-                leg2: v2b,
-                label: format!("{} V2A->V2B", pair.symbol),
-                dir_label: "V2A->V2B",
-                loan_wei,
-            });
-            routes.push(CandidateRoute {
-                pair: pair.clone(),
-                leg1: v2b,
-                leg2: v2a,
-                label: format!("{} V2B->V2A", pair.symbol),
-                dir_label: "V2B->V2A",
-                loan_wei,
-            });
+            let mut v2_legs: Vec<(LegQuoter, &'static str)> = Vec::new();
+            if !pair.router_a.is_zero() {
+                v2_legs.push((LegQuoter::V2 { router: pair.router_a }, "V2A"));
+            }
+            if !pair.router_b.is_zero() {
+                v2_legs.push((LegQuoter::V2 { router: pair.router_b }, "V2B"));
+            }
+            if v2_legs.len() == 2 {
+                let (v2a, _) = v2_legs[0];
+                let (v2b, _) = v2_legs[1];
+                routes.push(CandidateRoute {
+                    pair: pair.clone(),
+                    leg1: v2a,
+                    leg2: v2b,
+                    label: format!("{} V2A->V2B", pair.symbol),
+                    dir_label: "V2A->V2B",
+                    loan_wei,
+                });
+                routes.push(CandidateRoute {
+                    pair: pair.clone(),
+                    leg1: v2b,
+                    leg2: v2a,
+                    label: format!("{} V2B->V2A", pair.symbol),
+                    dir_label: "V2B->V2A",
+                    loan_wei,
+                });
+            }
 
             if let (Some(q), Some(r)) = (v3_quoter, v3_router) {
                 for fee in [100_u32, 500_u32, 3000_u32] {
                     let v3 = LegQuoter::V3 { quoter: q, router: r, fee };
-                    for (v2, v2_name) in [(v2a, "V2A"), (v2b, "V2B")] {
+                    for &(v2, v2_name) in &v2_legs {
                         routes.push(CandidateRoute {
                             pair: pair.clone(),
                             leg1: v3,
@@ -1399,7 +1477,71 @@ where
             }
         }
     }
+    routes
+}
 
+fn deduplicate_leg2_calls(
+    routes: &[CandidateRoute],
+    route_to_leg1_idx: &[usize],
+    decoded_unique_leg1: &[Option<U256>],
+) -> (Vec<IMulticall3::Call3>, Vec<(usize, usize)>) {
+    let mut unique_calls = Vec::new();
+    let mut call_map: HashMap<(Address, Bytes), usize> = HashMap::new();
+    let mut leg2_route_to_unique = Vec::new();
+
+    for (idx, rt) in routes.iter().enumerate() {
+        let u_idx = route_to_leg1_idx[idx];
+        let Some(mid_out) = decoded_unique_leg1.get(u_idx).copied().flatten() else {
+            continue;
+        };
+        let (target, call_data) = rt.leg2.encode_quote(rt.pair.quote_token, rt.pair.base_token, mid_out);
+        let key = (target, call_data);
+        let l2_u_idx = if let Some(&existing) = call_map.get(&key) {
+            existing
+        } else {
+            let new_idx = unique_calls.len();
+            call_map.insert(key.clone(), new_idx);
+            unique_calls.push(IMulticall3::Call3 {
+                target: key.0,
+                allowFailure: true,
+                callData: key.1,
+            });
+            new_idx
+        };
+        leg2_route_to_unique.push((idx, l2_u_idx));
+    }
+
+    (unique_calls, leg2_route_to_unique)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scan_watchlist_inner<T, P>(
+    provider: &P,
+    ws_block_hint: u64,
+    block_id: Option<BlockId>,
+    ws_timing: Option<(Instant, u64, Instant)>,
+    is_recovery: bool,
+    scan_mode: ScanMode,
+    cfg: &SystemConfig,
+    watchlist: &[WatchedPair],
+    telemetry: Option<&TelemetrySink>,
+    scheduler: &GlobalRpcScheduler,
+) -> Result<(u64, f64, String, Vec<ArbitrageSignal>)>
+where
+    T: Transport + Clone,
+    P: Provider<T>,
+{
+    let scan_started = Instant::now();
+    let (ws_rx_to_consume_us, consume_to_scan_start_us, ws_received_at) = match ws_timing {
+        Some((ws_rx, rx_to_consume, consumed_at)) => (
+            Some(rx_to_consume),
+            scan_started.saturating_duration_since(consumed_at).as_micros() as u64,
+            Some(ws_rx),
+        ),
+        None => (None, 0, None),
+    };
+    let multicall_addr = Address::from_str(&cfg.multicall3).context("Invalid MULTICALL3")?;
+    let routes = build_candidate_routes(cfg, watchlist);
     if routes.is_empty() {
         return Ok((ws_block_hint, 0.0, String::from("none"), Vec::new()));
     }
@@ -1422,12 +1564,18 @@ where
     }
 
     let pace_ms = cfg.multicall_pace_ms;
+    let priority = if is_recovery {
+        RpcPriority::Recovery
+    } else {
+        RpcPriority::Realtime
+    };
     let leg1_stats = execute_multicall_chunks(
         provider,
         multicall_addr,
         leg1_calls,
         block_id,
         pace_ms,
+        priority,
         scheduler,
         telemetry,
     )
@@ -1469,21 +1617,8 @@ where
         decoded_unique_leg1.push(mid_opt);
     }
 
-    let mut leg2_indices = Vec::new();
-    let mut leg2_calls = Vec::new();
-    for (idx, rt) in routes.iter().enumerate() {
-        let u_idx = route_to_leg1_idx[idx];
-        let Some(mid_out) = decoded_unique_leg1.get(u_idx).copied().flatten() else {
-            continue;
-        };
-        let (target, call_data) = rt.leg2.encode_quote(rt.pair.quote_token, rt.pair.base_token, mid_out);
-        leg2_indices.push(idx);
-        leg2_calls.push(IMulticall3::Call3 {
-            target,
-            allowFailure: true,
-            callData: call_data,
-        });
-    }
+    let (leg2_calls, leg2_route_to_unique) =
+        deduplicate_leg2_calls(&routes, &route_to_leg1_idx, &decoded_unique_leg1);
     let leg2_calls_total = leg2_calls.len();
     let cpu_leg1_us = cpu_leg1_started.elapsed().as_micros() as u64;
 
@@ -1523,6 +1658,7 @@ where
         leg2_calls,
         block_id,
         pace_ms,
+        priority,
         scheduler,
         telemetry,
     )
@@ -1538,20 +1674,35 @@ where
     let cpu_leg2_started = Instant::now();
     let mut best_spread_bps: f64 = f64::NEG_INFINITY;
     let mut best_label = String::from("none");
+    let mut decoded_unique_leg2: Vec<Option<U256>> = Vec::with_capacity(leg2_res.len());
     let mut leg2_calls_ok = 0_usize;
+    let mut leg2_rep_route: Vec<Option<usize>> = vec![None; leg2_res.len()];
+    for &(route_idx, l2_u_idx) in &leg2_route_to_unique {
+        if leg2_rep_route[l2_u_idx].is_none() {
+            leg2_rep_route[l2_u_idx] = Some(route_idx);
+        }
+    }
+    for (u_idx, res) in leg2_res.iter().enumerate() {
+        let out_opt = if res.success {
+            leg2_rep_route[u_idx].and_then(|r_idx| routes[r_idx].leg2.decode_amount_out(&res.returnData))
+        } else {
+            None
+        };
+        if out_opt.is_some() {
+            leg2_calls_ok += 1;
+        }
+        decoded_unique_leg2.push(out_opt);
+    }
+
     let mut usable_routes = 0_usize;
     // Deduplicate to only the single highest-gain (route, loan_size) per pair per block
     let mut best_per_pair: HashMap<Address, (u128, ArbitrageSignal)> = HashMap::new();
 
-    for (pos, res) in leg2_res.into_iter().enumerate() {
-        if !res.success {
-            continue;
-        }
-        let rt = &routes[leg2_indices[pos]];
-        let Some(final_out) = rt.leg2.decode_amount_out(&res.returnData) else {
+    for &(route_idx, l2_u_idx) in &leg2_route_to_unique {
+        let Some(final_out) = decoded_unique_leg2.get(l2_u_idx).copied().flatten() else {
             continue;
         };
-        leg2_calls_ok += 1;
+        let rt = &routes[route_idx];
         usable_routes += 1;
         let final_wei: u128 = final_out.try_into().unwrap_or(u128::MAX);
         let spread_bps = ((final_wei as f64 - rt.loan_wei as f64) / rt.loan_wei as f64) * 10_000.0;
@@ -2036,8 +2187,14 @@ mod tests {
             let intervals = Arc::clone(&intervals);
             handles.push(tokio::spawn(async move {
                 let attempts = if task_idx == 3 { 2 } else { 1 };
+                let priority = if task_idx < 2 {
+                    RpcPriority::Realtime
+                } else {
+                    RpcPriority::Recovery
+                };
                 for _ in 0..attempts {
-                    let (permit, _sleep_us, _sem_wait_us, iv) = sched.acquire_rpc_slot().await;
+                    let (permit, _sleep_us, _sem_wait_us, iv) =
+                        sched.acquire_rpc_slot(priority).await;
                     if let Some(iv_us) = iv {
                         intervals.lock().await.push(iv_us);
                     }
@@ -2062,6 +2219,109 @@ mod tests {
         for &iv_us in ivs.iter() {
             assert!(iv_us >= 30_000, "expected global actual start spacing >= 30ms, got {}us", iv_us);
         }
+    }
+
+    #[tokio::test]
+    async fn test_global_rpc_scheduler_prioritizes_realtime_over_recovery() {
+        let scheduler = Arc::new(GlobalRpcScheduler::new(4, 10));
+        // Hold 1 recovery slot (max_rec_concurrent = 1)
+        let (rec_permit, _, _, _) = scheduler.acquire_rpc_slot(RpcPriority::Recovery).await;
+
+        // Second recovery task must wait while rec_in_flight == 1;
+        // a realtime task spawned afterward must complete BEFORE the second recovery task acquires.
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let sched_rec2 = Arc::clone(&scheduler);
+        let ord_rec2 = Arc::clone(&order);
+        let rec2_handle = tokio::spawn(async move {
+            let (p, _, _, _) = sched_rec2.acquire_rpc_slot(RpcPriority::Recovery).await;
+            ord_rec2.lock().await.push("recovery2");
+            drop(p);
+        });
+
+        sleep(Duration::from_millis(20)).await;
+        let sched_rt = Arc::clone(&scheduler);
+        let ord_rt = Arc::clone(&order);
+        let rt_handle = tokio::spawn(async move {
+            let (p, _, _, _) = sched_rt.acquire_rpc_slot(RpcPriority::Realtime).await;
+            ord_rt.lock().await.push("realtime");
+            drop(p);
+        });
+
+        rt_handle.await.unwrap();
+        drop(rec_permit);
+        rec2_handle.await.unwrap();
+
+        let ord = order.lock().await;
+        assert_eq!(*ord, vec!["realtime", "recovery2"]);
+    }
+
+    #[test]
+    fn test_deduplicate_leg2_calls_and_skip_zero_router() {
+        let cfg = SystemConfig {
+            rpc_url: String::new(),
+            ws_url: None,
+            private_key: String::new(),
+            contract_address: String::new(),
+            balancer_vault: String::new(),
+            multicall3: String::new(),
+            gas_price_oracle: String::new(),
+            uniswap_v3_quoter: Some(format!("{:#x}", Address::repeat_byte(0x11))),
+            uniswap_v3_router: Some(format!("{:#x}", Address::repeat_byte(0x12))),
+            aerodrome_router: None,
+            aerodrome_factory: None,
+            aero_cl_quoter: None,
+            aero_cl_router: None,
+            enable_factory_scan: false,
+            router_a: String::new(),
+            router_b: String::new(),
+            factory_a: String::new(),
+            factory_b: String::new(),
+            weth_address: String::new(),
+            target_tokens: vec![],
+            loan_sizes_wei: vec![1_000_000_000_000_000_000],
+            flash_loan_fee_bps: 0,
+            dex_fee_bps: 60,
+            poll_interval_ms: 3000,
+            multicall_pace_ms: 120,
+            multicall_max_concurrent: 4,
+            eth_inr_rate: 300_000.0,
+            usd_inr_rate: 85.0,
+            chainlink_eth_usd: None,
+            min_net_profit_inr: 1.0,
+            max_gas_gwei: 0.5,
+            max_daily_reverts: 3,
+            max_signal_age_blocks: 2,
+            prior_win_rate: 0.05,
+            scale_out_target_inr: 1500.0,
+            tax_db_path: String::new(),
+            tax_csv_path: String::new(),
+            dry_run: true,
+        };
+
+        let pair_zero_b = WatchedPair {
+            symbol: "ZERO_B".to_string(),
+            base_token: Address::repeat_byte(0x01),
+            quote_token: Address::repeat_byte(0x02),
+            router_a: Address::repeat_byte(0x03),
+            router_b: Address::ZERO,
+        };
+        let routes = build_candidate_routes(&cfg, &[pair_zero_b]);
+        // Only V2A + V3 routes (no V2B / 0x000... routes) -> 3 fee tiers * 2 directions = 6 routes
+        assert_eq!(routes.len(), 6);
+        assert!(routes.iter().all(|r| !r.label.contains("V2B")));
+
+        // Verify Leg 2 deduplication collapses identical (target, call_data) across routes
+        let (_u1, r_to_l1) = deduplicate_leg1_calls(&routes);
+        let mut decoded_leg1 = vec![None; _u1.len()];
+        // Give two distinct routes the same mid_out -> identical Leg 2 V2A call if leg2 == V2A
+        for (i, rt) in routes.iter().enumerate() {
+            if matches!(rt.leg2, LegQuoter::V2 { .. }) {
+                decoded_leg1[r_to_l1[i]] = Some(U256::from(500_u64));
+            }
+        }
+        let (l2_calls, l2_map) = deduplicate_leg2_calls(&routes, &r_to_l1, &decoded_leg1);
+        assert_eq!(l2_map.len(), 3); // 3 V3->V2A routes
+        assert_eq!(l2_calls.len(), 1); // All 3 share identical V2A(mid_out=500) call
     }
 
     #[tokio::test]

@@ -55,6 +55,10 @@ struct LatencyTelemetryAggregator {
     raw_candidates: u64,
     prefiltered_candidates: u64,
     filtered_out: u64,
+    filter_reasons: BTreeMap<&'static str, u64>,
+    filter_by_symbol: BTreeMap<String, u64>,
+    filter_max_gross_wei: u128,
+    filter_floor_ratio_bps: Vec<u64>,
     stale_signals: u64,
     simulated_total: u64,
     simulated_approved: u64,
@@ -259,8 +263,25 @@ impl LatencyTelemetryAggregator {
                 self.rpc_retries += retries;
                 false
             }
-            PipelineTelemetryEvent::SignalFilteredOut { prefilter_us, .. } => {
+            PipelineTelemetryEvent::SignalFilteredOut {
+                symbol,
+                reason,
+                gross_wei,
+                min_cost_floor_wei,
+                prefilter_us,
+                ..
+            } => {
                 self.filtered_out += 1;
+                *self.filter_reasons.entry(reason).or_insert(0) += 1;
+                *self.filter_by_symbol.entry(symbol).or_insert(0) += 1;
+                if gross_wei > self.filter_max_gross_wei {
+                    self.filter_max_gross_wei = gross_wei;
+                }
+                if min_cost_floor_wei > 0 {
+                    let ratio_bps = (gross_wei.saturating_mul(10_000) / min_cost_floor_wei)
+                        .min(u64::MAX as u128) as u64;
+                    Self::push_capped(&mut self.filter_floor_ratio_bps, ratio_bps);
+                }
                 Self::push_capped(&mut self.prefilter_us, prefilter_us);
                 false
             }
@@ -469,6 +490,10 @@ async fn main() -> Result<()> {
                     raw = agg.raw_candidates,
                     prefiltered = agg.prefiltered_candidates,
                     filtered_out = agg.filtered_out,
+                    filter_reasons = ?agg.filter_reasons,
+                    filter_by_symbol = ?agg.filter_by_symbol,
+                    filter_max_gross_wei = agg.filter_max_gross_wei,
+                    filter_floor_ratio_bps = ?LatencyTelemetryAggregator::percentiles_u64(&agg.filter_floor_ratio_bps),
                     stale = agg.stale_signals,
                     sim_total = agg.simulated_total,
                     sim_ok = agg.simulated_approved,
@@ -481,6 +506,8 @@ async fn main() -> Result<()> {
                     telem_attempted = telem_counters.attempted.load(Ordering::Relaxed),
                     telem_delivered = telem_counters.delivered.load(Ordering::Relaxed),
                     telem_dropped = telem_counters.dropped.load(Ordering::Relaxed),
+                    ws_rx_to_consume = %LatencyTelemetryAggregator::fmt_stats(&agg.ws_rx_to_consume_us),
+                    consume_to_scan = %LatencyTelemetryAggregator::fmt_stats(&agg.consume_to_scan_start_us),
                     cpu_route = %LatencyTelemetryAggregator::fmt_stats(&agg.route_compute_us),
                     cpu_prefilter = %LatencyTelemetryAggregator::fmt_stats(&agg.prefilter_us),
                     rpc_quote = %LatencyTelemetryAggregator::fmt_stats(&agg.rpc_quote_us),
@@ -1007,5 +1034,34 @@ mod tests {
         });
         assert_eq!(agg.recovery_queue_dropped_blocks, BTreeSet::from([802]));
         assert_eq!(agg.permanently_unrecovered_blocks, BTreeSet::from([802]));
+    }
+
+    #[test]
+    fn test_candidate_rejection_breakdown_aggregation() {
+        let mut agg = LatencyTelemetryAggregator::default();
+        agg.record(PipelineTelemetryEvent::SignalFilteredOut {
+            block_number: 10,
+            symbol: "CFG_0".to_string(),
+            reason: "BELOW_LOWER_BOUND_FLOOR",
+            gross_wei: 2_500_000_000_000,
+            min_cost_floor_wei: 5_000_000_000_000,
+            prefilter_us: 2,
+        });
+        agg.record(PipelineTelemetryEvent::SignalFilteredOut {
+            block_number: 11,
+            symbol: "CFG_5".to_string(),
+            reason: "BELOW_LOWER_BOUND_FLOOR",
+            gross_wei: 4_000_000_000_000,
+            min_cost_floor_wei: 5_000_000_000_000,
+            prefilter_us: 3,
+        });
+        assert_eq!(agg.filtered_out, 2);
+        assert_eq!(agg.filter_reasons.get("BELOW_LOWER_BOUND_FLOOR"), Some(&2));
+        assert_eq!(agg.filter_by_symbol.get("CFG_0"), Some(&1));
+        assert_eq!(agg.filter_by_symbol.get("CFG_5"), Some(&1));
+        assert_eq!(agg.filter_max_gross_wei, 4_000_000_000_000);
+        let ratio_st = LatencyTelemetryAggregator::percentiles_u64(&agg.filter_floor_ratio_bps).unwrap();
+        assert_eq!(ratio_st.p50, 5000);
+        assert_eq!(ratio_st.max, 8000);
     }
 }
