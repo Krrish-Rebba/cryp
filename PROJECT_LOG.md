@@ -848,3 +848,19 @@
   - `crates/monitor/src/lib.rs`: `test_live_stream_baseline_restart_and_downtime_backfill`, `test_telemetry_channel_saturation_without_checkpoint_loss`, `test_checkpoint_persistence_failure_prevents_durable_completion`, `test_recovery_preserves_all_failed_attempt_categories_on_success`.
   - `bot/src/main.rs`: `test_recovery_exhausted_retries_and_unique_failed_accounting`, `test_shutdown_persistence_errors_propagate_to_result`, `test_clean_shutdown_drains_checkpoints_before_report`.
 - **Verification:** `cargo test --workspace --locked --offline` (`88 passed, 0 failed`: 4 in `candidate_replay.rs`, 22 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 22 in `monitor`, 22 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`37.10s`, exit code `0`, zero warnings in project crates); Foundry CI passed. `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+
+### Step 87: Phase 0.7.0.2.2 — Gap-Free Live Subscription Handoff and Backfill Retry (`ca5d043`)
+- **CI on `ca5d043`:** GitHub Actions run `50820102276` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50820102276`) completed with `conclusion=success` (Foundry Test Suite: 24s, Rust Test Suite: 1m13s).
+- **Gap-Free WebSocket Startup Handoff (`crates/monitor/src/lib.rs`):**
+  1. Reordered `run_ws_monitor` to subscribe to WebSocket `newHeads` and spawn `recv_handle` (buffering live headers into `blk_rx`) **before** fetching the HTTP chain head (`http_provider.get_block_number()`).
+  2. Added `LiveBackfillResult` and `reconcile_startup_handoff(...)`: marks `succeeded_blocks` in `RecoveryCoordinator`, schedules `failed_blocks` via `RecoveryCoordinator::try_enqueue` (bounded retries + typed failure classification + direct checkpointing on recovery), seeds `BlockDeliveryTracker::last_seen_block = Some(reconciled_head)`, deduplicates buffered WS headers `<= reconciled_head`, and processes the latest post-head header while enqueuing any intermediate gap blocks.
+- **Cooperative Non-Blocking Checkpoint Backpressure (`crates/shared/src/completeness.rs`, `crates/monitor/src/lib.rs`):**
+  1. Added non-blocking `CheckpointPersistenceHandle::try_enqueue_block_completed` (returning `Ok(true)`/`Ok(false)` on bounded queue full with `queue_full_events` tracking, and failing fast on `write_errors > 0`).
+  2. Added `enqueue_checkpoint_lossless` in `crates/monitor/src/lib.rs` yielding cooperatively via `tokio::time::sleep(Duration::from_millis(1)).await` on queue saturation so Tokio runtime workers are never blocked and sibling monitoring tasks are never starved.
+- **Tests Added (`crates/monitor/src/lib.rs`):**
+  - `test_handoff_scenarios_head_equality_gaps_buffered_and_duplicates` (blocks arriving between head & WS subscription, multiple blocks buffered during backfill, WS header == reconciled head, WS header several blocks beyond head, duplicate headers already covered by backfill).
+  - `test_failed_backfill_block_recovered_and_exhausted_retries` (failed backfill block recovered & advancing cursor vs exhausted retries keeping cursor blocked).
+  - `test_async_checkpoint_queue_saturation_no_starvation` (capacity=1 queue saturation with concurrent Tokio sibling task making progress without starvation).
+  - `test_restart_after_partial_backfill_resumes_from_first_incomplete_block` (partial backfill restart resuming at first genuinely incomplete block).
+- **Verification:** `cargo test --workspace --locked --offline` (`92 passed, 0 failed`: 4 in `candidate_replay.rs`, 22 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 26 in `monitor`, 22 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`37.41s`, exit code `0`, zero warnings in project crates); Foundry CI passed. `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
