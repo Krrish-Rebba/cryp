@@ -864,3 +864,18 @@
   - `test_async_checkpoint_queue_saturation_no_starvation` (capacity=1 queue saturation with concurrent Tokio sibling task making progress without starvation).
   - `test_restart_after_partial_backfill_resumes_from_first_incomplete_block` (partial backfill restart resuming at first genuinely incomplete block).
 - **Verification:** `cargo test --workspace --locked --offline` (`92 passed, 0 failed`: 4 in `candidate_replay.rs`, 22 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 26 in `monitor`, 22 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`37.41s`, exit code `0`, zero warnings in project crates); Foundry CI passed. `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+
+### Step 88: Phase 0.7.0.2.3 — Lossless Recovery Scheduling and Failed Realtime Scan Recovery (`adf0165`)
+- **CI on `adf0165`:** GitHub Actions run `50822103273` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50822103273`) completed with `conclusion=success` (Rust Test Suite: 1m6s, Foundry Test Suite: 22s).
+- **Lossless Recovery Scheduling (`crates/monitor/src/lib.rs`):**
+  1. Added `RecoveryEnqueueStatus` (`Enqueued`, `AlreadyCoveredOrScheduled`, `QueueFull`, `ChannelClosed`) and `RecoveryCoordinator::enqueue_lossless`, distinguishing already-covered/pending/in-flight blocks from bounded queue saturation (`QueueFull`).
+  2. Applied cooperative async backpressure (`tokio::time::sleep(Duration::from_millis(1)).await`) on `QueueFull` with `queue_full_events` tracking rather than dropping failed backfill or gap blocks; updated `reconcile_startup_handoff` and `run_ws_monitor` gap handling to use `enqueue_lossless`.
+- **Failed Startup-Handoff & Realtime Exact-Block Scan Recovery (`crates/monitor/src/lib.rs`):**
+  1. Extracted `handle_exact_block_scan_outcome` shared by `pending_startup_ev` and the `run_ws_monitor` realtime loop.
+  2. On scan failure, classifies and emits `BlockScanFailed` without marking the block scanned or checkpointed, and immediately schedules it through `RecoveryCoordinator::enqueue_lossless` so later sequential headers cannot hide the gap; recovery success persists via `enqueue_checkpoint_lossless`, and exhausted retries leave the SQLite contiguous cursor blocked.
+- **Tests Added (`crates/monitor/src/lib.rs`):**
+  - `test_lossless_reconcile_backfill_and_gap_under_queue_saturation` (capacity=1 recovery queue saturated with failed backfill + intermediate gap blocks, drained concurrently while sibling Tokio task makes progress).
+  - `test_startup_handoff_and_realtime_scan_failures_recover_or_stay_blocked` (failed startup-handoff scan recovered, exhausted retries keeping cursor blocked, and failed ordinary realtime scan recovered even after later blocks succeed).
+  - `test_duplicate_failure_and_shutdown_with_pending_recovery` (duplicate failure scheduling deduplicated, and worker shutdown with unfinished work never marks blocks scanned or advances durable checkpoint).
+- **Verification:** `cargo test --workspace --locked --offline` (`95 passed, 0 failed`: 4 in `candidate_replay.rs`, 22 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 29 in `monitor`, 22 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`33.85s`, exit code `0`, zero warnings in project crates); Foundry CI passed. `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
