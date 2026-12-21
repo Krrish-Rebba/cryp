@@ -3,7 +3,9 @@ use alloy::providers::{Provider, ProviderBuilder};
 use alloy::sol;
 use anyhow::{Context, Result};
 use shared::config::SystemConfig;
-use shared::ledger::{DurableRecoveryLedger, DurableRecoverySummary, VirtualLedger};
+use shared::ledger::{
+    canonical_event_key, DurableRecoveryLedger, DurableRecoverySummary, VirtualLedger,
+};
 use shared::types::{
     ArbitrageSignal, FilteredCandidateRecord, PipelineTelemetryEvent, ScanMode, SimulatedTrade,
     TelemetryCounters,
@@ -665,6 +667,89 @@ impl LatencyTelemetryAggregator {
     }
 }
 
+/// Routes production telemetry lifecycle events through the atomic, idempotent `DurableRecoveryLedger`
+/// transition API (`recovery_events` + `recovery_blocks` in one SQLite transaction).
+fn persist_telemetry_event_durably(
+    durable_recovery: &DurableRecoveryLedger,
+    chain_id: u64,
+    session_id: i64,
+    ev: &PipelineTelemetryEvent,
+    durable_write_errors: &mut u64,
+) {
+    let record_op = |transition: &'static str, block: u64, ctx: &str, err_cnt: &mut u64| {
+        let key = canonical_event_key(chain_id, block, transition, ctx);
+        if let Err(e) = durable_recovery.record_idempotent_transition_for_chain(
+            chain_id,
+            session_id,
+            &key,
+            block,
+            transition,
+        ) {
+            *err_cnt = err_cnt.saturating_add(1);
+            error!(
+                transition,
+                block,
+                durable_write_errors = *err_cnt,
+                error = %e,
+                "DurableRecoveryLedger atomic transition failed"
+            );
+        }
+    };
+
+    match ev {
+        PipelineTelemetryEvent::BlockScanned {
+            block_number,
+            is_recovery,
+            scan_mode: ScanMode::ExactBlock,
+            ..
+        } => {
+            let ctx = if *is_recovery { "recovery_scan" } else { "realtime_scan" };
+            record_op("EXACT_SCANNED", *block_number, ctx, durable_write_errors);
+        }
+        PipelineTelemetryEvent::BlockDeliveryIssue {
+            kind,
+            block_number,
+            first_missing_block,
+            unrecovered_count,
+            ..
+        } => match *kind {
+            "BLOCK_GAP" => {
+                let ctx = format!("gap_from_{first_missing_block}");
+                for blk in *first_missing_block..first_missing_block.saturating_add(*unrecovered_count) {
+                    record_op("GAP_UNRECOVERED", blk, &ctx, durable_write_errors);
+                }
+            }
+            "RECOVERY_FAILED" => {
+                record_op("FAILED", *block_number, "recovery_issue_failed", durable_write_errors);
+            }
+            _ => {}
+        },
+        PipelineTelemetryEvent::RecoveryOutcome {
+            block_number,
+            succeeded,
+        } => {
+            if *succeeded {
+                record_op("RECOVERED", *block_number, "outcome_ok", durable_write_errors);
+            } else {
+                record_op("FAILED", *block_number, "outcome_fail", durable_write_errors);
+            }
+        }
+        PipelineTelemetryEvent::RecoveryBacklogUpdated {
+            enqueued_block,
+            dropped_block,
+            ..
+        } => {
+            if let Some(blk) = enqueued_block {
+                record_op("ENQUEUED", *blk, "backlog_enqueue", durable_write_errors);
+            }
+            if let Some(blk) = dropped_block {
+                record_op("DROPPED", *blk, "backlog_drop", durable_write_errors);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -734,97 +819,14 @@ async fn main() -> Result<()> {
     let telem_handle = tokio::spawn(async move {
         let mut agg = LatencyTelemetryAggregator::default();
         let mut durable_write_errors = 0_u64;
-        let record_durable_op = |op: &'static str, block: u64, res: Result<()>, err_cnt: &mut u64| {
-            if let Err(e) = res {
-                *err_cnt = err_cnt.saturating_add(1);
-                error!(op, block, durable_write_errors = *err_cnt, error = %e, "DurableRecoveryLedger write failed");
-            }
-        };
         while let Some(ev) = telem_rx.recv().await {
-            match &ev {
-                PipelineTelemetryEvent::BlockScanned {
-                    block_number,
-                    scan_mode: ScanMode::ExactBlock,
-                    ..
-                } => {
-                    record_durable_op(
-                        "mark_exact_scanned",
-                        *block_number,
-                        durable_recovery.mark_exact_scanned(*block_number),
-                        &mut durable_write_errors,
-                    );
-                }
-                PipelineTelemetryEvent::BlockDeliveryIssue {
-                    kind,
-                    block_number,
-                    first_missing_block,
-                    unrecovered_count,
-                    ..
-                } => match *kind {
-                    "BLOCK_GAP" => {
-                        for blk in *first_missing_block..first_missing_block.saturating_add(*unrecovered_count) {
-                            record_durable_op(
-                                "mark_gap_unrecovered",
-                                blk,
-                                durable_recovery.mark_gap_unrecovered(blk),
-                                &mut durable_write_errors,
-                            );
-                        }
-                    }
-                    "RECOVERY_FAILED" => {
-                        record_durable_op(
-                            "mark_failed",
-                            *block_number,
-                            durable_recovery.mark_failed(*block_number),
-                            &mut durable_write_errors,
-                        );
-                    }
-                    _ => {}
-                },
-                PipelineTelemetryEvent::RecoveryOutcome {
-                    block_number,
-                    succeeded,
-                } => {
-                    if *succeeded {
-                        record_durable_op(
-                            "mark_recovered",
-                            *block_number,
-                            durable_recovery.mark_recovered(*block_number),
-                            &mut durable_write_errors,
-                        );
-                    } else {
-                        record_durable_op(
-                            "mark_failed",
-                            *block_number,
-                            durable_recovery.mark_failed(*block_number),
-                            &mut durable_write_errors,
-                        );
-                    }
-                }
-                PipelineTelemetryEvent::RecoveryBacklogUpdated {
-                    enqueued_block,
-                    dropped_block,
-                    ..
-                } => {
-                    if let Some(blk) = enqueued_block {
-                        record_durable_op(
-                            "mark_enqueued",
-                            *blk,
-                            durable_recovery.mark_enqueued(*blk),
-                            &mut durable_write_errors,
-                        );
-                    }
-                    if let Some(blk) = dropped_block {
-                        record_durable_op(
-                            "mark_dropped",
-                            *blk,
-                            durable_recovery.mark_dropped(*blk),
-                            &mut durable_write_errors,
-                        );
-                    }
-                }
-                _ => {}
-            }
+            persist_telemetry_event_durably(
+                &durable_recovery,
+                BASE_MAINNET_CHAIN_ID,
+                durable_session_id,
+                &ev,
+                &mut durable_write_errors,
+            );
             if agg.record(ev) {
                 let durable_sum: DurableRecoverySummary = match durable_recovery.summary() {
                     Ok(s) => s,
@@ -936,10 +938,32 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        // Final queue-drain flush on shutdown after all telemetry senders are dropped
+        // Final queue-drain flush and two-way reconciliation on clean shutdown
         if let Err(e) = durable_recovery.finish_session_clean(durable_session_id) {
             durable_write_errors = durable_write_errors.saturating_add(1);
             error!(durable_session_id, durable_write_errors, error = %e, "Failed to mark durable session CLEAN_SHUTDOWN");
+        }
+        match durable_recovery.reconcile_in_memory(
+            durable_session_id,
+            Some(agg.unique_exact_blocks_ok.len() as u64),
+            Some(agg.recovery_enqueued_blocks.len() as u64),
+            Some(agg.recovery_succeeded_blocks.len() as u64),
+            Some(agg.recovery_failed_blocks.len() as u64),
+        ) {
+            Ok(rec) if !rec.in_sync => {
+                warn!(
+                    durable_session_id,
+                    discrepancies = ?rec.discrepancies,
+                    "Durable/in-memory shutdown reconciliation detected discrepancy (durable data preserved)"
+                );
+            }
+            Ok(_) => {
+                info!(durable_session_id, "Durable/in-memory shutdown reconciliation in_sync=true");
+            }
+            Err(e) => {
+                durable_write_errors = durable_write_errors.saturating_add(1);
+                error!(durable_session_id, durable_write_errors, error = %e, "Durable/in-memory shutdown reconciliation failed");
+            }
         }
         let final_durable = match durable_recovery.summary() {
             Ok(s) => s,
@@ -1732,22 +1756,35 @@ mod tests {
         let _ = std::fs::remove_file(&db);
 
         let durable = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
+        let sess = durable.start_session("test_drain").unwrap();
         let (tx, mut rx) = mpsc::channel::<PipelineTelemetryEvent>(16);
 
         let handle = tokio::spawn(async move {
             let mut count = 0_u64;
+            let mut agg = LatencyTelemetryAggregator::default();
+            let mut write_errors = 0_u64;
             while let Some(ev) = rx.recv().await {
-                if let PipelineTelemetryEvent::BlockScanned {
-                    block_number,
-                    scan_mode: ScanMode::ExactBlock,
-                    ..
-                } = ev
-                {
-                    durable.mark_exact_scanned(block_number).unwrap();
-                    count += 1;
-                }
+                persist_telemetry_event_durably(
+                    &durable,
+                    BASE_MAINNET_CHAIN_ID,
+                    sess.session_id,
+                    &ev,
+                    &mut write_errors,
+                );
+                agg.record(ev);
+                count += 1;
             }
-            (count, durable.summary().unwrap())
+            durable.finish_session_clean(sess.session_id).unwrap();
+            let rec = durable
+                .reconcile_in_memory(
+                    sess.session_id,
+                    Some(agg.unique_exact_blocks_ok.len() as u64),
+                    Some(agg.recovery_enqueued_blocks.len() as u64),
+                    Some(agg.recovery_succeeded_blocks.len() as u64),
+                    Some(agg.recovery_failed_blocks.len() as u64),
+                )
+                .unwrap();
+            (count, write_errors, durable.summary().unwrap(), durable.event_count().unwrap(), rec)
         });
 
         for blk in 1000..1005 {
@@ -1780,13 +1817,46 @@ mod tests {
             })
             .unwrap();
         }
-        // Drop sender to signal shutdown; receiver must drain all 5 buffered events
+        // Duplicate emission for block 1000 in the same session must be deduplicated in recovery_events
+        tx.try_send(PipelineTelemetryEvent::BlockScanned {
+            block_number: 1000,
+            pairs: 4,
+            is_recovery: false,
+            scan_mode: ScanMode::ExactBlock,
+            ws_rx_to_consume_us: Some(50),
+            consume_to_scan_start_us: 10,
+            rpc_quote_us: 500,
+            rate_limit_sleep_us: 0,
+            semaphore_wait_us: 0,
+            leg1_batch_wall_us: 200,
+            leg2_batch_wall_us: 200,
+            total_scan_wall_us: 500,
+            rpc_request_count: 2,
+            rpc_request_start_interval_us: vec![],
+            route_compute_us: 50,
+            prefilter_us: 1,
+            leg1_calls_total: 10,
+            leg1_calls_ok: 10,
+            leg2_calls_raw: 10,
+            leg2_calls_total: 10,
+            leg2_calls_ok: 10,
+            usable_routes: 10,
+            raw_candidates: 0,
+            prefiltered_candidates: 0,
+            best_spread_bps: -1.0,
+        })
+        .unwrap();
+
+        // Drop sender to signal shutdown; receiver must drain all 6 buffered events
         drop(tx);
-        let (drained, summary) = handle.await.unwrap();
-        assert_eq!(drained, 5);
+        let (drained, write_errors, summary, evt_count, rec) = handle.await.unwrap();
+        assert_eq!(drained, 6);
+        assert_eq!(write_errors, 0);
+        assert_eq!(evt_count, 5); // duplicate block 1000 event deduplicated!
         assert_eq!(summary.observed_blocks, 5);
         assert_eq!(summary.realtime_scanned_blocks, 5);
         assert_eq!(summary.exact_scan_events, 5);
+        assert!(rec.in_sync);
 
         let _ = std::fs::remove_file(&db);
     }
