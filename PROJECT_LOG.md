@@ -915,3 +915,14 @@
   - `test_prod_orchestration_normal_shutdown_stops_tasks_and_keeps_pending_unmarked` (Tests G & H)
   - `test_checkpoint_ack_fails_if_worker_terminates_unexpectedly` (Requirement 3)
 - **Verification:** `cargo test --workspace --locked --offline` (`107 passed, 0 failed`: 4 in `candidate_replay.rs`, 22 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 41 in `monitor`, 22 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`44.16s`, exit code `0`, zero warnings in project crates); Foundry CI passed. `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+
+### Step 91: Phase 0.7.0.2.5 Follow-up — Real Worker-Panic and Pending-Acknowledgement Tests (`93ac014`)
+- **CI on `93ac014`:** GitHub Actions run `50839071103` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50839071103`) completed with `conclusion=success` (Foundry Test Suite: 20s, Rust Test Suite: 1m16s).
+- **Deterministic Real Worker-Panic Hook (`crates/shared/src/completeness.rs`):**
+  - Added `CheckpointPersistenceWorker::spawn_with_panic_on_block_for_test` (`spawn_internal`) which panics on the real worker OS thread immediately after dequeuing the target block and before SQLite commit or `ack` update, exercising `WorkerExitGuard::drop()`.
+- **Real Worker-Panic Tests Added (`crates/monitor/src/lib.rs`):**
+  - `test_real_checkpoint_worker_panic_after_dequeue_unblocks_ack_and_preserves_cursor`: confirms block `100` commits, block `101` panics the real worker thread after dequeue, `WorkerExitGuard::drop()` sets `worker_exited = true`, `enqueue_checkpoint_lossless_confirmed` returns `Err` within 2s, `shutdown_and_drain()` returns `Err`, and SQLite cursor stays at `Some(100)`.
+  - `test_prod_orchestration_recovery_worker_panic_during_startup_backpressure`: recovery worker panics on startup block `1001` with `rec_capacity=1` and 15 failed backfill blocks; `run_ws_monitor_lifecycle` exits promptly with `Err`, stops & joins `recv_handle`, and keeps SQLite cursor at `Some(1000)`.
+  - `test_prod_orchestration_recovery_worker_panic_during_normal_monitoring`: recovery worker panics on gap block `1002` during normal monitoring; `tokio::select!` detects the panic, returns `Err`, stops & joins `recv_handle`, and keeps SQLite cursor at `Some(1001)`.
+- **Verification:** `cargo test --workspace --locked --offline` (`110 passed, 0 failed`: 4 in `candidate_replay.rs`, 22 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 44 in `monitor`, 22 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`45.86s`, exit code `0`, zero warnings in project crates); Foundry CI passed. `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
