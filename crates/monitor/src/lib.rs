@@ -2323,6 +2323,7 @@ mod tests {
             tax_db_path: String::new(),
             tax_csv_path: String::new(),
             dry_run: true,
+            research_mode: true,
         };
 
         let pair_zero_b = WatchedPair {

@@ -2,7 +2,7 @@ use alloy::primitives::{Address, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::sol;
 use anyhow::{Context, Result};
-use shared::config::SystemConfig;
+use shared::config::{redact_url_credentials, SystemConfig};
 use shared::ledger::{
     canonical_event_key, DurableRecoveryLedger, DurableRecoverySummary, VirtualLedger,
 };
@@ -301,8 +301,7 @@ struct LatencyTelemetryAggregator {
     revalidation_reject_reasons: BTreeMap<&'static str, u64>,
     reval_us: Vec<u64>,
     // Authoritative session-lifetime, chain-scoped unique-block sets (independent of bounded
-    // diagnostic retention sets; cleared when the process/session ends). At Base's 2s block time,
-    // 24h = ~43,200 blocks (~700 KB per set).
+    // diagnostic retention sets; process-local and cleared when the session ends).
     session_exact_scanned: BTreeSet<(u64, u64)>,
     session_enqueued: BTreeSet<(u64, u64)>,
     session_recovered: BTreeSet<(u64, u64)>,
@@ -804,12 +803,15 @@ async fn main() -> Result<()> {
     let cfg = SystemConfig::from_env()?;
     let ledger = VirtualLedger::new(&cfg.tax_db_path, &cfg.tax_csv_path)?;
 
+    let redacted_rpc = redact_url_credentials(&cfg.rpc_url);
+    let redacted_ws = cfg.ws_url.as_deref().map(redact_url_credentials);
     info!(
-        rpc = %cfg.rpc_url,
-        ws = ?cfg.ws_url,
+        rpc = %redacted_rpc,
+        ws = ?redacted_ws,
         balancer_vault = %cfg.balancer_vault,
         min_net_inr = cfg.min_net_profit_inr,
         dry_run = cfg.dry_run,
+        research_mode = cfg.research_mode,
         "Starting 4-Worker L2 Flash Loan Arbitrage Pipeline"
     );
 
