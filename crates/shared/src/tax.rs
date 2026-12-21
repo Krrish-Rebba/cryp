@@ -30,16 +30,51 @@ pub fn wei_to_eth(wei: u128) -> f64 {
     (wei as f64) / 1e18_f64
 }
 
-pub fn evaluate_inr_profitability(
+/// Reconstructs the pre-flash-fee swap output (`assetReceived`) from Solidity's
+/// `ArbitrageExecuted` event (`netProfit = assetReceived - amount - feePaid`).
+pub fn reconstruct_pre_fee_output_wei(
+    loan_amount_wei: u128,
+    post_fee_net_profit_wei: u128,
+    flash_fee_paid_wei: u128,
+) -> u128 {
+    loan_amount_wei
+        .saturating_add(flash_fee_paid_wei)
+        .saturating_add(post_fee_net_profit_wei)
+}
+
+/// Canonical INR profitability and VDA tax evaluation using an exact `flash_loan_fee_wei`.
+///
+/// Accounting definitions:
+/// - `gross_gain_inr`: pre-tax, pre-gas, pre-flash-fee gain (`output_value_inr - acquisition_cost_inr`).
+/// - `tax_liability_inr`: `0.312 * max(gross_gain_inr, 0)` (statutory assumption; non-deductible costs).
+/// - `true_net_profit_inr`: `gross_gain_inr - tax_liability_inr - gas_cost_inr - dex_fees_inr - flash_loan_fee_inr`.
+pub fn evaluate_inr_profitability_exact_fee_wei(
     loan_amount_wei: u128,
     final_amount_wei: u128,
-    flash_loan_fee_bps: u128,
+    flash_loan_fee_wei: u128,
     dex_fees_included_in_quote: bool,
     dex_fee_bps: u128,
     gas_cost_wei: u128,
     eth_inr_rate: f64,
     min_net_profit_inr: f64,
 ) -> InrTaxEvaluation {
+    if !eth_inr_rate.is_finite() || eth_inr_rate <= 0.0 {
+        return InrTaxEvaluation {
+            acquisition_cost_inr: 0.0,
+            output_value_inr: 0.0,
+            gross_gain_inr: 0.0,
+            tax_liability_inr: 0.0,
+            gas_cost_inr: 0.0,
+            dex_fees_inr: 0.0,
+            flash_loan_fee_inr: 0.0,
+            true_net_profit_inr: 0.0,
+            break_even_gross_spread_inr: 0.0,
+            target_gross_spread_inr: 0.0,
+            tds_1_pct_inr: 0.0,
+            meets_target: false,
+        };
+    }
+
     let acquisition_cost_inr = wei_to_eth(loan_amount_wei) * eth_inr_rate;
     let output_value_inr = wei_to_eth(final_amount_wei) * eth_inr_rate;
 
@@ -51,8 +86,7 @@ pub fn evaluate_inr_profitability(
         acquisition_cost_inr * (dex_fee_bps as f64 / 10_000.0)
     };
 
-    let flash_loan_fee_inr =
-        acquisition_cost_inr * (flash_loan_fee_bps as f64 / 10_000.0);
+    let flash_loan_fee_inr = wei_to_eth(flash_loan_fee_wei) * eth_inr_rate;
     let gas_cost_inr = wei_to_eth(gas_cost_wei) * eth_inr_rate;
 
     let gross_gain_inr = output_value_inr - acquisition_cost_inr;
@@ -84,6 +118,29 @@ pub fn evaluate_inr_profitability(
         tds_1_pct_inr,
         meets_target,
     }
+}
+
+pub fn evaluate_inr_profitability(
+    loan_amount_wei: u128,
+    final_amount_wei: u128,
+    flash_loan_fee_bps: u128,
+    dex_fees_included_in_quote: bool,
+    dex_fee_bps: u128,
+    gas_cost_wei: u128,
+    eth_inr_rate: f64,
+    min_net_profit_inr: f64,
+) -> InrTaxEvaluation {
+    let flash_loan_fee_wei = (loan_amount_wei.saturating_mul(flash_loan_fee_bps)) / 10_000;
+    evaluate_inr_profitability_exact_fee_wei(
+        loan_amount_wei,
+        final_amount_wei,
+        flash_loan_fee_wei,
+        dex_fees_included_in_quote,
+        dex_fee_bps,
+        gas_cost_wei,
+        eth_inr_rate,
+        min_net_profit_inr,
+    )
 }
 
 #[cfg(test)]
@@ -148,5 +205,119 @@ mod tests {
         assert!(
             (eval.target_gross_spread_inr - ((eval.gas_cost_inr + 85.0) / 0.688)).abs() < 1e-6
         );
+    }
+
+    #[test]
+    fn test_accounting_invariants_single_fee_count_and_executor_replay_parity() {
+        // 10 ETH loan, 5 bps flash fee (0.005 ETH), 0.02 ETH gross swap output surplus (pre-fee)
+        let loan_wei: u128 = 10_000_000_000_000_000_000;
+        let flash_fee_bps: u128 = 5;
+        let expected_fee_wei: u128 = 5_000_000_000_000_000; // 0.005 ETH
+        let pre_fee_final_wei: u128 = loan_wei + 20_000_000_000_000_000; // +0.02 ETH pre-fee
+        let gas_wei: u128 = 100_000_000_000_000; // 0.0001 ETH
+        let eth_inr = 200_000.0;
+
+        // 1. Simulator path (bps)
+        let sim_eval = evaluate_inr_profitability(
+            loan_wei,
+            pre_fee_final_wei,
+            flash_fee_bps,
+            true,
+            0,
+            gas_wei,
+            eth_inr,
+            1.0,
+        );
+
+        // 2. Solidity ArbitrageExecuted emits post-fee netProfit = assetReceived - loan - feePaid
+        let solidity_net_profit_wei = pre_fee_final_wei - loan_wei - expected_fee_wei;
+        let exec_pre_fee_wei =
+            reconstruct_pre_fee_output_wei(loan_wei, solidity_net_profit_wei, expected_fee_wei);
+        assert_eq!(exec_pre_fee_wei, pre_fee_final_wei);
+        let exec_eval = evaluate_inr_profitability_exact_fee_wei(
+            loan_wei,
+            exec_pre_fee_wei,
+            expected_fee_wei,
+            true,
+            0,
+            gas_wei,
+            eth_inr,
+            1.0,
+        );
+
+        // 3. Replay path (exact fee wei)
+        let replay_eval = evaluate_inr_profitability_exact_fee_wei(
+            loan_wei,
+            pre_fee_final_wei,
+            expected_fee_wei,
+            true,
+            0,
+            gas_wei,
+            eth_inr,
+            1.0,
+        );
+
+        assert_eq!(sim_eval, exec_eval);
+        assert_eq!(exec_eval, replay_eval);
+
+        // Fee counted exactly once: 0.005 ETH * 200,000 = 1,000 INR
+        assert!((sim_eval.flash_loan_fee_inr - 1_000.0).abs() < 1e-9);
+        // Gross = 0.02 ETH * 200,000 = 4,000 INR; Tax = 0.312 * 4,000 = 1,248 INR
+        assert!((sim_eval.gross_gain_inr - 4_000.0).abs() < 1e-9);
+        assert!((sim_eval.tax_liability_inr - 1_248.0).abs() < 1e-9);
+        // Net = 4000 - 1248 - 20 (gas) - 1000 (flash fee) = 1732 INR
+        assert!((sim_eval.true_net_profit_inr - 1_732.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_accounting_edge_cases_rounding_and_tax_separation() {
+        // Negative gross gain -> tax_liability_inr MUST be 0.0 (never negative tax credit)
+        let loss_eval = evaluate_inr_profitability_exact_fee_wei(
+            1_000_000_000_000_000_000,
+            999_000_000_000_000_000,
+            0,
+            true,
+            0,
+            10_000_000_000_000,
+            150_000.0,
+            1.0,
+        );
+        assert!(loss_eval.gross_gain_inr < 0.0);
+        assert_eq!(loss_eval.tax_liability_inr, 0.0);
+        assert!(!loss_eval.meets_target);
+        assert!(loss_eval.true_net_profit_inr < loss_eval.gross_gain_inr);
+
+        // Zero / non-finite ETH/INR rate -> safe fail-closed zero evaluation
+        let bad_rate = evaluate_inr_profitability_exact_fee_wei(
+            1_000_000,
+            2_000_000,
+            0,
+            true,
+            0,
+            100,
+            f64::NAN,
+            1.0,
+        );
+        assert!(!bad_rate.meets_target);
+        assert_eq!(bad_rate.true_net_profit_inr, 0.0);
+        assert_eq!(bad_rate.tax_liability_inr, 0.0);
+
+        // Fractional wei & small sub-paise rounding: tax + net + costs == gross_gain_inr
+        let tiny = evaluate_inr_profitability_exact_fee_wei(
+            5_000_000_000_000_000,
+            5_000_139_735_509_579,
+            123_456_789,
+            false,
+            30,
+            1_750_000_000_000,
+            127_252.12,
+            1.0,
+        );
+        let lhs = tiny.true_net_profit_inr
+            + tiny.tax_liability_inr
+            + tiny.gas_cost_inr
+            + tiny.dex_fees_inr
+            + tiny.flash_loan_fee_inr;
+        assert!((lhs - tiny.gross_gain_inr).abs() < 1e-12);
     }
 }

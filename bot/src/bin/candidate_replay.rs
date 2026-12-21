@@ -6,7 +6,7 @@ use alloy::sol;
 use anyhow::{Context, Result};
 use shared::calldata::{compute_min_onchain_profit_from_pct, encode_execute_arbitrage_multi};
 use shared::config::SystemConfig;
-use shared::tax::evaluate_inr_profitability;
+use shared::tax::evaluate_inr_profitability_exact_fee_wei;
 use shared::types::{FilteredCandidateRecord, SwapLegSpec};
 use std::collections::BTreeSet;
 use std::env;
@@ -15,7 +15,6 @@ use std::str::FromStr;
 
 const REPLAY_ESTIMATED_L2_GAS_UNITS: u128 = 350_000;
 const ORACLE_MAX_STALENESS_SECS: u64 = 3600;
-const BALANCER_PCT_PER_BPS: u128 = 100_000_000_000_000;
 
 sol! {
     #[sol(rpc)]
@@ -393,25 +392,16 @@ fn build_replay_row(
         let r = eth_inr_opt.unwrap();
         let total_gas_wei = l2_gas_wei.unwrap().saturating_add(l1_fee_wei.unwrap());
         let flash_wei = flash_fee_wei.unwrap();
-        let flash_bps_approx = (flash_fee_pct_1e18.unwrap() / U256::from(BALANCER_PCT_PER_BPS))
-            .try_into()
-            .unwrap_or(0_u128);
-        // Use exact flash_wei when evaluating net profit
-        let mut eval = evaluate_inr_profitability(
+        let eval = evaluate_inr_profitability_exact_fee_wei(
             cand.loan_wei,
             cand.expected_final_wei,
-            flash_bps_approx,
+            flash_wei,
             true,
             0,
             total_gas_wei,
             r,
             min_net_profit_inr,
         );
-        // Adjust if fractional flash_wei existed
-        let exact_flash_inr = (flash_wei as f64 / 1e18_f64) * r;
-        let diff_flash = exact_flash_inr - eval.flash_loan_fee_inr;
-        eval.flash_loan_fee_inr = exact_flash_inr;
-        eval.true_net_profit_inr -= diff_flash;
 
         if observed_gas_units.is_none() {
             estimate_notes.push("l2_gas=350k_static_estimate");

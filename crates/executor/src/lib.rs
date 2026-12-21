@@ -9,7 +9,9 @@ use chrono::Utc;
 use shared::calldata::{try_to_sol_leg, IFlashArbExecutor};
 use shared::config::SystemConfig;
 use shared::ledger::VirtualLedger;
-use shared::tax::{evaluate_inr_profitability, wei_to_eth};
+use shared::tax::{
+    evaluate_inr_profitability_exact_fee_wei, reconstruct_pre_fee_output_wei, wei_to_eth,
+};
 use shared::types::SimulatedTrade;
 use std::str::FromStr;
 use tokio::sync::{mpsc, watch};
@@ -154,19 +156,33 @@ pub async fn run_executor(
                         let eff_price = receipt.effective_gas_price;
                         let realized_gas_wei = gas_used.saturating_mul(eff_price).saturating_add(trade.l1_data_fee_wei);
 
-                        // Parse realized netProfit from ArbitrageExecuted event if present
-                        let mut realized_profit_wei = trade.signal.expected_final_wei.saturating_sub(trade.signal.candidate_loan_wei);
+                        // Parse realized netProfit & feePaid from ArbitrageExecuted event if present.
+                        // Note: Solidity's netProfit is already post-fee (assetReceived - amount - feePaid),
+                        // so we reconstruct pre-fee output_wei before evaluating canonical profitability
+                        // to ensure flash_loan_fee is counted exactly once.
+                        let mut final_amount_wei = trade.signal.expected_final_wei;
+                        let mut flash_fee_paid_wei =
+                            (trade.signal.candidate_loan_wei.saturating_mul(cfg.flash_loan_fee_bps)) / 10_000;
                         for log in receipt.inner.logs() {
                             if let Ok(ev) = IFlashArbExecutorEvents::ArbitrageExecuted::decode_log(&log.inner, true) {
-                                realized_profit_wei = ev.netProfit.try_into().unwrap_or(realized_profit_wei);
+                                let post_fee_profit_wei: u128 = ev
+                                    .netProfit
+                                    .try_into()
+                                    .unwrap_or(final_amount_wei.saturating_sub(trade.signal.candidate_loan_wei));
+                                flash_fee_paid_wei = ev.feePaid.try_into().unwrap_or(flash_fee_paid_wei);
+                                final_amount_wei = reconstruct_pre_fee_output_wei(
+                                    trade.signal.candidate_loan_wei,
+                                    post_fee_profit_wei,
+                                    flash_fee_paid_wei,
+                                );
                                 break;
                             }
                         }
 
-                        let realized_eval = evaluate_inr_profitability(
+                        let realized_eval = evaluate_inr_profitability_exact_fee_wei(
                             trade.signal.candidate_loan_wei,
-                            trade.signal.candidate_loan_wei.saturating_add(realized_profit_wei),
-                            cfg.flash_loan_fee_bps,
+                            final_amount_wei,
+                            flash_fee_paid_wei,
                             true,
                             cfg.dex_fee_bps,
                             realized_gas_wei,
@@ -174,9 +190,11 @@ pub async fn run_executor(
                             cfg.min_net_profit_inr,
                         );
                         let mut realized_trade = trade.clone();
+                        realized_trade.signal.expected_final_wei = final_amount_wei;
                         realized_trade.gross_gain_inr = realized_eval.gross_gain_inr;
                         realized_trade.tax_liability_inr = realized_eval.tax_liability_inr;
                         realized_trade.gas_cost_inr = realized_eval.gas_cost_inr;
+                        realized_trade.flash_loan_fee_inr = realized_eval.flash_loan_fee_inr;
                         realized_trade.true_net_profit_inr = realized_eval.true_net_profit_inr;
                         realized_trade.tds_1_pct_inr = realized_eval.tds_1_pct_inr;
 
