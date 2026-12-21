@@ -286,6 +286,9 @@ struct LatencyTelemetryAggregator {
     lifetime_recovery_queue_dropped: u64,
     lifetime_recovery_completed: u64,
     lifetime_recovery_failed: u64,
+    unique_recovery_enqueued_total: u64,
+    unique_recovery_completed_total: u64,
+    unique_recovery_failed_total: u64,
     rpc_errors: u64,
     rpc_429_errors: u64,
     rpc_retries: u64,
@@ -420,7 +423,9 @@ impl LatencyTelemetryAggregator {
                         if !self.recovery_succeeded_blocks.contains(&block_number)
                             && !self.unique_exact_blocks_ok.contains(&block_number)
                         {
-                            Self::insert_bounded_cap(&mut self.recovery_failed_blocks, block_number, cap);
+                            if Self::insert_bounded_cap(&mut self.recovery_failed_blocks, block_number, cap) {
+                                self.unique_recovery_failed_total += 1;
+                            }
                             Self::insert_bounded_cap(&mut self.permanently_unrecovered_blocks, block_number, cap);
                         }
                     }
@@ -435,7 +440,9 @@ impl LatencyTelemetryAggregator {
                 Self::insert_bounded_cap(&mut self.recovery_attempted_blocks, block_number, cap);
                 if succeeded {
                     self.lifetime_recovery_completed += 1;
-                    Self::insert_bounded_cap(&mut self.recovery_succeeded_blocks, block_number, cap);
+                    if Self::insert_bounded_cap(&mut self.recovery_succeeded_blocks, block_number, cap) {
+                        self.unique_recovery_completed_total += 1;
+                    }
                     self.recovery_failed_blocks.remove(&block_number);
                     self.recovery_queue_dropped_blocks.remove(&block_number);
                     self.permanently_unrecovered_blocks.remove(&block_number);
@@ -444,7 +451,9 @@ impl LatencyTelemetryAggregator {
                     if !self.recovery_succeeded_blocks.contains(&block_number)
                         && !self.unique_exact_blocks_ok.contains(&block_number)
                     {
-                        Self::insert_bounded_cap(&mut self.recovery_failed_blocks, block_number, cap);
+                        if Self::insert_bounded_cap(&mut self.recovery_failed_blocks, block_number, cap) {
+                            self.unique_recovery_failed_total += 1;
+                        }
                         Self::insert_bounded_cap(&mut self.permanently_unrecovered_blocks, block_number, cap);
                     }
                 }
@@ -460,7 +469,9 @@ impl LatencyTelemetryAggregator {
             } => {
                 if let Some(blk) = enqueued_block {
                     self.lifetime_recovery_enqueued += 1;
-                    Self::insert_bounded_cap(&mut self.recovery_enqueued_blocks, blk, cap);
+                    if Self::insert_bounded_cap(&mut self.recovery_enqueued_blocks, blk, cap) {
+                        self.unique_recovery_enqueued_total += 1;
+                    }
                 }
                 if let Some(blk) = dropped_block {
                     self.lifetime_recovery_queue_dropped += 1;
@@ -703,8 +714,11 @@ fn persist_telemetry_event_durably(
             scan_mode: ScanMode::ExactBlock,
             ..
         } => {
-            let ctx = if *is_recovery { "recovery_scan" } else { "realtime_scan" };
-            record_op("EXACT_SCANNED", *block_number, ctx, durable_write_errors);
+            if *is_recovery {
+                record_op("RECOVERY_EXACT_SCANNED", *block_number, "recovery_scan", durable_write_errors);
+            } else {
+                record_op("EXACT_SCANNED", *block_number, "realtime_scan", durable_write_errors);
+            }
         }
         PipelineTelemetryEvent::BlockDeliveryIssue {
             kind,
@@ -865,6 +879,7 @@ async fn main() -> Result<()> {
                     permanently_unrecovered_retained = agg.permanently_unrecovered_blocks.len(),
                     durable_observed_blocks = durable_sum.observed_blocks,
                     durable_rt_scanned_blocks = durable_sum.realtime_scanned_blocks,
+                    durable_rec_scanned_blocks = durable_sum.recovery_scanned_blocks,
                     durable_rec_discovered = durable_sum.discovered,
                     durable_rec_enqueued = durable_sum.enqueued,
                     durable_rec_dropped = durable_sum.dropped,
@@ -944,11 +959,12 @@ async fn main() -> Result<()> {
             error!(durable_session_id, durable_write_errors, error = %e, "Failed to mark durable session CLEAN_SHUTDOWN");
         }
         match durable_recovery.reconcile_in_memory(
+            BASE_MAINNET_CHAIN_ID,
             durable_session_id,
-            Some(agg.unique_exact_blocks_ok.len() as u64),
-            Some(agg.recovery_enqueued_blocks.len() as u64),
-            Some(agg.recovery_succeeded_blocks.len() as u64),
-            Some(agg.recovery_failed_blocks.len() as u64),
+            Some(agg.unique_exact_blocks_ok_total),
+            Some(agg.unique_recovery_enqueued_total),
+            Some(agg.unique_recovery_completed_total),
+            Some(agg.unique_recovery_failed_total),
         ) {
             Ok(rec) if !rec.in_sync => {
                 warn!(
@@ -1777,11 +1793,12 @@ mod tests {
             durable.finish_session_clean(sess.session_id).unwrap();
             let rec = durable
                 .reconcile_in_memory(
+                    BASE_MAINNET_CHAIN_ID,
                     sess.session_id,
-                    Some(agg.unique_exact_blocks_ok.len() as u64),
-                    Some(agg.recovery_enqueued_blocks.len() as u64),
-                    Some(agg.recovery_succeeded_blocks.len() as u64),
-                    Some(agg.recovery_failed_blocks.len() as u64),
+                    Some(agg.unique_exact_blocks_ok_total),
+                    Some(agg.unique_recovery_enqueued_total),
+                    Some(agg.unique_recovery_completed_total),
+                    Some(agg.unique_recovery_failed_total),
                 )
                 .unwrap();
             (count, write_errors, durable.summary().unwrap(), durable.event_count().unwrap(), rec)
@@ -1857,6 +1874,85 @@ mod tests {
         assert_eq!(summary.realtime_scanned_blocks, 5);
         assert_eq!(summary.exact_scan_events, 5);
         assert!(rec.in_sync);
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_reconciliation_after_retention_eviction() {
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_reconcile_eviction_test.db");
+        let _ = std::fs::remove_file(&db);
+
+        let durable = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
+        let sess = durable.start_session("test_evict").unwrap();
+
+        let mut agg = LatencyTelemetryAggregator::default();
+        agg.retain_cap_override = Some(3); // Small cap forces eviction after 3 blocks
+        let mut write_errors = 0_u64;
+
+        // Process 10 unique blocks through production durable path + aggregator
+        for blk in 100..110 {
+            let ev_scan = PipelineTelemetryEvent::BlockScanned {
+                block_number: blk,
+                pairs: 4,
+                is_recovery: false,
+                scan_mode: ScanMode::ExactBlock,
+                ws_rx_to_consume_us: Some(10),
+                consume_to_scan_start_us: 1,
+                rpc_quote_us: 100,
+                rate_limit_sleep_us: 0,
+                semaphore_wait_us: 0,
+                leg1_batch_wall_us: 50,
+                leg2_batch_wall_us: 50,
+                total_scan_wall_us: 100,
+                rpc_request_count: 1,
+                rpc_request_start_interval_us: vec![],
+                route_compute_us: 10,
+                prefilter_us: 0,
+                leg1_calls_total: 1,
+                leg1_calls_ok: 1,
+                leg2_calls_raw: 1,
+                leg2_calls_total: 1,
+                leg2_calls_ok: 1,
+                usable_routes: 1,
+                raw_candidates: 0,
+                prefiltered_candidates: 0,
+                best_spread_bps: -1.0,
+            };
+            persist_telemetry_event_durably(&durable, BASE_MAINNET_CHAIN_ID, sess.session_id, &ev_scan, &mut write_errors);
+            agg.record(ev_scan);
+
+            let ev_enq = PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                enqueued_block: Some(blk + 1000),
+                dropped_block: None,
+                queued: 1,
+                in_flight: 0,
+                backlog_total: 1,
+            };
+            persist_telemetry_event_durably(&durable, BASE_MAINNET_CHAIN_ID, sess.session_id, &ev_enq, &mut write_errors);
+            agg.record(ev_enq);
+        }
+
+        // Verify in-memory sets WERE capped at 3 (7 older entries evicted),
+        // while lifetime session totals are 10 and still reconcile cleanly!
+        assert_eq!(agg.unique_exact_blocks_ok.len(), 3);
+        assert_eq!(agg.recovery_enqueued_blocks.len(), 3);
+        assert_eq!(agg.unique_exact_blocks_ok_total, 10);
+        assert_eq!(agg.unique_recovery_enqueued_total, 10);
+        assert_eq!(write_errors, 0);
+
+        let rec = durable
+            .reconcile_in_memory(
+                BASE_MAINNET_CHAIN_ID,
+                sess.session_id,
+                Some(agg.unique_exact_blocks_ok_total),
+                Some(agg.unique_recovery_enqueued_total),
+                Some(agg.unique_recovery_completed_total),
+                Some(agg.unique_recovery_failed_total),
+            )
+            .unwrap();
+        assert!(rec.in_sync, "Expected in_sync after eviction, got: {:?}", rec.discrepancies);
 
         let _ = std::fs::remove_file(&db);
     }

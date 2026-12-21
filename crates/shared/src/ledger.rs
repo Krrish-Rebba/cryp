@@ -681,11 +681,18 @@ mod tests {
             assert!(first);
             assert!(!second);
 
-            // Different chain or different context does not collide
+            // Different chain or different context does not collide and is isolated in recovery_blocks
             let k_arb = canonical_event_key(42161, 100, "EXACT_SCANNED", "realtime_scan");
             assert!(ledger
                 .record_idempotent_transition_for_chain(42161, sess.session_id, &k_arb, 100, "EXACT_SCANNED")
                 .unwrap());
+
+            // Chain-state isolation: block 100 on 8453 vs 42161 have independent recovery_blocks rows & summaries
+            let s_base = ledger.summary_for_chain(8453).unwrap();
+            let s_arb = ledger.summary_for_chain(42161).unwrap();
+            assert_eq!(s_base.observed_blocks, 1);
+            assert_eq!(s_arb.observed_blocks, 1);
+            assert_eq!(ledger.summary().unwrap().observed_blocks, 2);
 
             // Unsupported transition MUST return Err and MUST NOT insert an event row
             let bad_tr = ledger.record_idempotent_transition_for_chain(
@@ -698,37 +705,43 @@ mod tests {
             assert!(bad_tr.is_err());
             assert_eq!(ledger.event_count().unwrap(), 2);
 
-            // Reconciliation matches when session durable unique counts match in-memory counts
+            // Reconciliation matches when session durable unique counts match in-memory counts (chain-filtered!)
             let ok_rec = ledger
-                .reconcile_in_memory(sess.session_id, Some(1), Some(0), Some(0), Some(0))
+                .reconcile_in_memory(8453, sess.session_id, Some(1), Some(0), Some(0), Some(0))
                 .unwrap();
             assert!(ok_rec.in_sync);
             assert!(ok_rec.discrepancies.is_empty());
 
             // Reconciliation detects BOTH directions: durable < in_memory AND durable > in_memory
             let dir_both = ledger
-                .reconcile_in_memory(sess.session_id, Some(5), Some(2), Some(0), Some(0))
+                .reconcile_in_memory(8453, sess.session_id, Some(5), Some(2), Some(0), Some(0))
                 .unwrap();
             assert!(!dir_both.in_sync);
             assert_eq!(dir_both.discrepancies.len(), 2);
 
-            // Add an extra enqueued block so durable > in_memory (1 > 0) is also detected
+            // Add an extra enqueued block on 8453 so durable > in_memory (1 > 0) is also detected
             let k_enq = canonical_event_key(8453, 102, "ENQUEUED", "backlog_enqueue");
             ledger
                 .record_idempotent_transition_for_chain(8453, sess.session_id, &k_enq, 102, "ENQUEUED")
                 .unwrap();
             let dir_gt = ledger
-                .reconcile_in_memory(sess.session_id, Some(1), Some(0), Some(0), Some(0))
+                .reconcile_in_memory(8453, sess.session_id, Some(1), Some(0), Some(0), Some(0))
                 .unwrap();
             assert!(!dir_gt.in_sync);
             assert!(dir_gt.discrepancies[0].contains("> in_memory"));
 
             // Unavailable in-memory counter (None) must be flagged, not treated as 0
             let unavail = ledger
-                .reconcile_in_memory(sess.session_id, None, Some(1), Some(0), Some(0))
+                .reconcile_in_memory(8453, sess.session_id, None, Some(1), Some(0), Some(0))
                 .unwrap();
             assert!(!unavail.in_sync);
             assert!(unavail.discrepancies[0].contains("unavailable"));
+
+            // Chain 42161 summary & reconciliation remain unaffected by 8453's block 102
+            let arb_rec = ledger
+                .reconcile_in_memory(42161, sess.session_id, Some(1), Some(0), Some(0), Some(0))
+                .unwrap();
+            assert!(arb_rec.in_sync);
 
             ledger.finish_session_clean(sess.session_id).unwrap();
         }
@@ -791,6 +804,69 @@ mod tests {
         drop(ledger);
         let _ = std::fs::remove_file(&db);
     }
+
+    #[test]
+    fn test_durable_recovery_scan_semantics_and_i64_bounds() {
+        let dir = std::env::temp_dir();
+        let db = dir.join("cryp_qa_durable_scan_bounds_test.db");
+        let _ = std::fs::remove_file(&db);
+
+        let ledger = DurableRecoveryLedger::new(db.to_str().unwrap()).unwrap();
+        let sess = ledger.start_session("commit_scan").unwrap();
+
+        // 1. Block 200 fails recovery, then is scanned via RECOVERY_EXACT_SCANNED:
+        //    must NOT be marked realtime_scanned and must NOT clear failed state by itself.
+        let k_fail = canonical_event_key(8453, 200, "FAILED", "outcome_fail");
+        ledger
+            .record_idempotent_transition_for_chain(8453, sess.session_id, &k_fail, 200, "FAILED")
+            .unwrap();
+        let k_rec_scan = canonical_event_key(8453, 200, "RECOVERY_EXACT_SCANNED", "recovery_scan");
+        ledger
+            .record_idempotent_transition_for_chain(8453, sess.session_id, &k_rec_scan, 200, "RECOVERY_EXACT_SCANNED")
+            .unwrap();
+
+        let s1 = ledger.summary_for_chain(8453).unwrap();
+        assert_eq!(s1.realtime_scanned_blocks, 0);
+        assert_eq!(s1.recovery_scanned_blocks, 1);
+        assert_eq!(s1.recovery_scan_events, 1);
+        assert_eq!(s1.failed, 1);
+        assert_eq!(s1.permanently_unrecovered, 1);
+
+        // 2. Block 201 fails, then is scanned via realtime EXACT_SCANNED:
+        //    sets realtime_scanned = 1 and clears failed / permanently_unrecovered.
+        let k_fail2 = canonical_event_key(8453, 201, "FAILED", "outcome_fail");
+        ledger
+            .record_idempotent_transition_for_chain(8453, sess.session_id, &k_fail2, 201, "FAILED")
+            .unwrap();
+        let k_rt_scan = canonical_event_key(8453, 201, "EXACT_SCANNED", "realtime_scan");
+        ledger
+            .record_idempotent_transition_for_chain(8453, sess.session_id, &k_rt_scan, 201, "EXACT_SCANNED")
+            .unwrap();
+
+        let s2 = ledger.summary_for_chain(8453).unwrap();
+        assert_eq!(s2.realtime_scanned_blocks, 1);
+        assert_eq!(s2.recovery_scanned_blocks, 1);
+        assert_eq!(s2.failed, 1); // only block 200 remains failed
+        assert_eq!(s2.permanently_unrecovered, 1);
+
+        // 3. u64 > i64::MAX must be rejected cleanly before any DB write
+        let too_big = (i64::MAX as u64) + 1;
+        assert!(ledger
+            .record_idempotent_transition_for_chain(too_big, sess.session_id, "k", 1, "EXACT_SCANNED")
+            .is_err());
+        assert!(ledger
+            .record_idempotent_transition_for_chain(8453, sess.session_id, "k", too_big, "EXACT_SCANNED")
+            .is_err());
+        assert!(ledger.mark_exact_scanned(u64::MAX).is_err());
+        assert!(ledger.summary_for_chain(too_big).is_err());
+
+        drop(ledger);
+        let _ = std::fs::remove_file(&db);
+    }
+}
+
+fn to_sqlite_i64(val: u64, field: &str) -> Result<i64> {
+    i64::try_from(val).map_err(|_| anyhow::anyhow!("{field}={val} exceeds SQLite i64::MAX"))
 }
 
 /// Canonical deterministic event identity key scoped by chain, block, transition, and logical context.
@@ -809,6 +885,8 @@ pub struct SessionStartResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionUniqueSummary {
     pub exact_scanned_blocks: u64,
+    pub realtime_exact_scanned_blocks: u64,
+    pub recovery_exact_scanned_blocks: u64,
     pub enqueued_blocks: u64,
     pub dropped_blocks: u64,
     pub recovered_blocks: u64,
@@ -823,9 +901,10 @@ pub struct DurableReconciliationReport {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DurableRecoverySummary {
-    // Unique-block state totals (each block contributes 0 or 1)
+    // Unique-block state totals (each (chain_id, block_number) contributes 0 or 1)
     pub observed_blocks: u64,
     pub realtime_scanned_blocks: u64,
+    pub recovery_scanned_blocks: u64,
     pub discovered: u64,
     pub enqueued: u64,
     pub dropped: u64,
@@ -840,6 +919,7 @@ pub struct DurableRecoverySummary {
     pub recovery_events: u64,
     pub failure_events: u64,
     pub exact_scan_events: u64,
+    pub recovery_scan_events: u64,
 }
 
 /// Persistent SQLite all-observed-blocks lifecycle ledger tracking both unique block states
@@ -851,55 +931,121 @@ pub struct DurableRecoveryLedger {
 impl DurableRecoveryLedger {
     pub fn new(db_path: &str) -> Result<Self> {
         let conn = Connection::open(db_path)?;
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS recovery_blocks (
-                block_number INTEGER PRIMARY KEY,
-                observed INTEGER NOT NULL DEFAULT 1,
-                realtime_scanned INTEGER NOT NULL DEFAULT 0,
-                discovered INTEGER NOT NULL DEFAULT 0,
-                enqueued INTEGER NOT NULL DEFAULT 0,
-                dropped INTEGER NOT NULL DEFAULT 0,
-                attempted INTEGER NOT NULL DEFAULT 0,
-                recovered INTEGER NOT NULL DEFAULT 0,
-                failed INTEGER NOT NULL DEFAULT 0,
-                permanently_unrecovered INTEGER NOT NULL DEFAULT 0,
-                enqueue_events INTEGER NOT NULL DEFAULT 0,
-                drop_events INTEGER NOT NULL DEFAULT 0,
-                attempt_events INTEGER NOT NULL DEFAULT 0,
-                recovery_events INTEGER NOT NULL DEFAULT 0,
-                failure_events INTEGER NOT NULL DEFAULT 0,
-                exact_scan_events INTEGER NOT NULL DEFAULT 0,
-                updated_at_utc TEXT NOT NULL
-            )",
-            [],
-        )?;
 
-        // Migrate any existing Phase 0.6.10 recovery_blocks table safely
-        let mut existing_cols = std::collections::HashSet::new();
-        {
-            let mut stmt = conn.prepare("PRAGMA table_info(recovery_blocks)")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            for c in rows {
-                existing_cols.insert(c?);
+        let has_blocks_table: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='recovery_blocks'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+
+        if has_blocks_table {
+            // First ensure intermediate columns exist on legacy single-chain table before migrating PK
+            let mut existing_cols = std::collections::HashSet::new();
+            {
+                let mut stmt = conn.prepare("PRAGMA table_info(recovery_blocks)")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                for c in rows {
+                    existing_cols.insert(c?);
+                }
             }
-        }
-        let migrations = [
-            ("observed", "INTEGER NOT NULL DEFAULT 1"),
-            ("realtime_scanned", "INTEGER NOT NULL DEFAULT 0"),
-            ("enqueue_events", "INTEGER NOT NULL DEFAULT 0"),
-            ("drop_events", "INTEGER NOT NULL DEFAULT 0"),
-            ("attempt_events", "INTEGER NOT NULL DEFAULT 0"),
-            ("recovery_events", "INTEGER NOT NULL DEFAULT 0"),
-            ("failure_events", "INTEGER NOT NULL DEFAULT 0"),
-            ("exact_scan_events", "INTEGER NOT NULL DEFAULT 0"),
-        ];
-        for (col, ddl) in migrations {
-            if !existing_cols.contains(col) {
-                conn.execute(
-                    &format!("ALTER TABLE recovery_blocks ADD COLUMN {col} {ddl}"),
-                    [],
+            let pre_migrations = [
+                ("observed", "INTEGER NOT NULL DEFAULT 1"),
+                ("realtime_scanned", "INTEGER NOT NULL DEFAULT 0"),
+                ("recovery_scanned", "INTEGER NOT NULL DEFAULT 0"),
+                ("enqueue_events", "INTEGER NOT NULL DEFAULT 0"),
+                ("drop_events", "INTEGER NOT NULL DEFAULT 0"),
+                ("attempt_events", "INTEGER NOT NULL DEFAULT 0"),
+                ("recovery_events", "INTEGER NOT NULL DEFAULT 0"),
+                ("failure_events", "INTEGER NOT NULL DEFAULT 0"),
+                ("exact_scan_events", "INTEGER NOT NULL DEFAULT 0"),
+                ("recovery_scan_events", "INTEGER NOT NULL DEFAULT 0"),
+            ];
+            for (col, ddl) in pre_migrations {
+                if !existing_cols.contains(col) {
+                    conn.execute(
+                        &format!("ALTER TABLE recovery_blocks ADD COLUMN {col} {ddl}"),
+                        [],
+                    )?;
+                }
+            }
+
+            // Migrate single-chain recovery_blocks -> composite PRIMARY KEY (chain_id, block_number)
+            // inside one atomic SQLite transaction, assigning legacy rows to Base Mainnet (8453).
+            if !existing_cols.contains("chain_id") {
+                conn.execute_batch(
+                    "BEGIN;
+                     ALTER TABLE recovery_blocks RENAME TO recovery_blocks_legacy;
+                     CREATE TABLE recovery_blocks (
+                         chain_id INTEGER NOT NULL DEFAULT 8453,
+                         block_number INTEGER NOT NULL,
+                         observed INTEGER NOT NULL DEFAULT 1,
+                         realtime_scanned INTEGER NOT NULL DEFAULT 0,
+                         recovery_scanned INTEGER NOT NULL DEFAULT 0,
+                         discovered INTEGER NOT NULL DEFAULT 0,
+                         enqueued INTEGER NOT NULL DEFAULT 0,
+                         dropped INTEGER NOT NULL DEFAULT 0,
+                         attempted INTEGER NOT NULL DEFAULT 0,
+                         recovered INTEGER NOT NULL DEFAULT 0,
+                         failed INTEGER NOT NULL DEFAULT 0,
+                         permanently_unrecovered INTEGER NOT NULL DEFAULT 0,
+                         enqueue_events INTEGER NOT NULL DEFAULT 0,
+                         drop_events INTEGER NOT NULL DEFAULT 0,
+                         attempt_events INTEGER NOT NULL DEFAULT 0,
+                         recovery_events INTEGER NOT NULL DEFAULT 0,
+                         failure_events INTEGER NOT NULL DEFAULT 0,
+                         exact_scan_events INTEGER NOT NULL DEFAULT 0,
+                         recovery_scan_events INTEGER NOT NULL DEFAULT 0,
+                         updated_at_utc TEXT NOT NULL,
+                         PRIMARY KEY (chain_id, block_number)
+                     );
+                     INSERT INTO recovery_blocks (
+                         chain_id, block_number, observed, realtime_scanned, recovery_scanned,
+                         discovered, enqueued, dropped, attempted, recovered, failed,
+                         permanently_unrecovered, enqueue_events, drop_events, attempt_events,
+                         recovery_events, failure_events, exact_scan_events, recovery_scan_events,
+                         updated_at_utc
+                     )
+                     SELECT
+                         8453, block_number, observed, realtime_scanned, recovery_scanned,
+                         discovered, enqueued, dropped, attempted, recovered, failed,
+                         permanently_unrecovered, enqueue_events, drop_events, attempt_events,
+                         recovery_events, failure_events, exact_scan_events, recovery_scan_events,
+                         updated_at_utc
+                     FROM recovery_blocks_legacy;
+                     DROP TABLE recovery_blocks_legacy;
+                     COMMIT;",
                 )?;
             }
+        } else {
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS recovery_blocks (
+                    chain_id INTEGER NOT NULL DEFAULT 8453,
+                    block_number INTEGER NOT NULL,
+                    observed INTEGER NOT NULL DEFAULT 1,
+                    realtime_scanned INTEGER NOT NULL DEFAULT 0,
+                    recovery_scanned INTEGER NOT NULL DEFAULT 0,
+                    discovered INTEGER NOT NULL DEFAULT 0,
+                    enqueued INTEGER NOT NULL DEFAULT 0,
+                    dropped INTEGER NOT NULL DEFAULT 0,
+                    attempted INTEGER NOT NULL DEFAULT 0,
+                    recovered INTEGER NOT NULL DEFAULT 0,
+                    failed INTEGER NOT NULL DEFAULT 0,
+                    permanently_unrecovered INTEGER NOT NULL DEFAULT 0,
+                    enqueue_events INTEGER NOT NULL DEFAULT 0,
+                    drop_events INTEGER NOT NULL DEFAULT 0,
+                    attempt_events INTEGER NOT NULL DEFAULT 0,
+                    recovery_events INTEGER NOT NULL DEFAULT 0,
+                    failure_events INTEGER NOT NULL DEFAULT 0,
+                    exact_scan_events INTEGER NOT NULL DEFAULT 0,
+                    recovery_scan_events INTEGER NOT NULL DEFAULT 0,
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (chain_id, block_number)
+                )",
+                [],
+            )?;
         }
 
         conn.execute(
@@ -1031,9 +1177,18 @@ impl DurableRecoveryLedger {
         block_number: u64,
         transition: &str,
     ) -> Result<bool> {
+        let chain_i64 = to_sqlite_i64(chain_id, "chain_id")?;
+        let blk_i64 = to_sqlite_i64(block_number, "block_number")?;
         if !matches!(
             transition,
-            "EXACT_SCANNED" | "ENQUEUED" | "DROPPED" | "ATTEMPTED" | "RECOVERED" | "FAILED" | "GAP_UNRECOVERED"
+            "EXACT_SCANNED"
+                | "RECOVERY_EXACT_SCANNED"
+                | "ENQUEUED"
+                | "DROPPED"
+                | "ATTEMPTED"
+                | "RECOVERED"
+                | "FAILED"
+                | "GAP_UNRECOVERED"
         ) {
             return Err(anyhow::anyhow!("Unsupported recovery transition: {transition}"));
         }
@@ -1043,13 +1198,13 @@ impl DurableRecoveryLedger {
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO recovery_events (chain_id, session_id, event_key, block_number, transition, created_at_utc)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![chain_id as i64, session_id, event_key, block_number as i64, transition, now],
+            params![chain_i64, session_id, event_key, blk_i64, transition, now],
         )?;
         if inserted == 0 {
             tx.commit()?;
             return Ok(false);
         }
-        Self::apply_transition_on_conn(&tx, block_number, transition)?;
+        Self::apply_transition_on_conn(&tx, chain_id, block_number, transition)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1065,19 +1220,27 @@ impl DurableRecoveryLedger {
         self.record_idempotent_transition_for_chain(8453, session_id, event_key, block_number, transition)
     }
 
-    /// Returns session-scoped unique-block counts from `recovery_events` for apples-to-apples
-    /// reconciliation against per-session in-memory `LatencyTelemetryAggregator` unique-block sets.
-    pub fn session_unique_summary(&self, session_id: i64) -> Result<SessionUniqueSummary> {
+    /// Returns chain- and session-scoped unique-block counts from `recovery_events` for apples-to-apples
+    /// reconciliation against per-session in-memory `LatencyTelemetryAggregator` lifetime unique counters.
+    pub fn session_unique_summary(&self, chain_id: u64, session_id: i64) -> Result<SessionUniqueSummary> {
+        let chain_i64 = to_sqlite_i64(chain_id, "chain_id")?;
         let count_for = |tr: &str| -> Result<u64> {
             let v: i64 = self.conn.query_row(
-                "SELECT COUNT(DISTINCT block_number) FROM recovery_events WHERE session_id = ?1 AND transition = ?2",
-                params![session_id, tr],
+                "SELECT COUNT(DISTINCT block_number) FROM recovery_events WHERE chain_id = ?1 AND session_id = ?2 AND transition = ?3",
+                params![chain_i64, session_id, tr],
                 |r| r.get(0),
             )?;
             Ok(v as u64)
         };
+        let exact_total: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT block_number) FROM recovery_events WHERE chain_id = ?1 AND session_id = ?2 AND transition IN ('EXACT_SCANNED', 'RECOVERY_EXACT_SCANNED')",
+            params![chain_i64, session_id],
+            |r| r.get(0),
+        )?;
         Ok(SessionUniqueSummary {
-            exact_scanned_blocks: count_for("EXACT_SCANNED")?,
+            exact_scanned_blocks: exact_total as u64,
+            realtime_exact_scanned_blocks: count_for("EXACT_SCANNED")?,
+            recovery_exact_scanned_blocks: count_for("RECOVERY_EXACT_SCANNED")?,
             enqueued_blocks: count_for("ENQUEUED")?,
             dropped_blocks: count_for("DROPPED")?,
             recovered_blocks: count_for("RECOVERED")?,
@@ -1085,18 +1248,20 @@ impl DurableRecoveryLedger {
         })
     }
 
-    /// Reconciles session-scoped durable unique-block counts against per-session in-memory unique-block counts
-    /// in BOTH directions (`durable < in_memory` and `durable > in_memory`). Unavailable (`None`) in-memory
-    /// counters are explicitly flagged rather than treated as zero. Never overwrites durable data.
+    /// Reconciles chain- and session-scoped durable unique-block counts against per-session in-memory
+    /// lifetime unique-block counters in BOTH directions (`durable < in_memory` and `durable > in_memory`).
+    /// Unavailable (`None`) in-memory counters are explicitly flagged rather than treated as zero.
+    /// Never overwrites durable data.
     pub fn reconcile_in_memory(
         &self,
+        chain_id: u64,
         session_id: i64,
         in_memory_exact_unique: Option<u64>,
         in_memory_enqueued_unique: Option<u64>,
         in_memory_recovered_unique: Option<u64>,
         in_memory_failed_unique: Option<u64>,
     ) -> Result<DurableReconciliationReport> {
-        let dur = self.session_unique_summary(session_id)?;
+        let dur = self.session_unique_summary(chain_id, session_id)?;
         let mut discrepancies = Vec::new();
         let mut check_pair = |name: &str, durable_val: u64, in_mem_opt: Option<u64>| match in_mem_opt {
             None => discrepancies.push(format!(
@@ -1121,55 +1286,61 @@ impl DurableRecoveryLedger {
         })
     }
 
-    fn apply_transition_on_conn(conn: &Connection, block_number: u64, transition: &str) -> Result<()> {
+    fn apply_transition_on_conn(
+        conn: &Connection,
+        chain_id: u64,
+        block_number: u64,
+        transition: &str,
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let blk = block_number as i64;
+        let ch = to_sqlite_i64(chain_id, "chain_id")?;
+        let blk = to_sqlite_i64(block_number, "block_number")?;
         match transition {
             "ENQUEUED" => {
                 conn.execute(
-                    "INSERT INTO recovery_blocks (block_number, observed, discovered, enqueued, enqueue_events, updated_at_utc)
-                     VALUES (?1, 1, 1, 1, 1, ?2)
-                     ON CONFLICT(block_number) DO UPDATE SET
+                    "INSERT INTO recovery_blocks (chain_id, block_number, observed, discovered, enqueued, enqueue_events, updated_at_utc)
+                     VALUES (?1, ?2, 1, 1, 1, 1, ?3)
+                     ON CONFLICT(chain_id, block_number) DO UPDATE SET
                         observed = 1,
                         discovered = 1,
                         enqueued = 1,
                         enqueue_events = recovery_blocks.enqueue_events + 1,
                         updated_at_utc = excluded.updated_at_utc",
-                    params![blk, now],
+                    params![ch, blk, now],
                 )?;
             }
             "DROPPED" => {
                 conn.execute(
-                    "INSERT INTO recovery_blocks (block_number, observed, discovered, dropped, permanently_unrecovered, drop_events, updated_at_utc)
-                     VALUES (?1, 1, 1, 1, 1, 1, ?2)
-                     ON CONFLICT(block_number) DO UPDATE SET
+                    "INSERT INTO recovery_blocks (chain_id, block_number, observed, discovered, dropped, permanently_unrecovered, drop_events, updated_at_utc)
+                     VALUES (?1, ?2, 1, 1, 1, 1, 1, ?3)
+                     ON CONFLICT(chain_id, block_number) DO UPDATE SET
                         observed = 1,
                         discovered = 1,
                         dropped = 1,
                         drop_events = recovery_blocks.drop_events + 1,
                         permanently_unrecovered = CASE WHEN recovery_blocks.recovered = 1 OR recovery_blocks.realtime_scanned = 1 THEN 0 ELSE 1 END,
                         updated_at_utc = excluded.updated_at_utc",
-                    params![blk, now],
+                    params![ch, blk, now],
                 )?;
             }
             "ATTEMPTED" => {
                 conn.execute(
-                    "INSERT INTO recovery_blocks (block_number, observed, discovered, attempted, attempt_events, updated_at_utc)
-                     VALUES (?1, 1, 1, 1, 1, ?2)
-                     ON CONFLICT(block_number) DO UPDATE SET
+                    "INSERT INTO recovery_blocks (chain_id, block_number, observed, discovered, attempted, attempt_events, updated_at_utc)
+                     VALUES (?1, ?2, 1, 1, 1, 1, ?3)
+                     ON CONFLICT(chain_id, block_number) DO UPDATE SET
                         observed = 1,
                         discovered = 1,
                         attempted = 1,
                         attempt_events = recovery_blocks.attempt_events + 1,
                         updated_at_utc = excluded.updated_at_utc",
-                    params![blk, now],
+                    params![ch, blk, now],
                 )?;
             }
             "RECOVERED" => {
                 conn.execute(
-                    "INSERT INTO recovery_blocks (block_number, observed, discovered, attempted, recovered, failed, permanently_unrecovered, recovery_events, updated_at_utc)
-                     VALUES (?1, 1, 1, 1, 1, 0, 0, 1, ?2)
-                     ON CONFLICT(block_number) DO UPDATE SET
+                    "INSERT INTO recovery_blocks (chain_id, block_number, observed, discovered, attempted, recovered, failed, permanently_unrecovered, recovery_events, updated_at_utc)
+                     VALUES (?1, ?2, 1, 1, 1, 1, 0, 0, 1, ?3)
+                     ON CONFLICT(chain_id, block_number) DO UPDATE SET
                         observed = 1,
                         discovered = 1,
                         attempted = 1,
@@ -1178,14 +1349,14 @@ impl DurableRecoveryLedger {
                         permanently_unrecovered = 0,
                         recovery_events = recovery_blocks.recovery_events + 1,
                         updated_at_utc = excluded.updated_at_utc",
-                    params![blk, now],
+                    params![ch, blk, now],
                 )?;
             }
             "FAILED" => {
                 conn.execute(
-                    "INSERT INTO recovery_blocks (block_number, observed, discovered, attempted, failed, permanently_unrecovered, failure_events, updated_at_utc)
-                     VALUES (?1, 1, 1, 1, 1, 1, 1, ?2)
-                     ON CONFLICT(block_number) DO UPDATE SET
+                    "INSERT INTO recovery_blocks (chain_id, block_number, observed, discovered, attempted, failed, permanently_unrecovered, failure_events, updated_at_utc)
+                     VALUES (?1, ?2, 1, 1, 1, 1, 1, 1, ?3)
+                     ON CONFLICT(chain_id, block_number) DO UPDATE SET
                         observed = 1,
                         discovered = 1,
                         attempted = 1,
@@ -1193,33 +1364,47 @@ impl DurableRecoveryLedger {
                         failed = CASE WHEN recovery_blocks.recovered = 1 OR recovery_blocks.realtime_scanned = 1 THEN 0 ELSE 1 END,
                         permanently_unrecovered = CASE WHEN recovery_blocks.recovered = 1 OR recovery_blocks.realtime_scanned = 1 THEN 0 ELSE 1 END,
                         updated_at_utc = excluded.updated_at_utc",
-                    params![blk, now],
+                    params![ch, blk, now],
                 )?;
             }
             "GAP_UNRECOVERED" => {
                 conn.execute(
-                    "INSERT INTO recovery_blocks (block_number, observed, discovered, permanently_unrecovered, updated_at_utc)
-                     VALUES (?1, 1, 1, 1, ?2)
-                     ON CONFLICT(block_number) DO UPDATE SET
+                    "INSERT INTO recovery_blocks (chain_id, block_number, observed, discovered, permanently_unrecovered, updated_at_utc)
+                     VALUES (?1, ?2, 1, 1, 1, ?3)
+                     ON CONFLICT(chain_id, block_number) DO UPDATE SET
                         observed = 1,
                         discovered = 1,
                         permanently_unrecovered = CASE WHEN recovery_blocks.recovered = 1 OR recovery_blocks.realtime_scanned = 1 THEN 0 ELSE 1 END,
                         updated_at_utc = excluded.updated_at_utc",
-                    params![blk, now],
+                    params![ch, blk, now],
                 )?;
             }
             "EXACT_SCANNED" => {
                 conn.execute(
-                    "INSERT INTO recovery_blocks (block_number, observed, realtime_scanned, failed, permanently_unrecovered, exact_scan_events, updated_at_utc)
-                     VALUES (?1, 1, 1, 0, 0, 1, ?2)
-                     ON CONFLICT(block_number) DO UPDATE SET
+                    "INSERT INTO recovery_blocks (chain_id, block_number, observed, realtime_scanned, failed, permanently_unrecovered, exact_scan_events, updated_at_utc)
+                     VALUES (?1, ?2, 1, 1, 0, 0, 1, ?3)
+                     ON CONFLICT(chain_id, block_number) DO UPDATE SET
                         observed = 1,
                         realtime_scanned = 1,
                         failed = 0,
                         permanently_unrecovered = 0,
                         exact_scan_events = recovery_blocks.exact_scan_events + 1,
                         updated_at_utc = excluded.updated_at_utc",
-                    params![blk, now],
+                    params![ch, blk, now],
+                )?;
+            }
+            "RECOVERY_EXACT_SCANNED" => {
+                // Recovery scan is tracked distinctly from realtime_scanned and does NOT clear failed state
+                // by itself (RECOVERED via RecoveryOutcome is responsible for clearing failed state).
+                conn.execute(
+                    "INSERT INTO recovery_blocks (chain_id, block_number, observed, recovery_scanned, recovery_scan_events, updated_at_utc)
+                     VALUES (?1, ?2, 1, 1, 1, ?3)
+                     ON CONFLICT(chain_id, block_number) DO UPDATE SET
+                        observed = 1,
+                        recovery_scanned = 1,
+                        recovery_scan_events = recovery_blocks.recovery_scan_events + 1,
+                        updated_at_utc = excluded.updated_at_utc",
+                    params![ch, blk, now],
                 )?;
             }
             other => return Err(anyhow::anyhow!("Unsupported recovery transition: {other}")),
@@ -1228,38 +1413,40 @@ impl DurableRecoveryLedger {
     }
 
     pub fn mark_enqueued(&self, block_number: u64) -> Result<()> {
-        Self::apply_transition_on_conn(&self.conn, block_number, "ENQUEUED")
+        Self::apply_transition_on_conn(&self.conn, 8453, block_number, "ENQUEUED")
     }
 
     pub fn mark_dropped(&self, block_number: u64) -> Result<()> {
-        Self::apply_transition_on_conn(&self.conn, block_number, "DROPPED")
+        Self::apply_transition_on_conn(&self.conn, 8453, block_number, "DROPPED")
     }
 
     pub fn mark_attempted(&self, block_number: u64) -> Result<()> {
-        Self::apply_transition_on_conn(&self.conn, block_number, "ATTEMPTED")
+        Self::apply_transition_on_conn(&self.conn, 8453, block_number, "ATTEMPTED")
     }
 
     pub fn mark_recovered(&self, block_number: u64) -> Result<()> {
-        Self::apply_transition_on_conn(&self.conn, block_number, "RECOVERED")
+        Self::apply_transition_on_conn(&self.conn, 8453, block_number, "RECOVERED")
     }
 
     pub fn mark_failed(&self, block_number: u64) -> Result<()> {
-        Self::apply_transition_on_conn(&self.conn, block_number, "FAILED")
+        Self::apply_transition_on_conn(&self.conn, 8453, block_number, "FAILED")
     }
 
     pub fn mark_gap_unrecovered(&self, block_number: u64) -> Result<()> {
-        Self::apply_transition_on_conn(&self.conn, block_number, "GAP_UNRECOVERED")
+        Self::apply_transition_on_conn(&self.conn, 8453, block_number, "GAP_UNRECOVERED")
     }
 
     pub fn mark_exact_scanned(&self, block_number: u64) -> Result<()> {
-        Self::apply_transition_on_conn(&self.conn, block_number, "EXACT_SCANNED")
+        Self::apply_transition_on_conn(&self.conn, 8453, block_number, "EXACT_SCANNED")
     }
 
-    pub fn summary(&self) -> Result<DurableRecoverySummary> {
+    pub fn summary_for_chain(&self, chain_id: u64) -> Result<DurableRecoverySummary> {
+        let ch = to_sqlite_i64(chain_id, "chain_id")?;
         let s = self.conn.query_row(
             "SELECT
                 COALESCE(SUM(observed), 0),
                 COALESCE(SUM(realtime_scanned), 0),
+                COALESCE(SUM(recovery_scanned), 0),
                 COALESCE(SUM(discovered), 0),
                 COALESCE(SUM(enqueued), 0),
                 COALESCE(SUM(dropped), 0),
@@ -1272,26 +1459,77 @@ impl DurableRecoveryLedger {
                 COALESCE(SUM(attempt_events), 0),
                 COALESCE(SUM(recovery_events), 0),
                 COALESCE(SUM(failure_events), 0),
-                COALESCE(SUM(exact_scan_events), 0)
+                COALESCE(SUM(exact_scan_events), 0),
+                COALESCE(SUM(recovery_scan_events), 0)
+             FROM recovery_blocks
+             WHERE chain_id = ?1",
+            params![ch],
+            |r| {
+                Ok(DurableRecoverySummary {
+                    observed_blocks: r.get::<_, i64>(0)? as u64,
+                    realtime_scanned_blocks: r.get::<_, i64>(1)? as u64,
+                    recovery_scanned_blocks: r.get::<_, i64>(2)? as u64,
+                    discovered: r.get::<_, i64>(3)? as u64,
+                    enqueued: r.get::<_, i64>(4)? as u64,
+                    dropped: r.get::<_, i64>(5)? as u64,
+                    attempted: r.get::<_, i64>(6)? as u64,
+                    recovered: r.get::<_, i64>(7)? as u64,
+                    failed: r.get::<_, i64>(8)? as u64,
+                    permanently_unrecovered: r.get::<_, i64>(9)? as u64,
+                    enqueue_events: r.get::<_, i64>(10)? as u64,
+                    drop_events: r.get::<_, i64>(11)? as u64,
+                    attempt_events: r.get::<_, i64>(12)? as u64,
+                    recovery_events: r.get::<_, i64>(13)? as u64,
+                    failure_events: r.get::<_, i64>(14)? as u64,
+                    exact_scan_events: r.get::<_, i64>(15)? as u64,
+                    recovery_scan_events: r.get::<_, i64>(16)? as u64,
+                })
+            },
+        )?;
+        Ok(s)
+    }
+
+    pub fn summary(&self) -> Result<DurableRecoverySummary> {
+        let s = self.conn.query_row(
+            "SELECT
+                COALESCE(SUM(observed), 0),
+                COALESCE(SUM(realtime_scanned), 0),
+                COALESCE(SUM(recovery_scanned), 0),
+                COALESCE(SUM(discovered), 0),
+                COALESCE(SUM(enqueued), 0),
+                COALESCE(SUM(dropped), 0),
+                COALESCE(SUM(attempted), 0),
+                COALESCE(SUM(recovered), 0),
+                COALESCE(SUM(failed), 0),
+                COALESCE(SUM(permanently_unrecovered), 0),
+                COALESCE(SUM(enqueue_events), 0),
+                COALESCE(SUM(drop_events), 0),
+                COALESCE(SUM(attempt_events), 0),
+                COALESCE(SUM(recovery_events), 0),
+                COALESCE(SUM(failure_events), 0),
+                COALESCE(SUM(exact_scan_events), 0),
+                COALESCE(SUM(recovery_scan_events), 0)
              FROM recovery_blocks",
             [],
             |r| {
                 Ok(DurableRecoverySummary {
                     observed_blocks: r.get::<_, i64>(0)? as u64,
                     realtime_scanned_blocks: r.get::<_, i64>(1)? as u64,
-                    discovered: r.get::<_, i64>(2)? as u64,
-                    enqueued: r.get::<_, i64>(3)? as u64,
-                    dropped: r.get::<_, i64>(4)? as u64,
-                    attempted: r.get::<_, i64>(5)? as u64,
-                    recovered: r.get::<_, i64>(6)? as u64,
-                    failed: r.get::<_, i64>(7)? as u64,
-                    permanently_unrecovered: r.get::<_, i64>(8)? as u64,
-                    enqueue_events: r.get::<_, i64>(9)? as u64,
-                    drop_events: r.get::<_, i64>(10)? as u64,
-                    attempt_events: r.get::<_, i64>(11)? as u64,
-                    recovery_events: r.get::<_, i64>(12)? as u64,
-                    failure_events: r.get::<_, i64>(13)? as u64,
-                    exact_scan_events: r.get::<_, i64>(14)? as u64,
+                    recovery_scanned_blocks: r.get::<_, i64>(2)? as u64,
+                    discovered: r.get::<_, i64>(3)? as u64,
+                    enqueued: r.get::<_, i64>(4)? as u64,
+                    dropped: r.get::<_, i64>(5)? as u64,
+                    attempted: r.get::<_, i64>(6)? as u64,
+                    recovered: r.get::<_, i64>(7)? as u64,
+                    failed: r.get::<_, i64>(8)? as u64,
+                    permanently_unrecovered: r.get::<_, i64>(9)? as u64,
+                    enqueue_events: r.get::<_, i64>(10)? as u64,
+                    drop_events: r.get::<_, i64>(11)? as u64,
+                    attempt_events: r.get::<_, i64>(12)? as u64,
+                    recovery_events: r.get::<_, i64>(13)? as u64,
+                    failure_events: r.get::<_, i64>(14)? as u64,
+                    exact_scan_events: r.get::<_, i64>(15)? as u64,
+                    recovery_scan_events: r.get::<_, i64>(16)? as u64,
                 })
             },
         )?;
