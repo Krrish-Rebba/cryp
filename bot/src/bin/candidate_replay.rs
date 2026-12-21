@@ -217,8 +217,17 @@ async fn main() -> Result<()> {
         .map(|w| w[1].clone())
         .context("Usage: candidate_replay --log <shadow_log_path>")?;
 
-    let content = fs::read_to_string(&log_path)
+    let raw_bytes = fs::read(&log_path)
         .with_context(|| format!("Failed to read log file: {log_path}"))?;
+    let content = if raw_bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = raw_bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(&raw_bytes).into_owned()
+    };
     let candidates = parse_candidates_from_log(&content);
     println!("Parsed {} unique candidates from {}", candidates.len(), log_path);
     if candidates.is_empty() {
