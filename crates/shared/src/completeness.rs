@@ -500,6 +500,70 @@ impl DataCompletenessStore {
         }
     }
 
+    /// Loads the most recent live-stream checkpoint (`range_end = OPEN_ENDED_RANGE_END`) for
+    /// `(chain_id, dataset_kind)`. Propagates SQLite read errors and corrupt `CheckpointStatus` values.
+    pub fn latest_live_stream_checkpoint(
+        &self,
+        chain_id: u64,
+        dataset_kind: &str,
+    ) -> Result<Option<(u64, u64, Option<u64>)>> {
+        let ch = to_i64(chain_id, "chain_id")?;
+        let re = to_i64(OPEN_ENDED_RANGE_END, "range_end")?;
+        let row: Option<(i64, Option<i64>, String)> = self
+            .conn
+            .query_row(
+                "SELECT range_start, last_completed_block, status
+                 FROM acquisition_checkpoints
+                 WHERE chain_id = ?1 AND dataset_kind = ?2 AND range_end = ?3
+                 ORDER BY range_start DESC
+                 LIMIT 1",
+                params![ch, dataset_kind, re],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        match row {
+            None => Ok(None),
+            Some((rs, last_opt, raw_status)) => {
+                let _ = CheckpointStatus::parse(&raw_status)?;
+                let range_start = u64::try_from(rs)
+                    .map_err(|_| anyhow!("Corrupt negative range_start={rs} in acquisition_checkpoints"))?;
+                let last_blk = last_opt
+                    .map(|v| {
+                        u64::try_from(v).map_err(|_| {
+                            anyhow!("Corrupt negative last_completed_block={v} in acquisition_checkpoints")
+                        })
+                    })
+                    .transpose()?;
+                Ok(Some((range_start, OPEN_ENDED_RANGE_END, last_blk)))
+            }
+        }
+    }
+
+    /// Persists the initial live-stream baseline `(baseline_block, OPEN_ENDED_RANGE_END)` when no
+    /// prior live checkpoint exists, or returns the existing `(range_start, last_completed_block)`.
+    /// Never claims coverage before `baseline_block`.
+    pub fn initialize_live_baseline(
+        &self,
+        chain_id: u64,
+        dataset_kind: &str,
+        baseline_block: u64,
+    ) -> Result<(u64, Option<u64>)> {
+        if let Some((rs, _, last)) = self.latest_live_stream_checkpoint(chain_id, dataset_kind)? {
+            return Ok((rs, last));
+        }
+        let ch = to_i64(chain_id, "chain_id")?;
+        let rs = to_i64(baseline_block, "baseline_block")?;
+        let re = to_i64(OPEN_ENDED_RANGE_END, "range_end")?;
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO acquisition_checkpoints (chain_id, dataset_kind, range_start, range_end, last_completed_block, status, updated_at_utc)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
+            params![ch, dataset_kind, rs, re, CheckpointStatus::InProgress.as_str(), now],
+        )?;
+        Ok((baseline_block, None))
+    }
+
     /// Records a completed block in `checkpoint_completed_blocks` and advances `last_completed_block`
     /// **strictly contiguously** from `range_start` inside one SQLite transaction.
     /// Out-of-order completions never skip earlier uncompleted blocks.
@@ -607,6 +671,12 @@ impl DataCompletenessStore {
             .query_row("SELECT COUNT(*) FROM completeness_reports", [], |r| r.get(0))?;
         Ok(cnt as u64)
     }
+
+    #[doc(hidden)]
+    pub fn drop_completed_blocks_table_for_test(&self) -> Result<()> {
+        self.conn.execute_batch("DROP TABLE checkpoint_completed_blocks;")?;
+        Ok(())
+    }
 }
 
 fn row_last_block_i64(
@@ -657,6 +727,71 @@ struct CheckpointCmd {
     range_start: u64,
     range_end: u64,
     block_number: u64,
+}
+
+/// Cloneable, lossless handle for enqueuing completed blocks to `CheckpointPersistenceWorker`
+/// directly from acquisition paths without routing through lossy telemetry.
+#[derive(Clone)]
+pub struct CheckpointPersistenceHandle {
+    tx: mpsc::SyncSender<CheckpointCmd>,
+    persisted_blocks: Arc<AtomicU64>,
+    queue_full_events: Arc<AtomicU64>,
+    write_errors: Arc<AtomicU64>,
+    last_contiguous: Arc<Mutex<Option<u64>>>,
+}
+
+impl CheckpointPersistenceHandle {
+    /// Enqueues a completed block for durable checkpoint persistence.
+    /// When the bounded queue is full, increments `queue_full_events` and applies blocking
+    /// backpressure so updates are never silently lost. Fails fast if prior SQLite writes failed.
+    pub fn enqueue_block_completed(
+        &self,
+        chain_id: u64,
+        dataset_kind: &str,
+        range_start: u64,
+        range_end: u64,
+        block_number: u64,
+    ) -> Result<()> {
+        let prior_errs = self.write_errors.load(Ordering::Relaxed);
+        if prior_errs > 0 {
+            bail!("Checkpoint persistence worker recorded {prior_errs} prior SQLite write failure(s)");
+        }
+        let cmd = CheckpointCmd {
+            chain_id,
+            dataset_kind: dataset_kind.to_string(),
+            range_start,
+            range_end,
+            block_number,
+        };
+        match self.tx.try_send(cmd) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(cmd)) => {
+                let qf = self.queue_full_events.fetch_add(1, Ordering::Relaxed) + 1;
+                warn!(
+                    block_number = cmd.block_number,
+                    queue_full_events = qf,
+                    "Checkpoint persistence queue saturated; applying backpressure to avoid silent loss"
+                );
+                self.tx.send(cmd).map_err(|_| {
+                    self.write_errors.fetch_add(1, Ordering::Relaxed);
+                    anyhow!("Checkpoint persistence worker channel disconnected while draining backpressure")
+                })
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.write_errors.fetch_add(1, Ordering::Relaxed);
+                bail!("Checkpoint persistence worker channel disconnected");
+            }
+        }
+    }
+
+    pub fn stats(&self) -> CheckpointWorkerStats {
+        CheckpointWorkerStats {
+            persisted_blocks: self.persisted_blocks.load(Ordering::Relaxed),
+            queue_full_events: self.queue_full_events.load(Ordering::Relaxed),
+            write_errors: self.write_errors.load(Ordering::Relaxed),
+            last_contiguous_block: self.last_contiguous.lock().ok().and_then(|g| *g),
+        }
+    }
 }
 
 /// Bounded background persistence worker for durable contiguous acquisition checkpoints.
@@ -734,6 +869,21 @@ impl CheckpointPersistenceWorker {
             write_errors,
             last_contiguous,
             last_error,
+        })
+    }
+
+    /// Returns a cloneable handle for acquisition producers. Note: all `CheckpointPersistenceHandle`
+    /// clones must be dropped before `shutdown_and_drain()` can finish draining.
+    pub fn handle(&self) -> Result<CheckpointPersistenceHandle> {
+        let Some(tx) = &self.tx else {
+            bail!("CheckpointPersistenceWorker already shut down");
+        };
+        Ok(CheckpointPersistenceHandle {
+            tx: tx.clone(),
+            persisted_blocks: Arc::clone(&self.persisted_blocks),
+            queue_full_events: Arc::clone(&self.queue_full_events),
+            write_errors: Arc::clone(&self.write_errors),
+            last_contiguous: Arc::clone(&self.last_contiguous),
         })
     }
 

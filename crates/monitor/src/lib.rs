@@ -10,7 +10,8 @@ use alloy::transports::Transport;
 use anyhow::{Context, Result};
 use futures::future::join_all;
 use shared::completeness::{
-    classify_data_failure, CheckpointPersistenceWorker, DataCompletenessStore, DataFailureKind,
+    classify_data_failure, CheckpointPersistenceHandle, CheckpointPersistenceWorker,
+    DataCompletenessStore, DataFailureKind, OPEN_ENDED_RANGE_END,
 };
 use shared::config::{redact_url_credentials, SystemConfig};
 use shared::tax::POST_TAX_RETENTION;
@@ -350,7 +351,17 @@ where
                     break;
                 }
                 Err(e) => {
-                    last_err = Some(format!("{e:#}"));
+                    let raw = format!("{e:#}");
+                    let redacted = redact_url_credentials(&raw);
+                    let kind = classify_data_failure(&redacted);
+                    let summary = truncate_error_summary(&redacted, 240);
+                    emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryRetryAttemptFailed {
+                        block_number: missed,
+                        attempt,
+                        failure_kind: kind,
+                        error_summary: summary,
+                    });
+                    last_err = Some(raw);
                     if attempt <= MAX_RECOVERY_RETRIES {
                         sleep(Duration::from_millis(RECOVERY_RETRY_DELAY_MS * attempt as u64)).await;
                     }
@@ -476,7 +487,7 @@ fn truncate_error_summary(raw: &str, max_chars: usize) -> String {
 /// completed blocks during acquisition, and never advances the contiguous cursor past a failed block.
 pub async fn run_resumable_acquisition_range<F, Fut>(
     db_path: &str,
-    checkpoint_worker: &CheckpointPersistenceWorker,
+    checkpoint_handle: &CheckpointPersistenceHandle,
     chain_id: u64,
     dataset_kind: &str,
     range_start: u64,
@@ -521,7 +532,7 @@ where
         }
         match scan_fn(blk).await {
             Ok(()) => {
-                checkpoint_worker.enqueue_block_completed(
+                checkpoint_handle.enqueue_block_completed(
                     chain_id,
                     dataset_kind,
                     range_start,
@@ -552,6 +563,92 @@ where
     Ok(completed)
 }
 
+/// Initializes or resumes the live-stream checkpoint (`range_end = OPEN_ENDED_RANGE_END`),
+/// establishes an initial baseline if none exists (never claiming coverage before that baseline),
+/// and backfills any blocks missed between the durable cursor and `current_head`.
+/// Returns `(stream_range_start, backfilled_blocks_completed)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_and_backfill_live_stream<F, Fut>(
+    db_path: &str,
+    checkpoint_handle: &CheckpointPersistenceHandle,
+    chain_id: u64,
+    dataset_kind: &str,
+    current_head: u64,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    telemetry: Option<&TelemetrySink>,
+    mut scan_fn: F,
+) -> Result<(u64, u64)>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let (stream_start, resume_from) = {
+        let store = DataCompletenessStore::new(db_path)?;
+        match store.latest_live_stream_checkpoint(chain_id, dataset_kind)? {
+            Some((rs, _, last_opt)) => {
+                let next = last_opt.map(|b| b.saturating_add(1)).unwrap_or(rs);
+                (rs, next)
+            }
+            None => {
+                let (rs, _) = store.initialize_live_baseline(chain_id, dataset_kind, current_head)?;
+                (rs, current_head)
+            }
+        }
+    };
+
+    if current_head < resume_from {
+        return Ok((stream_start, 0));
+    }
+
+    info!(
+        chain_id,
+        dataset_kind,
+        stream_start,
+        resume_from,
+        current_head,
+        "Backfilling live stream from durable contiguous checkpoint to chain head"
+    );
+
+    let mut backfilled = 0_u64;
+    for blk in resume_from..=current_head {
+        if *shutdown_rx.borrow() {
+            warn!(block = blk, "Shutdown requested during live-stream backfill");
+            break;
+        }
+        match scan_fn(blk).await {
+            Ok(()) => {
+                checkpoint_handle.enqueue_block_completed(
+                    chain_id,
+                    dataset_kind,
+                    stream_start,
+                    OPEN_ENDED_RANGE_END,
+                    blk,
+                )?;
+                backfilled += 1;
+            }
+            Err(e) => {
+                let redacted = redact_url_credentials(&format!("{e:#}"));
+                let failure_kind = classify_data_failure(&redacted);
+                let summary = truncate_error_summary(&redacted, 240);
+                error!(
+                    block = blk,
+                    failure_kind = failure_kind.as_str(),
+                    error = %summary,
+                    "Live-stream backfill block scan failed"
+                );
+                emit_telemetry(telemetry, PipelineTelemetryEvent::BlockScanFailed {
+                    block_number: blk,
+                    is_recovery: false,
+                    failure_kind,
+                    error_summary: Some(summary),
+                });
+            }
+        }
+    }
+
+    Ok((stream_start, backfilled))
+}
+
 pub async fn run_monitor(
     cfg: SystemConfig,
     watchlist: Vec<WatchedPair>,
@@ -559,6 +656,7 @@ pub async fn run_monitor(
     mut shutdown_rx: watch::Receiver<bool>,
     latest_block_tx: watch::Sender<u64>,
     telemetry: Option<TelemetrySink>,
+    checkpoint_handle: Option<CheckpointPersistenceHandle>,
 ) -> Result<()> {
     if let (Some(from_blk), Some(to_blk)) = (cfg.acquisition_from_block, cfg.acquisition_to_block) {
         let url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
@@ -568,10 +666,19 @@ pub async fn run_monitor(
             cfg.multicall_pace_ms,
             telemetry.as_ref().map(|t| Arc::clone(&t.1)),
         ));
-        let cp_worker = CheckpointPersistenceWorker::spawn(&cfg.tax_db_path, 256)?;
+        let owned_worker = if checkpoint_handle.is_none() {
+            Some(CheckpointPersistenceWorker::spawn(&cfg.tax_db_path, 256)?)
+        } else {
+            None
+        };
+        let cp_handle = match (&checkpoint_handle, &owned_worker) {
+            (Some(h), _) => h.clone(),
+            (None, Some(w)) => w.handle()?,
+            (None, None) => unreachable!(),
+        };
         let res = run_resumable_acquisition_range(
             &cfg.tax_db_path,
-            &cp_worker,
+            &cp_handle,
             8453,
             &cfg.acquisition_dataset_kind,
             from_blk,
@@ -607,9 +714,14 @@ pub async fn run_monitor(
             },
         )
         .await;
-        let drain_res = cp_worker.shutdown_and_drain();
-        res?;
-        drain_res?;
+        drop(cp_handle);
+        if let Some(w) = owned_worker {
+            let drain_res = w.shutdown_and_drain();
+            res?;
+            drain_res?;
+        } else {
+            res?;
+        }
         return Ok(());
     }
     if let Some(ws_url) = &cfg.ws_url {
@@ -627,6 +739,7 @@ pub async fn run_monitor(
                 &mut shutdown_rx,
                 &latest_block_tx,
                 telemetry.as_ref(),
+                checkpoint_handle.as_ref(),
             )
             .await
             {
@@ -704,6 +817,7 @@ async fn run_ws_monitor(
     shutdown_rx: &mut watch::Receiver<bool>,
     latest_block_tx: &watch::Sender<u64>,
     telemetry: Option<&TelemetrySink>,
+    checkpoint_handle: Option<&CheckpointPersistenceHandle>,
 ) -> Result<()> {
     let provider = ProviderBuilder::new()
         .on_ws(WsConnect::new(ws_url))
@@ -712,6 +826,58 @@ async fn run_ws_monitor(
 
     let http_url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
     let http_provider = ProviderBuilder::new().on_http(http_url);
+
+    let rec_coord = Arc::new(RecoveryCoordinator::new(MAX_SCANNED_RETAIN));
+    let rpc_scheduler = Arc::new(GlobalRpcScheduler::new(
+        cfg.multicall_max_concurrent,
+        cfg.multicall_pace_ms,
+        telemetry.map(|t| Arc::clone(&t.1)),
+    ));
+
+    let live_stream_start: Option<u64> = if let Some(cp_handle) = checkpoint_handle {
+        let head_blk = http_provider
+            .get_block_number()
+            .await
+            .context("Failed to fetch chain head for live checkpoint baseline/backfill")?;
+        let _ = latest_block_tx.send(head_blk);
+        let (stream_start, _) = prepare_and_backfill_live_stream(
+            &cfg.tax_db_path,
+            cp_handle,
+            8453,
+            &cfg.acquisition_dataset_kind,
+            head_blk,
+            shutdown_rx,
+            telemetry,
+            |blk| {
+                let prov = &http_provider;
+                let sig_tx = tx;
+                let sched = &rpc_scheduler;
+                let rc = &rec_coord;
+                async move {
+                    scan_watchlist(
+                        prov,
+                        blk,
+                        Some(BlockId::number(blk)),
+                        None,
+                        false,
+                        ScanMode::ExactBlock,
+                        cfg,
+                        watchlist,
+                        sig_tx,
+                        telemetry,
+                        sched,
+                    )
+                    .await?;
+                    rc.mark_realtime_scanned(blk).await;
+                    Ok(())
+                }
+            },
+        )
+        .await?;
+        Some(stream_start)
+    } else {
+        None
+    };
 
     let mut sub = provider
         .subscribe_blocks()
@@ -722,12 +888,6 @@ async fn run_ws_monitor(
 
     let (blk_tx, mut blk_rx) = mpsc::channel::<BlockHeaderEvent>(BLOCK_HEADER_QUEUE_CAPACITY);
     let (rec_tx, mut rec_rx) = mpsc::channel::<u64>(RECOVERY_QUEUE_CAPACITY);
-    let rec_coord = Arc::new(RecoveryCoordinator::new(MAX_SCANNED_RETAIN));
-    let rpc_scheduler = Arc::new(GlobalRpcScheduler::new(
-        cfg.multicall_max_concurrent,
-        cfg.multicall_pace_ms,
-        telemetry.map(|t| Arc::clone(&t.1)),
-    ));
 
     // Independent bounded historical recovery worker (never blocks the WS real-time loop)
     let rec_http = http_provider.clone();
@@ -737,6 +897,7 @@ async fn run_ws_monitor(
     let rec_telem = telemetry.cloned();
     let rec_coord_worker = Arc::clone(&rec_coord);
     let rec_sched_worker = Arc::clone(&rpc_scheduler);
+    let rec_cp_handle = checkpoint_handle.cloned();
     let mut rec_shutdown = shutdown_rx.clone();
     let rec_handle = tokio::spawn(async move {
         let mut rec_delivery = BlockDeliveryTracker::default();
@@ -779,6 +940,21 @@ async fn run_ws_monitor(
                     })
                     .await;
                     let succeeded = outcomes.first().map(|&(_, ok)| ok).unwrap_or(false);
+                    if succeeded {
+                        if let (Some(cp), Some(start)) = (&rec_cp_handle, live_stream_start) {
+                            if missed >= start {
+                                if let Err(e) = cp.enqueue_block_completed(
+                                    8453,
+                                    &rec_cfg.acquisition_dataset_kind,
+                                    start,
+                                    OPEN_ENDED_RANGE_END,
+                                    missed,
+                                ) {
+                                    error!(block = missed, error = %e, "Direct recovery checkpoint enqueue failed");
+                                }
+                            }
+                        }
+                    }
                     rec_coord_worker.finish_work(missed, succeeded, rec_telem.as_ref()).await;
                 }
             }
@@ -916,6 +1092,17 @@ async fn run_ws_monitor(
                 {
                     Ok((blk, best_spread_bps, best_label)) => {
                         rec_coord.mark_realtime_scanned(ev.block_number).await;
+                        if let (Some(cp), Some(start)) = (checkpoint_handle, live_stream_start) {
+                            if ev.block_number >= start {
+                                cp.enqueue_block_completed(
+                                    8453,
+                                    &cfg.acquisition_dataset_kind,
+                                    start,
+                                    OPEN_ENDED_RANGE_END,
+                                    ev.block_number,
+                                )?;
+                            }
+                        }
                         if blk > ev.block_number {
                             let _ = latest_block_tx.send(blk);
                         }
@@ -2188,20 +2375,45 @@ mod tests {
         assert_eq!(fail_tracker.failed_recovery_blocks[0].block_number, 500);
         assert!(fail_tracker.failed_recovery_blocks[0].error.contains("RPC timeout"));
 
-        let ev = telem_rx.try_recv().unwrap();
-        match ev {
-            PipelineTelemetryEvent::BlockDeliveryIssue {
-                kind,
-                block_number,
-                unrecovered_count,
-                ..
-            } => {
-                assert_eq!(kind, "RECOVERY_FAILED");
-                assert_eq!(block_number, 500);
-                assert_eq!(unrecovered_count, 1);
+        let mut saw_recovery_failed = false;
+        let mut retry_events = 0_u32;
+        while let Ok(ev) = telem_rx.try_recv() {
+            match ev {
+                PipelineTelemetryEvent::RecoveryRetryAttemptFailed {
+                    block_number,
+                    failure_kind,
+                    ..
+                } => {
+                    assert_eq!(block_number, 500);
+                    assert_eq!(failure_kind, DataFailureKind::TransportError);
+                    retry_events += 1;
+                }
+                PipelineTelemetryEvent::BlockDeliveryIssue {
+                    kind,
+                    block_number,
+                    unrecovered_count,
+                    ..
+                } => {
+                    assert_eq!(kind, "RECOVERY_FAILED");
+                    assert_eq!(block_number, 500);
+                    assert_eq!(unrecovered_count, 1);
+                    saw_recovery_failed = true;
+                }
+                PipelineTelemetryEvent::RecoveryOutcome {
+                    block_number,
+                    succeeded,
+                    failure_kind,
+                    ..
+                } => {
+                    assert_eq!(block_number, 500);
+                    assert!(!succeeded);
+                    assert_eq!(failure_kind, Some(DataFailureKind::TransportError));
+                }
+                other => panic!("Unexpected telemetry event: {other:?}"),
             }
-            other => panic!("Unexpected telemetry event: {other:?}"),
         }
+        assert!(saw_recovery_failed);
+        assert_eq!(retry_events, 3);
 
         // 2. Transient failure followed by successful retry increments recovery_successes exactly once
         let mut retry_tracker = BlockDeliveryTracker::default();
@@ -2638,11 +2850,12 @@ mod tests {
         // Run 1: acquires 100, 101, 102 then interrupts via shutdown_rx before 103..=105
         {
             let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
+            let cp_handle = cp.handle().unwrap();
             let (sh_tx, mut sh_rx) = watch::channel(false);
             let mut seen_run1 = Vec::new();
             let count = run_resumable_acquisition_range(
                 &db,
-                &cp,
+                &cp_handle,
                 8453,
                 "resumable_test",
                 100,
@@ -2661,6 +2874,7 @@ mod tests {
             .unwrap();
             assert_eq!(count, 3);
             assert_eq!(seen_run1, vec![100, 101, 102]);
+            drop(cp_handle);
             let st = cp.shutdown_and_drain().unwrap();
             assert_eq!(st.persisted_blocks, 3);
             assert_eq!(st.last_contiguous_block, Some(102));
@@ -2669,11 +2883,12 @@ mod tests {
         // Run 2 (restart): resumes at 103, finishes 103..=105, never re-fetches 100..=102
         {
             let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
+            let cp_handle = cp.handle().unwrap();
             let (_sh_tx, mut sh_rx) = watch::channel(false);
             let mut seen_run2 = Vec::new();
             let count = run_resumable_acquisition_range(
                 &db,
-                &cp,
+                &cp_handle,
                 8453,
                 "resumable_test",
                 100,
@@ -2689,6 +2904,7 @@ mod tests {
             .unwrap();
             assert_eq!(count, 3);
             assert_eq!(seen_run2, vec![103, 104, 105]);
+            drop(cp_handle);
             let st = cp.shutdown_and_drain().unwrap();
             assert_eq!(st.last_contiguous_block, Some(105));
             let store = DataCompletenessStore::new(&db).unwrap();
@@ -2706,13 +2922,14 @@ mod tests {
         let _ = std::fs::remove_file(&db);
 
         let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
+        let cp_handle = cp.handle().unwrap();
         let (_sh_tx, mut sh_rx) = watch::channel(false);
         let (telem_tx, mut telem_rx) = mpsc::channel(32);
         let sink: TelemetrySink = (telem_tx, Arc::new(TelemetryCounters::default()));
 
         let count = run_resumable_acquisition_range(
             &db,
-            &cp,
+            &cp_handle,
             8453,
             "err_test",
             100,
@@ -2731,6 +2948,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(count, 4); // 100, 101, 104, 105
+        drop(cp_handle);
         let st = cp.shutdown_and_drain().unwrap();
         // Out-of-order 104, 105 must NOT advance contiguous cursor past failed 102
         assert_eq!(st.last_contiguous_block, Some(101));
@@ -2797,5 +3015,226 @@ mod tests {
                 (701, false, Some(DataFailureKind::StatePruned)),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_live_stream_baseline_restart_and_downtime_backfill() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_live_backfill_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        // Session 1: no prior live checkpoint -> establishes baseline at head=1000 (never claims <1000)
+        {
+            let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
+            let cp_handle = cp.handle().unwrap();
+            let (_sh_tx, mut sh_rx) = watch::channel(false);
+            let mut seen = Vec::new();
+            let (stream_start, backfilled) = prepare_and_backfill_live_stream(
+                &db,
+                &cp_handle,
+                8453,
+                "live_ws_stream",
+                1000,
+                &mut sh_rx,
+                None,
+                |blk| {
+                    seen.push(blk);
+                    async move { Ok(()) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(stream_start, 1000);
+            assert_eq!(backfilled, 1);
+            assert_eq!(seen, vec![1000]);
+
+            // Simulate live block 1001 & 1002 completed directly via handle
+            cp_handle
+                .enqueue_block_completed(8453, "live_ws_stream", stream_start, OPEN_ENDED_RANGE_END, 1001)
+                .unwrap();
+            cp_handle
+                .enqueue_block_completed(8453, "live_ws_stream", stream_start, OPEN_ENDED_RANGE_END, 1002)
+                .unwrap();
+            drop(cp_handle);
+            let st = cp.shutdown_and_drain().unwrap();
+            assert_eq!(st.last_contiguous_block, Some(1002));
+        }
+
+        // Session 2 (restart after downtime): head is now 1005 -> backfills 1003..=1005 under SAME stream_start=1000
+        {
+            let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
+            let cp_handle = cp.handle().unwrap();
+            let (_sh_tx, mut sh_rx) = watch::channel(false);
+            let mut seen_restart = Vec::new();
+            let (stream_start, backfilled) = prepare_and_backfill_live_stream(
+                &db,
+                &cp_handle,
+                8453,
+                "live_ws_stream",
+                1005,
+                &mut sh_rx,
+                None,
+                |blk| {
+                    seen_restart.push(blk);
+                    async move { Ok(()) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(stream_start, 1000);
+            assert_eq!(backfilled, 3);
+            assert_eq!(seen_restart, vec![1003, 1004, 1005]);
+            drop(cp_handle);
+            let st = cp.shutdown_and_drain().unwrap();
+            assert_eq!(st.last_contiguous_block, Some(1005));
+
+            let store = DataCompletenessStore::new(&db).unwrap();
+            assert_eq!(
+                store.latest_live_stream_checkpoint(8453, "live_ws_stream").unwrap(),
+                Some((1000, OPEN_ENDED_RANGE_END, Some(1005)))
+            );
+        }
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn test_telemetry_channel_saturation_without_checkpoint_loss() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_telem_sat_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        // Deliberately tiny telemetry channel (cap=1) with NO consumer draining it -> saturated & dropping!
+        let (telem_tx, _telem_rx_never_drained) = mpsc::channel(1);
+        let counters = Arc::new(TelemetryCounters::default());
+        let sink: TelemetrySink = (telem_tx, Arc::clone(&counters));
+        for i in 0..5 {
+            emit_telemetry(Some(&sink), PipelineTelemetryEvent::HeadersCoalesced {
+                skipped_count: 1,
+                latest_block_number: 500 + i,
+            });
+        }
+        assert!(counters.dropped.load(Ordering::Relaxed) >= 4);
+
+        let cp = CheckpointPersistenceWorker::spawn(&db, 4).unwrap();
+        let cp_handle = cp.handle().unwrap();
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
+
+        let count = run_resumable_acquisition_range(
+            &db,
+            &cp_handle,
+            8453,
+            "sat_test",
+            500,
+            509,
+            &mut sh_rx,
+            Some(&sink),
+            |_blk| async move { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 10);
+        drop(cp_handle);
+        let st = cp.shutdown_and_drain().unwrap();
+        assert_eq!(st.persisted_blocks, 10);
+        assert_eq!(st.last_contiguous_block, Some(509));
+
+        let store = DataCompletenessStore::new(&db).unwrap();
+        assert_eq!(store.next_resume_block(8453, "sat_test", 500, 509).unwrap(), None);
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_persistence_failure_prevents_durable_completion() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_cp_fail_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        let cp = CheckpointPersistenceWorker::spawn(&db, 4).unwrap();
+        let cp_handle = cp.handle().unwrap();
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
+        let db_for_scan = db.clone();
+
+        // Drop checkpoint table after startup resume query succeeds, simulating mid-run DB failure
+        let scan_res = run_resumable_acquisition_range(
+            &db,
+            &cp_handle,
+            8453,
+            "fail_test",
+            600,
+            605,
+            &mut sh_rx,
+            None,
+            |blk| {
+                let db_path = db_for_scan.clone();
+                async move {
+                    if blk == 600 {
+                        let store = DataCompletenessStore::new(&db_path).unwrap();
+                        store.drop_completed_blocks_table_for_test().unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        drop(cp_handle);
+        let drain_res = cp.shutdown_and_drain();
+        assert!(scan_res.is_err() || drain_res.is_err());
+
+        // Block 600 must NOT be marked durably complete
+        let store = DataCompletenessStore::new(&db).unwrap();
+        assert_eq!(store.next_resume_block(8453, "fail_test", 600, 605).unwrap(), Some(600));
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn test_recovery_preserves_all_failed_attempt_categories_on_success() {
+        let (telem_tx, mut telem_rx) = mpsc::channel(32);
+        let sink: TelemetrySink = (telem_tx, Arc::new(TelemetryCounters::default()));
+        let mut tracker = BlockDeliveryTracker::default();
+
+        // Attempt 1: RateLimited, Attempt 2: ArchiveUnavailable, Attempt 3: Ok (MAX_RECOVERY_RETRIES=2)
+        let mut attempt = 0_u32;
+        let out = recover_missed_blocks_with(&mut tracker, &[800], Some(&sink), |_blk, _bid| {
+            attempt += 1;
+            let cur = attempt;
+            async move {
+                match cur {
+                    1 => Err(anyhow::anyhow!("429 Too Many Requests")),
+                    2 => Err(anyhow::anyhow!("missing trie node")),
+                    _ => Ok(()),
+                }
+            }
+        })
+        .await;
+        assert_eq!(out, vec![(800, true)]);
+
+        let mut retry_kinds = Vec::new();
+        let mut final_outcomes = Vec::new();
+        while let Ok(ev) = telem_rx.try_recv() {
+            match ev {
+                PipelineTelemetryEvent::RecoveryRetryAttemptFailed { block_number, attempt, failure_kind, .. } => {
+                    retry_kinds.push((block_number, attempt, failure_kind));
+                }
+                PipelineTelemetryEvent::RecoveryOutcome { block_number, succeeded, failure_kind, .. } => {
+                    final_outcomes.push((block_number, succeeded, failure_kind));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            retry_kinds,
+            vec![
+                (800, 1, DataFailureKind::RateLimited),
+                (800, 2, DataFailureKind::ArchiveUnavailable),
+            ]
+        );
+        assert_eq!(final_outcomes, vec![(800, true, None)]);
     }
 }

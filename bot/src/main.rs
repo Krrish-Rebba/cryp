@@ -5,7 +5,6 @@ use anyhow::{Context, Result};
 use shared::completeness::{
     BlockCoverageMetrics, ChainCompletenessReport, CheckpointPersistenceWorker,
     DataCompletenessStore, DataFailureKind, DataProvenance, FailureBreakdown, RangeSource,
-    OPEN_ENDED_RANGE_END,
 };
 use shared::config::{redact_url_credentials, SystemConfig};
 use shared::ledger::{
@@ -294,6 +293,8 @@ struct LatencyTelemetryAggregator {
     unique_recovery_enqueued_total: u64,
     unique_recovery_completed_total: u64,
     unique_recovery_failed_total: u64,
+    recovery_retry_failures: u64,
+    blocks_with_retry_attempt_failures: BTreeSet<(u64, u64)>,
     rpc_errors: u64,
     rpc_429_errors: u64,
     rpc_retries: u64,
@@ -496,6 +497,18 @@ impl LatencyTelemetryAggregator {
                 }
                 false
             }
+            PipelineTelemetryEvent::RecoveryRetryAttemptFailed {
+                block_number,
+                attempt: _,
+                failure_kind,
+                ..
+            } => {
+                self.note_scheduled_block(block_number);
+                self.recovery_retry_failures += 1;
+                self.blocks_with_retry_attempt_failures.insert((chain_id, block_number));
+                self.session_failures.record(failure_kind);
+                false
+            }
             PipelineTelemetryEvent::RecoveryOutcome {
                 block_number,
                 succeeded,
@@ -519,8 +532,10 @@ impl LatencyTelemetryAggregator {
                     if self.session_failed.insert((chain_id, block_number)) {
                         self.unique_recovery_failed_total += 1;
                     }
-                    self.session_failures
-                        .record(failure_kind.unwrap_or(DataFailureKind::UnknownRpcError));
+                    if !self.blocks_with_retry_attempt_failures.contains(&(chain_id, block_number)) {
+                        self.session_failures
+                            .record(failure_kind.unwrap_or(DataFailureKind::UnknownRpcError));
+                    }
                     if !self.session_recovered.contains(&(chain_id, block_number))
                         && !self.session_exact_scanned.contains(&(chain_id, block_number))
                     {
@@ -954,8 +969,12 @@ async fn main() -> Result<()> {
                 "Startup checkpoint indicates explicit acquisition range is already COMPLETE"
             ),
         }
+    } else {
+        // Fail closed on startup if the live-stream checkpoint table/status is corrupt or inaccessible.
+        let _ = completeness_store.latest_live_stream_checkpoint(BASE_MAINNET_CHAIN_ID, &dataset_kind)?;
     }
     let checkpoint_worker = CheckpointPersistenceWorker::spawn(&cfg.tax_db_path, 256)?;
+    let mon_cp_handle = checkpoint_worker.handle()?;
     let telem_latest_blk_rx = latest_block_rx.clone();
     let session_info = durable_recovery.start_session(env!("CARGO_PKG_VERSION"))?;
     if session_info.prior_unclean_sessions > 0 {
@@ -974,7 +993,6 @@ async fn main() -> Result<()> {
     let telem_handle = tokio::spawn(async move {
         let mut agg = LatencyTelemetryAggregator::default();
         let mut durable_write_errors = 0_u64;
-        let mut live_stream_range_start: Option<u64> = None;
         while let Some(ev) = telem_rx.recv().await {
             persist_telemetry_event_durably(
                 &durable_recovery,
@@ -983,35 +1001,6 @@ async fn main() -> Result<()> {
                 &ev,
                 &mut durable_write_errors,
             );
-            if explicit_range.is_none() {
-                if let PipelineTelemetryEvent::BlockScanned {
-                    block_number,
-                    scan_mode: ScanMode::ExactBlock,
-                    ..
-                } = &ev
-                {
-                    if *block_number > 0 {
-                        let start = *live_stream_range_start.get_or_insert(*block_number);
-                        if *block_number >= start {
-                            if let Err(e) = checkpoint_worker.enqueue_block_completed(
-                                BASE_MAINNET_CHAIN_ID,
-                                &dataset_kind,
-                                start,
-                                OPEN_ENDED_RANGE_END,
-                                *block_number,
-                            ) {
-                                durable_write_errors = durable_write_errors.saturating_add(1);
-                                error!(
-                                    block = *block_number,
-                                    durable_write_errors,
-                                    error = %e,
-                                    "Live acquisition checkpoint enqueue failed"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
             if agg.record(ev) {
                 let durable_sum: DurableRecoverySummary = match durable_recovery.summary() {
                     Ok(s) => s,
@@ -1161,39 +1150,20 @@ async fn main() -> Result<()> {
                 DurableRecoverySummary::default()
             }
         };
-        match checkpoint_worker.shutdown_and_drain() {
-            Ok(cp_stats) => {
-                info!(
-                    persisted_blocks = cp_stats.persisted_blocks,
-                    queue_full_events = cp_stats.queue_full_events,
-                    last_contiguous_block = ?cp_stats.last_contiguous_block,
-                    "CheckpointPersistenceWorker drained cleanly"
-                );
-            }
-            Err(e) => {
-                durable_write_errors = durable_write_errors.saturating_add(1);
-                error!(durable_write_errors, error = %e, "CheckpointPersistenceWorker shutdown drain reported write error(s)");
-            }
-        }
         let trailing_latest_blk = *telem_latest_blk_rx.borrow();
-        match build_and_persist_session_completeness_report_with_range(
+        let report_opt = run_shutdown_persistence_sequence(
+            checkpoint_worker,
             &completeness_store,
             BASE_MAINNET_CHAIN_ID,
             &dataset_kind,
             &agg,
             trailing_latest_blk,
             explicit_range,
-        ) {
-            Ok(Some(report)) => {
-                info!(completeness_report = %report.summary_line(), "Phase 0.7.0 session completeness report persisted");
-            }
-            Ok(None) => {
-                info!("Phase 0.7.0 session completeness report: no scheduled blocks observed");
-            }
-            Err(e) => {
-                durable_write_errors = durable_write_errors.saturating_add(1);
-                error!(durable_write_errors, error = %e, "Failed to persist Phase 0.7.0 completeness report");
-            }
+        )?;
+        if let Some(report) = report_opt {
+            info!(completeness_report = %report.summary_line(), "Phase 0.7.0 session completeness report persisted");
+        } else {
+            info!("Phase 0.7.0 session completeness report: no scheduled blocks observed");
         }
         info!(
             exact_scans_ok = agg.exact_block_scans_ok,
@@ -1204,15 +1174,21 @@ async fn main() -> Result<()> {
             durable_write_errors,
             "Telemetry worker drained queue and exited cleanly"
         );
+        if durable_write_errors > 0 {
+            anyhow::bail!("Telemetry worker encountered {durable_write_errors} durable write error(s)");
+        }
+        Ok::<(), anyhow::Error>(())
     });
 
     // Worker 2: Monitor
     let mon_cfg = cfg.clone();
     let mon_telem = Some(telemetry.clone());
     let mon_handle = tokio::spawn(async move {
-        if let Err(e) = monitor::run_monitor(mon_cfg, watchlist, sig_tx, shutdown_rx, latest_block_tx, mon_telem).await {
-            error!("Monitor worker exited: {e:#}");
+        if let Err(e) = monitor::run_monitor(mon_cfg, watchlist, sig_tx, shutdown_rx, latest_block_tx, mon_telem, Some(mon_cp_handle)).await {
+            error!("Monitor worker exited with error: {e:#}");
+            return Err(e);
         }
+        Ok::<(), anyhow::Error>(())
     });
 
     // Worker 3: Simulator
@@ -1233,8 +1209,39 @@ async fn main() -> Result<()> {
         }
     });
 
-    let _ = tokio::try_join!(mon_handle, sim_handle, exec_handle, telem_handle)?;
+    let (mon_res, _sim_res, _exec_res, telem_res) =
+        tokio::try_join!(mon_handle, sim_handle, exec_handle, telem_handle)?;
+    mon_res?;
+    telem_res?;
     Ok(())
+}
+
+/// Drains all pending checkpoint writes before evaluating and persisting the final
+/// completeness report, propagating any checkpoint drain or report-save failure.
+fn run_shutdown_persistence_sequence(
+    checkpoint_worker: CheckpointPersistenceWorker,
+    completeness_store: &DataCompletenessStore,
+    chain_id: u64,
+    dataset_kind: &str,
+    agg: &LatencyTelemetryAggregator,
+    trailing_latest_block: u64,
+    explicit_range: Option<(u64, u64)>,
+) -> Result<Option<ChainCompletenessReport>> {
+    let cp_stats = checkpoint_worker.shutdown_and_drain()?;
+    info!(
+        persisted_blocks = cp_stats.persisted_blocks,
+        queue_full_events = cp_stats.queue_full_events,
+        last_contiguous_block = ?cp_stats.last_contiguous_block,
+        "CheckpointPersistenceWorker drained cleanly"
+    );
+    build_and_persist_session_completeness_report_with_range(
+        completeness_store,
+        chain_id,
+        dataset_kind,
+        agg,
+        trailing_latest_block,
+        explicit_range,
+    )
 }
 
 /// Builds, checkpoints, and persists the Phase 0.7.0 `ChainCompletenessReport` using the explicit
@@ -2589,6 +2596,189 @@ mod tests {
         assert_eq!(
             store.next_resume_block(BASE_MAINNET_CHAIN_ID, "explicit_gap_test", 100, 106).unwrap(),
             Some(100)
+        );
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_recovery_exhausted_retries_and_unique_failed_accounting() {
+        let mut agg = LatencyTelemetryAggregator::default();
+
+        // Block 900: 3 failed attempts (different categories) followed by recovery success ->
+        // all 3 failure categories preserved in session_failures, 0 unique failed blocks, 0 unrecovered!
+        for (attempt, kind) in [
+            (1, DataFailureKind::RateLimited),
+            (2, DataFailureKind::ArchiveUnavailable),
+            (3, DataFailureKind::TransportError),
+        ] {
+            agg.record(PipelineTelemetryEvent::RecoveryRetryAttemptFailed {
+                block_number: 900,
+                attempt,
+                failure_kind: kind,
+                error_summary: "retry err".to_string(),
+            });
+        }
+        agg.record(PipelineTelemetryEvent::RecoveryOutcome {
+            block_number: 900,
+            succeeded: true,
+            failure_kind: None,
+            error_summary: None,
+        });
+
+        // Block 901: 4 failed attempts (StatePruned) + exhausted RecoveryOutcome ->
+        // 4 attempts counted in session_failures (no double-count of final attempt), 1 unique failed block!
+        for attempt in 1..=4 {
+            agg.record(PipelineTelemetryEvent::RecoveryRetryAttemptFailed {
+                block_number: 901,
+                attempt,
+                failure_kind: DataFailureKind::StatePruned,
+                error_summary: "pruned".to_string(),
+            });
+        }
+        agg.record(PipelineTelemetryEvent::RecoveryOutcome {
+            block_number: 901,
+            succeeded: false,
+            failure_kind: Some(DataFailureKind::StatePruned),
+            error_summary: Some("pruned".to_string()),
+        });
+
+        assert_eq!(agg.recovery_retry_failures, 7);
+        assert_eq!(agg.session_failures.rate_limited, 1);
+        assert_eq!(agg.session_failures.archive_unavailable, 1);
+        assert_eq!(agg.session_failures.transport_errors, 1);
+        assert_eq!(agg.session_failures.state_pruned, 4);
+        assert_eq!(agg.session_unrecovered_blocks, BTreeSet::from([901]));
+        let (_, _, unique_rec, unique_fail) = agg.session_unique_counts(BASE_MAINNET_CHAIN_ID);
+        assert_eq!(unique_rec, 1);
+        assert_eq!(unique_fail, 1);
+    }
+
+    #[test]
+    fn test_shutdown_persistence_errors_propagate_to_result() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_shutdown_err_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        // Case 1: CheckpointPersistenceWorker write error propagates out of run_shutdown_persistence_sequence
+        {
+            let store = DataCompletenessStore::new(&db).unwrap();
+            let cp = CheckpointPersistenceWorker::spawn(&db, 4).unwrap();
+            let cp_handle = cp.handle().unwrap();
+            {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                conn.execute_batch("DROP TABLE checkpoint_completed_blocks;").unwrap();
+            }
+            cp_handle
+                .enqueue_block_completed(BASE_MAINNET_CHAIN_ID, "shutdown_err", 100, 102, 100)
+                .unwrap();
+            drop(cp_handle);
+
+            let agg = LatencyTelemetryAggregator::default();
+            let err = run_shutdown_persistence_sequence(
+                cp,
+                &store,
+                BASE_MAINNET_CHAIN_ID,
+                "shutdown_err",
+                &agg,
+                102,
+                Some((100, 102)),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("write error"));
+        }
+
+        let _ = std::fs::remove_file(&db);
+
+        // Case 2: completeness_reports save_report error propagates out of run_shutdown_persistence_sequence
+        {
+            let store = DataCompletenessStore::new(&db).unwrap();
+            let cp = CheckpointPersistenceWorker::spawn(&db, 4).unwrap();
+            {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                conn.execute_batch("DROP TABLE completeness_reports;").unwrap();
+            }
+            let agg = LatencyTelemetryAggregator::default();
+            let err = run_shutdown_persistence_sequence(
+                cp,
+                &store,
+                BASE_MAINNET_CHAIN_ID,
+                "report_err",
+                &agg,
+                102,
+                Some((100, 102)),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("completeness_reports"));
+        }
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn test_clean_shutdown_drains_checkpoints_before_report() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_clean_drain_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        let store = DataCompletenessStore::new(&db).unwrap();
+        let cp = CheckpointPersistenceWorker::spawn(&db, 8).unwrap();
+        let cp_handle = cp.handle().unwrap();
+        let mut agg = LatencyTelemetryAggregator::default();
+
+        for blk in 200..=204 {
+            cp_handle
+                .enqueue_block_completed(BASE_MAINNET_CHAIN_ID, "clean_drain", 200, 204, blk)
+                .unwrap();
+            agg.record(PipelineTelemetryEvent::BlockScanned {
+                block_number: blk,
+                pairs: 1,
+                is_recovery: false,
+                scan_mode: ScanMode::ExactBlock,
+                ws_rx_to_consume_us: None,
+                consume_to_scan_start_us: 0,
+                rpc_quote_us: 0,
+                rate_limit_sleep_us: 0,
+                semaphore_wait_us: 0,
+                leg1_batch_wall_us: 0,
+                leg2_batch_wall_us: 0,
+                total_scan_wall_us: 0,
+                rpc_request_count: 1,
+                rpc_request_start_interval_us: vec![],
+                route_compute_us: 0,
+                prefilter_us: 0,
+                leg1_calls_total: 0,
+                leg1_calls_ok: 0,
+                leg2_calls_raw: 0,
+                leg2_calls_total: 0,
+                leg2_calls_ok: 0,
+                usable_routes: 0,
+                raw_candidates: 0,
+                prefiltered_candidates: 0,
+                best_spread_bps: 0.0,
+            });
+        }
+        drop(cp_handle);
+
+        let report = run_shutdown_persistence_sequence(
+            cp,
+            &store,
+            BASE_MAINNET_CHAIN_ID,
+            "clean_drain",
+            &agg,
+            204,
+            Some((200, 204)),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(report.completeness_status, shared::completeness::CompletenessStatus::Complete);
+        assert_eq!(store.report_count().unwrap(), 1);
+        assert_eq!(
+            store.next_resume_block(BASE_MAINNET_CHAIN_ID, "clean_drain", 200, 204).unwrap(),
+            None
         );
 
         let _ = std::fs::remove_file(&db);

@@ -125,6 +125,12 @@ pub enum PipelineTelemetryEvent {
         missing_count: u64,
         unrecovered_count: u64,
     },
+    RecoveryRetryAttemptFailed {
+        block_number: u64,
+        attempt: u32,
+        failure_kind: DataFailureKind,
+        error_summary: String,
+    },
     RecoveryOutcome {
         block_number: u64,
         succeeded: bool,
