@@ -741,6 +741,48 @@ pub struct CheckpointPersistenceHandle {
 }
 
 impl CheckpointPersistenceHandle {
+    /// Non-blocking bounded enqueue for async callers: returns `Ok(true)` if queued,
+    /// `Ok(false)` if the bounded queue is currently full (incrementing `queue_full_events`),
+    /// or `Err` if the worker is disconnected or recorded a prior SQLite write failure.
+    pub fn try_enqueue_block_completed(
+        &self,
+        chain_id: u64,
+        dataset_kind: &str,
+        range_start: u64,
+        range_end: u64,
+        block_number: u64,
+    ) -> Result<bool> {
+        let prior_errs = self.write_errors.load(Ordering::Relaxed);
+        if prior_errs > 0 {
+            bail!("Checkpoint persistence worker recorded {prior_errs} prior SQLite write failure(s)");
+        }
+        let cmd = CheckpointCmd {
+            chain_id,
+            dataset_kind: dataset_kind.to_string(),
+            range_start,
+            range_end,
+            block_number,
+        };
+        match self.tx.try_send(cmd) {
+            Ok(()) => Ok(true),
+            Err(mpsc::TrySendError::Full(_)) => {
+                let qf = self.queue_full_events.fetch_add(1, Ordering::Relaxed) + 1;
+                if qf == 1 || qf % 100 == 0 {
+                    warn!(
+                        block_number,
+                        queue_full_events = qf,
+                        "Checkpoint persistence queue saturated; caller should yield/backpressure"
+                    );
+                }
+                Ok(false)
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.write_errors.fetch_add(1, Ordering::Relaxed);
+                bail!("Checkpoint persistence worker channel disconnected");
+            }
+        }
+    }
+
     /// Enqueues a completed block for durable checkpoint persistence.
     /// When the bounded queue is full, increments `queue_full_events` and applies blocking
     /// backpressure so updates are never silently lost. Fails fast if prior SQLite writes failed.

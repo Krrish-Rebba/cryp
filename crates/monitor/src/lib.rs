@@ -482,6 +482,31 @@ fn truncate_error_summary(raw: &str, max_chars: usize) -> String {
     }
 }
 
+/// Cooperative, non-blocking lossless checkpoint enqueue for async Tokio tasks.
+/// Uses `try_enqueue_block_completed` and yields via `tokio::time::sleep` if the bounded
+/// queue is saturated, never blocking a Tokio runtime worker thread and never silently dropping.
+pub async fn enqueue_checkpoint_lossless(
+    cp: &CheckpointPersistenceHandle,
+    chain_id: u64,
+    dataset_kind: &str,
+    range_start: u64,
+    range_end: u64,
+    block_number: u64,
+) -> Result<()> {
+    loop {
+        if cp.try_enqueue_block_completed(
+            chain_id,
+            dataset_kind,
+            range_start,
+            range_end,
+            block_number,
+        )? {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 /// Resumable bounded-range acquisition runner backed by `DataCompletenessStore::next_resume_block`
 /// and `CheckpointPersistenceWorker`. Fails closed if checkpoint state cannot be read, persists
 /// completed blocks during acquisition, and never advances the contiguous cursor past a failed block.
@@ -532,13 +557,15 @@ where
         }
         match scan_fn(blk).await {
             Ok(()) => {
-                checkpoint_handle.enqueue_block_completed(
+                enqueue_checkpoint_lossless(
+                    checkpoint_handle,
                     chain_id,
                     dataset_kind,
                     range_start,
                     range_end,
                     blk,
-                )?;
+                )
+                .await?;
                 completed += 1;
             }
             Err(e) => {
@@ -563,10 +590,18 @@ where
     Ok(completed)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveBackfillResult {
+    pub stream_start: u64,
+    pub reconciled_head: u64,
+    pub succeeded_blocks: Vec<u64>,
+    pub failed_blocks: Vec<u64>,
+}
+
 /// Initializes or resumes the live-stream checkpoint (`range_end = OPEN_ENDED_RANGE_END`),
 /// establishes an initial baseline if none exists (never claiming coverage before that baseline),
 /// and backfills any blocks missed between the durable cursor and `current_head`.
-/// Returns `(stream_range_start, backfilled_blocks_completed)`.
+/// Failed backfill blocks are retained in `failed_blocks` and never checkpointed.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_and_backfill_live_stream<F, Fut>(
     db_path: &str,
@@ -577,7 +612,7 @@ pub async fn prepare_and_backfill_live_stream<F, Fut>(
     shutdown_rx: &mut watch::Receiver<bool>,
     telemetry: Option<&TelemetrySink>,
     mut scan_fn: F,
-) -> Result<(u64, u64)>
+) -> Result<LiveBackfillResult>
 where
     F: FnMut(u64) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
@@ -597,7 +632,12 @@ where
     };
 
     if current_head < resume_from {
-        return Ok((stream_start, 0));
+        return Ok(LiveBackfillResult {
+            stream_start,
+            reconciled_head: current_head.max(stream_start),
+            succeeded_blocks: Vec::new(),
+            failed_blocks: Vec::new(),
+        });
     }
 
     info!(
@@ -609,7 +649,8 @@ where
         "Backfilling live stream from durable contiguous checkpoint to chain head"
     );
 
-    let mut backfilled = 0_u64;
+    let mut succeeded_blocks = Vec::new();
+    let mut failed_blocks = Vec::new();
     for blk in resume_from..=current_head {
         if *shutdown_rx.borrow() {
             warn!(block = blk, "Shutdown requested during live-stream backfill");
@@ -617,14 +658,16 @@ where
         }
         match scan_fn(blk).await {
             Ok(()) => {
-                checkpoint_handle.enqueue_block_completed(
+                enqueue_checkpoint_lossless(
+                    checkpoint_handle,
                     chain_id,
                     dataset_kind,
                     stream_start,
                     OPEN_ENDED_RANGE_END,
                     blk,
-                )?;
-                backfilled += 1;
+                )
+                .await?;
+                succeeded_blocks.push(blk);
             }
             Err(e) => {
                 let redacted = redact_url_credentials(&format!("{e:#}"));
@@ -636,6 +679,7 @@ where
                     error = %summary,
                     "Live-stream backfill block scan failed"
                 );
+                failed_blocks.push(blk);
                 emit_telemetry(telemetry, PipelineTelemetryEvent::BlockScanFailed {
                     block_number: blk,
                     is_recovery: false,
@@ -646,7 +690,75 @@ where
         }
     }
 
-    Ok((stream_start, backfilled))
+    Ok(LiveBackfillResult {
+        stream_start,
+        reconciled_head: current_head,
+        succeeded_blocks,
+        failed_blocks,
+    })
+}
+
+/// Reconciles startup backfill results with WebSocket headers buffered while backfill ran:
+/// - Marks `succeeded_blocks` in `rec_coord` to deduplicate later WS/recovery work.
+/// - Enqueues `failed_blocks` through `rec_coord` for bounded retry and direct checkpointing.
+/// - Seeds `delivery.last_seen_block` to `backfill.reconciled_head` (only after all blocks
+///   <= `reconciled_head` are either scanned or queued in `rec_coord`).
+/// - Deduplicates buffered WS headers `<= reconciled_head` and returns the latest header
+///   `> reconciled_head` (enqueuing any intermediate gap blocks into `rec_coord`).
+async fn reconcile_startup_handoff(
+    backfill: &LiveBackfillResult,
+    delivery: &mut BlockDeliveryTracker,
+    rec_coord: &RecoveryCoordinator,
+    rec_tx: &mpsc::Sender<u64>,
+    buffered_ws_headers: Vec<BlockHeaderEvent>,
+    telemetry: Option<&TelemetrySink>,
+) -> Option<BlockHeaderEvent> {
+    for &blk in &backfill.succeeded_blocks {
+        rec_coord.mark_realtime_scanned(blk).await;
+    }
+    for &blk in &backfill.failed_blocks {
+        rec_coord.try_enqueue(blk, rec_tx, telemetry).await;
+    }
+
+    delivery.last_seen_block = Some(backfill.reconciled_head);
+
+    let mut latest_post_head: Option<BlockHeaderEvent> = None;
+    for ev in buffered_ws_headers {
+        if ev.block_number <= backfill.reconciled_head {
+            continue;
+        }
+        match &latest_post_head {
+            Some(cur) if ev.block_number >= cur.block_number => latest_post_head = Some(ev),
+            None => latest_post_head = Some(ev),
+            _ => {}
+        }
+    }
+
+    let ev = latest_post_head?;
+    match delivery.on_header(ev.block_number) {
+        BlockDeliveryAction::IgnoreDuplicate | BlockDeliveryAction::ProcessOutOfOrder => None,
+        BlockDeliveryAction::ProcessRealtime => Some(ev),
+        BlockDeliveryAction::RecoverAndProcess {
+            missed_blocks,
+            unrecovered_count,
+        } => {
+            let first_missing_block = ev
+                .block_number
+                .saturating_sub(missed_blocks.len() as u64 + unrecovered_count);
+            emit_telemetry(telemetry, PipelineTelemetryEvent::BlockDeliveryIssue {
+                kind: "BLOCK_GAP",
+                block_number: ev.block_number,
+                expected_block: first_missing_block,
+                first_missing_block,
+                missing_count: missed_blocks.len() as u64 + unrecovered_count,
+                unrecovered_count,
+            });
+            for &missed in &missed_blocks {
+                rec_coord.try_enqueue(missed, rec_tx, telemetry).await;
+            }
+            Some(ev)
+        }
+    }
 }
 
 pub async fn run_monitor(
@@ -827,6 +939,16 @@ async fn run_ws_monitor(
     let http_url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
     let http_provider = ProviderBuilder::new().on_http(http_url);
 
+    // 1. Subscribe to WebSocket newHeads FIRST and buffer incoming headers while backfill runs
+    let mut sub = provider
+        .subscribe_blocks()
+        .await
+        .context("Failed to subscribe to newHeads")?;
+
+    info!(ws = %ws_url, rpc = %cfg.rpc_url, pairs = watchlist.len(), "Monitor subscribed to live L2 blocks");
+
+    let (blk_tx, mut blk_rx) = mpsc::channel::<BlockHeaderEvent>(BLOCK_HEADER_QUEUE_CAPACITY);
+    let (rec_tx, mut rec_rx) = mpsc::channel::<u64>(RECOVERY_QUEUE_CAPACITY);
     let rec_coord = Arc::new(RecoveryCoordinator::new(MAX_SCANNED_RETAIN));
     let rpc_scheduler = Arc::new(GlobalRpcScheduler::new(
         cfg.multicall_max_concurrent,
@@ -834,13 +956,52 @@ async fn run_ws_monitor(
         telemetry.map(|t| Arc::clone(&t.1)),
     ));
 
-    let live_stream_start: Option<u64> = if let Some(cp_handle) = checkpoint_handle {
+    let block_queue_dropped = Arc::new(AtomicU64::new(0));
+    let dropped_ref = Arc::clone(&block_queue_dropped);
+    let telem_clone = telemetry.cloned();
+
+    let recv_handle = tokio::spawn(async move {
+        while let Ok(header) = sub.recv().await {
+            if let Some(t) = &telem_clone {
+                t.1.ws_headers_received.fetch_add(1, Ordering::Relaxed);
+            }
+            let ev = BlockHeaderEvent {
+                block_number: header.number,
+                provider_timestamp_secs: Some(header.timestamp),
+                ws_received_at: Instant::now(),
+            };
+            if blk_tx.try_send(ev).is_ok() {
+                if let Some(t) = &telem_clone {
+                    t.1.ws_headers_enqueued.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                dropped_ref.fetch_add(1, Ordering::Relaxed);
+                if let Some(t) = &telem_clone {
+                    emit_telemetry(Some(t), PipelineTelemetryEvent::BlockDeliveryIssue {
+                        kind: "QUEUE_OVERFLOW_DROPPED",
+                        block_number: header.number,
+                        expected_block: header.number,
+                        first_missing_block: header.number,
+                        missing_count: 1,
+                        unrecovered_count: 0,
+                    });
+                }
+            }
+        }
+    });
+
+    // 2. Fetch current HTTP head AFTER WS subscription is active, backfill, and reconcile
+    let mut delivery = BlockDeliveryTracker::default();
+    let mut live_stream_start: Option<u64> = None;
+    let mut pending_startup_ev: Option<BlockHeaderEvent> = None;
+
+    if let Some(cp_handle) = checkpoint_handle {
         let head_blk = http_provider
             .get_block_number()
             .await
             .context("Failed to fetch chain head for live checkpoint baseline/backfill")?;
         let _ = latest_block_tx.send(head_blk);
-        let (stream_start, _) = prepare_and_backfill_live_stream(
+        let backfill = prepare_and_backfill_live_stream(
             &cfg.tax_db_path,
             cp_handle,
             8453,
@@ -852,7 +1013,6 @@ async fn run_ws_monitor(
                 let prov = &http_provider;
                 let sig_tx = tx;
                 let sched = &rpc_scheduler;
-                let rc = &rec_coord;
                 async move {
                     scan_watchlist(
                         prov,
@@ -868,26 +1028,27 @@ async fn run_ws_monitor(
                         sched,
                     )
                     .await?;
-                    rc.mark_realtime_scanned(blk).await;
                     Ok(())
                 }
             },
         )
         .await?;
-        Some(stream_start)
-    } else {
-        None
-    };
+        live_stream_start = Some(backfill.stream_start);
 
-    let mut sub = provider
-        .subscribe_blocks()
-        .await
-        .context("Failed to subscribe to newHeads")?;
-
-    info!(ws = %ws_url, rpc = %cfg.rpc_url, pairs = watchlist.len(), "Monitor subscribed to live L2 blocks");
-
-    let (blk_tx, mut blk_rx) = mpsc::channel::<BlockHeaderEvent>(BLOCK_HEADER_QUEUE_CAPACITY);
-    let (rec_tx, mut rec_rx) = mpsc::channel::<u64>(RECOVERY_QUEUE_CAPACITY);
+        let mut buffered_ws_headers = Vec::new();
+        while let Ok(ev) = blk_rx.try_recv() {
+            buffered_ws_headers.push(ev);
+        }
+        pending_startup_ev = reconcile_startup_handoff(
+            &backfill,
+            &mut delivery,
+            &rec_coord,
+            &rec_tx,
+            buffered_ws_headers,
+            telemetry,
+        )
+        .await;
+    }
 
     // Independent bounded historical recovery worker (never blocks the WS real-time loop)
     let rec_http = http_provider.clone();
@@ -943,13 +1104,16 @@ async fn run_ws_monitor(
                     if succeeded {
                         if let (Some(cp), Some(start)) = (&rec_cp_handle, live_stream_start) {
                             if missed >= start {
-                                if let Err(e) = cp.enqueue_block_completed(
+                                if let Err(e) = enqueue_checkpoint_lossless(
+                                    cp,
                                     8453,
                                     &rec_cfg.acquisition_dataset_kind,
                                     start,
                                     OPEN_ENDED_RANGE_END,
                                     missed,
-                                ) {
+                                )
+                                .await
+                                {
                                     error!(block = missed, error = %e, "Direct recovery checkpoint enqueue failed");
                                 }
                             }
@@ -960,42 +1124,67 @@ async fn run_ws_monitor(
             }
         }
     });
-    let block_queue_dropped = Arc::new(AtomicU64::new(0));
-    let dropped_ref = Arc::clone(&block_queue_dropped);
-    let telem_clone = telemetry.cloned();
 
-    let recv_handle = tokio::spawn(async move {
-        while let Ok(header) = sub.recv().await {
-            if let Some(t) = &telem_clone {
-                t.1.ws_headers_received.fetch_add(1, Ordering::Relaxed);
+    let mut blocks_seen: u64 = 0;
+    if let Some(ev) = pending_startup_ev.take() {
+        let consumed_at = Instant::now();
+        let ws_rx_to_consume_us = consumed_at
+            .saturating_duration_since(ev.ws_received_at)
+            .as_micros() as u64;
+        let _ = latest_block_tx.send(ev.block_number);
+        blocks_seen += 1;
+        match scan_watchlist(
+            &http_provider,
+            ev.block_number,
+            Some(BlockId::number(ev.block_number)),
+            Some((ev.ws_received_at, ws_rx_to_consume_us, consumed_at)),
+            false,
+            ScanMode::ExactBlock,
+            cfg,
+            watchlist,
+            tx,
+            telemetry,
+            &rpc_scheduler,
+        )
+        .await
+        {
+            Ok((blk, _, _)) => {
+                rec_coord.mark_realtime_scanned(ev.block_number).await;
+                if let (Some(cp), Some(start)) = (checkpoint_handle, live_stream_start) {
+                    if ev.block_number >= start {
+                        enqueue_checkpoint_lossless(
+                            cp,
+                            8453,
+                            &cfg.acquisition_dataset_kind,
+                            start,
+                            OPEN_ENDED_RANGE_END,
+                            ev.block_number,
+                        )
+                        .await?;
+                    }
+                }
+                if blk > ev.block_number {
+                    let _ = latest_block_tx.send(blk);
+                }
             }
-            let ev = BlockHeaderEvent {
-                block_number: header.number,
-                provider_timestamp_secs: Some(header.timestamp),
-                ws_received_at: Instant::now(),
-            };
-            if blk_tx.try_send(ev).is_ok() {
-                if let Some(t) = &telem_clone {
-                    t.1.ws_headers_enqueued.fetch_add(1, Ordering::Relaxed);
-                }
-            } else {
-                dropped_ref.fetch_add(1, Ordering::Relaxed);
-                if let Some(t) = &telem_clone {
-                    emit_telemetry(Some(t), PipelineTelemetryEvent::BlockDeliveryIssue {
-                        kind: "QUEUE_OVERFLOW_DROPPED",
-                        block_number: header.number,
-                        expected_block: header.number,
-                        first_missing_block: header.number,
-                        missing_count: 1,
-                        unrecovered_count: 0,
-                    });
-                }
+            Err(e) => {
+                let redacted = redact_url_credentials(&format!("{e:#}"));
+                let failure_kind = classify_data_failure(&redacted);
+                let summary = truncate_error_summary(&redacted, 240);
+                error!(
+                    block = ev.block_number,
+                    failure_kind = failure_kind.as_str(),
+                    "Monitor startup-handoff block scan error: {summary}"
+                );
+                emit_telemetry(telemetry, PipelineTelemetryEvent::BlockScanFailed {
+                    block_number: ev.block_number,
+                    is_recovery: false,
+                    failure_kind,
+                    error_summary: Some(summary),
+                });
             }
         }
-    });
-
-    let mut delivery = BlockDeliveryTracker::default();
-    let mut blocks_seen: u64 = 0;
+    }
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -1094,13 +1283,15 @@ async fn run_ws_monitor(
                         rec_coord.mark_realtime_scanned(ev.block_number).await;
                         if let (Some(cp), Some(start)) = (checkpoint_handle, live_stream_start) {
                             if ev.block_number >= start {
-                                cp.enqueue_block_completed(
+                                enqueue_checkpoint_lossless(
+                                    cp,
                                     8453,
                                     &cfg.acquisition_dataset_kind,
                                     start,
                                     OPEN_ENDED_RANGE_END,
                                     ev.block_number,
-                                )?;
+                                )
+                                .await?;
                             }
                         }
                         if blk > ev.block_number {
@@ -3030,7 +3221,7 @@ mod tests {
             let cp_handle = cp.handle().unwrap();
             let (_sh_tx, mut sh_rx) = watch::channel(false);
             let mut seen = Vec::new();
-            let (stream_start, backfilled) = prepare_and_backfill_live_stream(
+            let res = prepare_and_backfill_live_stream(
                 &db,
                 &cp_handle,
                 8453,
@@ -3045,16 +3236,17 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(stream_start, 1000);
-            assert_eq!(backfilled, 1);
+            assert_eq!(res.stream_start, 1000);
+            assert_eq!(res.succeeded_blocks, vec![1000]);
+            assert!(res.failed_blocks.is_empty());
             assert_eq!(seen, vec![1000]);
 
             // Simulate live block 1001 & 1002 completed directly via handle
             cp_handle
-                .enqueue_block_completed(8453, "live_ws_stream", stream_start, OPEN_ENDED_RANGE_END, 1001)
+                .enqueue_block_completed(8453, "live_ws_stream", res.stream_start, OPEN_ENDED_RANGE_END, 1001)
                 .unwrap();
             cp_handle
-                .enqueue_block_completed(8453, "live_ws_stream", stream_start, OPEN_ENDED_RANGE_END, 1002)
+                .enqueue_block_completed(8453, "live_ws_stream", res.stream_start, OPEN_ENDED_RANGE_END, 1002)
                 .unwrap();
             drop(cp_handle);
             let st = cp.shutdown_and_drain().unwrap();
@@ -3067,7 +3259,7 @@ mod tests {
             let cp_handle = cp.handle().unwrap();
             let (_sh_tx, mut sh_rx) = watch::channel(false);
             let mut seen_restart = Vec::new();
-            let (stream_start, backfilled) = prepare_and_backfill_live_stream(
+            let res = prepare_and_backfill_live_stream(
                 &db,
                 &cp_handle,
                 8453,
@@ -3082,8 +3274,9 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(stream_start, 1000);
-            assert_eq!(backfilled, 3);
+            assert_eq!(res.stream_start, 1000);
+            assert_eq!(res.succeeded_blocks, vec![1003, 1004, 1005]);
+            assert!(res.failed_blocks.is_empty());
             assert_eq!(seen_restart, vec![1003, 1004, 1005]);
             drop(cp_handle);
             let st = cp.shutdown_and_drain().unwrap();
@@ -3236,5 +3429,379 @@ mod tests {
             ]
         );
         assert_eq!(final_outcomes, vec![(800, true, None)]);
+    }
+
+    fn mk_hdr(block_number: u64) -> BlockHeaderEvent {
+        BlockHeaderEvent {
+            block_number,
+            provider_timestamp_secs: Some(1_700_000_000 + block_number),
+            ws_received_at: Instant::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handoff_scenarios_head_equality_gaps_buffered_and_duplicates() {
+        // 1. Block arriving between HTTP head (1005) and WS subscription (first WS = 1007 -> 1006 recovered, 1007 realtime)
+        {
+            let backfill = LiveBackfillResult {
+                stream_start: 1000,
+                reconciled_head: 1005,
+                succeeded_blocks: (1000..=1005).collect(),
+                failed_blocks: vec![],
+            };
+            let mut delivery = BlockDeliveryTracker::default();
+            let rec_coord = RecoveryCoordinator::new(100);
+            let (rec_tx, mut rec_rx) = mpsc::channel(16);
+            let pending = reconcile_startup_handoff(
+                &backfill,
+                &mut delivery,
+                &rec_coord,
+                &rec_tx,
+                vec![mk_hdr(1007)],
+                None,
+            )
+            .await;
+            assert_eq!(pending.map(|e| e.block_number), Some(1007));
+            assert_eq!(delivery.last_seen_block, Some(1007));
+            assert_eq!(rec_rx.try_recv().unwrap(), 1006);
+            assert!(rec_rx.try_recv().is_err());
+        }
+
+        // 2. Multiple blocks arriving while backfill runs ([1005, 1006, 1007, 1008])
+        {
+            let backfill = LiveBackfillResult {
+                stream_start: 1000,
+                reconciled_head: 1005,
+                succeeded_blocks: (1000..=1005).collect(),
+                failed_blocks: vec![],
+            };
+            let mut delivery = BlockDeliveryTracker::default();
+            let rec_coord = RecoveryCoordinator::new(100);
+            let (rec_tx, mut rec_rx) = mpsc::channel(16);
+            let pending = reconcile_startup_handoff(
+                &backfill,
+                &mut delivery,
+                &rec_coord,
+                &rec_tx,
+                vec![mk_hdr(1005), mk_hdr(1006), mk_hdr(1007), mk_hdr(1008)],
+                None,
+            )
+            .await;
+            assert_eq!(pending.map(|e| e.block_number), Some(1008));
+            assert_eq!(rec_rx.try_recv().unwrap(), 1006);
+            assert_eq!(rec_rx.try_recv().unwrap(), 1007);
+            assert!(rec_rx.try_recv().is_err());
+        }
+
+        // 3. First WS header equals reconciled head (1005) -> deduplicated (None)
+        {
+            let backfill = LiveBackfillResult {
+                stream_start: 1000,
+                reconciled_head: 1005,
+                succeeded_blocks: (1000..=1005).collect(),
+                failed_blocks: vec![],
+            };
+            let mut delivery = BlockDeliveryTracker::default();
+            let rec_coord = RecoveryCoordinator::new(100);
+            let (rec_tx, mut rec_rx) = mpsc::channel(16);
+            let pending = reconcile_startup_handoff(
+                &backfill,
+                &mut delivery,
+                &rec_coord,
+                &rec_tx,
+                vec![mk_hdr(1005)],
+                None,
+            )
+            .await;
+            assert!(pending.is_none());
+            assert_eq!(delivery.last_seen_block, Some(1005));
+            assert!(rec_rx.try_recv().is_err());
+        }
+
+        // 4. First WS header several blocks beyond reconciled head (1009 vs 1005) -> gap 1006..=1008 queued
+        {
+            let backfill = LiveBackfillResult {
+                stream_start: 1000,
+                reconciled_head: 1005,
+                succeeded_blocks: (1000..=1005).collect(),
+                failed_blocks: vec![],
+            };
+            let mut delivery = BlockDeliveryTracker::default();
+            let rec_coord = RecoveryCoordinator::new(100);
+            let (rec_tx, mut rec_rx) = mpsc::channel(16);
+            let pending = reconcile_startup_handoff(
+                &backfill,
+                &mut delivery,
+                &rec_coord,
+                &rec_tx,
+                vec![mk_hdr(1009)],
+                None,
+            )
+            .await;
+            assert_eq!(pending.map(|e| e.block_number), Some(1009));
+            let mut queued = Vec::new();
+            while let Ok(b) = rec_rx.try_recv() {
+                queued.push(b);
+            }
+            assert_eq!(queued, vec![1006, 1007, 1008]);
+        }
+
+        // 5. Duplicate headers already covered by startup backfill ([1003, 1004, 1005]) -> ignored
+        {
+            let backfill = LiveBackfillResult {
+                stream_start: 1000,
+                reconciled_head: 1005,
+                succeeded_blocks: (1000..=1005).collect(),
+                failed_blocks: vec![],
+            };
+            let mut delivery = BlockDeliveryTracker::default();
+            let rec_coord = RecoveryCoordinator::new(100);
+            let (rec_tx, mut rec_rx) = mpsc::channel(16);
+            let pending = reconcile_startup_handoff(
+                &backfill,
+                &mut delivery,
+                &rec_coord,
+                &rec_tx,
+                vec![mk_hdr(1003), mk_hdr(1004), mk_hdr(1005)],
+                None,
+            )
+            .await;
+            assert!(pending.is_none());
+            assert!(rec_rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failed_backfill_block_recovered_and_exhausted_retries() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_backfill_retry_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        // Part 1: Failed backfill block (1002) is scheduled via rec_coord, recovered, and advances cursor to 1005
+        {
+            let store = DataCompletenessStore::new(&db).unwrap();
+            store.initialize_live_baseline(8453, "bf_retry_ok", 1000).unwrap();
+            drop(store);
+
+            let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
+            let cp_handle = cp.handle().unwrap();
+            let (_sh_tx, mut sh_rx) = watch::channel(false);
+
+            let bf = prepare_and_backfill_live_stream(
+                &db,
+                &cp_handle,
+                8453,
+                "bf_retry_ok",
+                1005,
+                &mut sh_rx,
+                None,
+                |blk| async move {
+                    if blk == 1002 {
+                        Err(anyhow::anyhow!("429 Too Many Requests"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(bf.failed_blocks, vec![1002]);
+            assert_eq!(bf.succeeded_blocks, vec![1000, 1001, 1003, 1004, 1005]);
+
+            let mut delivery = BlockDeliveryTracker::default();
+            let rec_coord = RecoveryCoordinator::new(100);
+            let (rec_tx, mut rec_rx) = mpsc::channel(16);
+            let _ = reconcile_startup_handoff(&bf, &mut delivery, &rec_coord, &rec_tx, vec![], None).await;
+            let missed = rec_rx.try_recv().unwrap();
+            assert_eq!(missed, 1002);
+            // Duplicate enqueue for 1002 must be prevented
+            assert!(!rec_coord.try_enqueue(1002, &rec_tx, None).await);
+
+            let mut rec_tracker = BlockDeliveryTracker::default();
+            assert!(rec_coord.try_start_work(missed, None).await);
+            let out = recover_missed_blocks_with(&mut rec_tracker, &[missed], None, |_b, _id| async { Ok(()) }).await;
+            assert_eq!(out, vec![(1002, true)]);
+            enqueue_checkpoint_lossless(
+                &cp_handle,
+                8453,
+                "bf_retry_ok",
+                bf.stream_start,
+                OPEN_ENDED_RANGE_END,
+                missed,
+            )
+            .await
+            .unwrap();
+            rec_coord.finish_work(missed, true, None).await;
+
+            drop(cp_handle);
+            let st = cp.shutdown_and_drain().unwrap();
+            assert_eq!(st.last_contiguous_block, Some(1005));
+        }
+
+        // Part 2: Exhausted retries on failed backfill block (2002) keep contiguous cursor blocked at 2001
+        {
+            let store = DataCompletenessStore::new(&db).unwrap();
+            store.initialize_live_baseline(8453, "bf_retry_fail", 2000).unwrap();
+            drop(store);
+
+            let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
+            let cp_handle = cp.handle().unwrap();
+            let (_sh_tx, mut sh_rx) = watch::channel(false);
+
+            let bf = prepare_and_backfill_live_stream(
+                &db,
+                &cp_handle,
+                8453,
+                "bf_retry_fail",
+                2004,
+                &mut sh_rx,
+                None,
+                |blk| async move {
+                    if blk == 2002 {
+                        Err(anyhow::anyhow!("missing trie node"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(bf.failed_blocks, vec![2002]);
+
+            let mut delivery = BlockDeliveryTracker::default();
+            let rec_coord = RecoveryCoordinator::new(100);
+            let (rec_tx, mut rec_rx) = mpsc::channel(16);
+            let _ = reconcile_startup_handoff(&bf, &mut delivery, &rec_coord, &rec_tx, vec![], None).await;
+            let missed = rec_rx.try_recv().unwrap();
+            let mut rec_tracker = BlockDeliveryTracker::default();
+            assert!(rec_coord.try_start_work(missed, None).await);
+            let out = recover_missed_blocks_with(&mut rec_tracker, &[missed], None, |_b, _id| async {
+                Err(anyhow::anyhow!("missing trie node"))
+            })
+            .await;
+            assert_eq!(out, vec![(2002, false)]);
+            rec_coord.finish_work(missed, false, None).await;
+
+            drop(cp_handle);
+            let st = cp.shutdown_and_drain().unwrap();
+            assert_eq!(st.last_contiguous_block, Some(2001));
+        }
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn test_async_checkpoint_queue_saturation_no_starvation() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_async_cp_sat_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        // Capacity=1 maximizes queue saturation while sibling Tokio task runs on the same current_thread runtime
+        let cp = CheckpointPersistenceWorker::spawn(&db, 1).unwrap();
+        let cp_handle = cp.handle().unwrap();
+
+        let sibling_ticks = Arc::new(AtomicU64::new(0));
+        let ticks_clone = Arc::clone(&sibling_ticks);
+        let sibling = tokio::spawn(async move {
+            for _ in 0..10 {
+                ticks_clone.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        for blk in 100..=124 {
+            enqueue_checkpoint_lossless(
+                &cp_handle,
+                8453,
+                "async_sat",
+                100,
+                OPEN_ENDED_RANGE_END,
+                blk,
+            )
+            .await
+            .unwrap();
+        }
+        sibling.await.unwrap();
+        assert_eq!(sibling_ticks.load(Ordering::Relaxed), 10);
+
+        drop(cp_handle);
+        let st = cp.shutdown_and_drain().unwrap();
+        assert_eq!(st.persisted_blocks, 25);
+        assert_eq!(st.last_contiguous_block, Some(124));
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn test_restart_after_partial_backfill_resumes_from_first_incomplete_block() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("cryp_partial_bf_restart_{}.db", std::process::id()));
+        let db = p.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&db);
+
+        // Run 1: baseline=3000, head=3005, block 3003 fails -> 3004 & 3005 succeed, contiguous cursor stops at 3002
+        {
+            let store = DataCompletenessStore::new(&db).unwrap();
+            store.initialize_live_baseline(8453, "partial_bf", 3000).unwrap();
+            drop(store);
+
+            let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
+            let cp_handle = cp.handle().unwrap();
+            let (_sh_tx, mut sh_rx) = watch::channel(false);
+            let bf = prepare_and_backfill_live_stream(
+                &db,
+                &cp_handle,
+                8453,
+                "partial_bf",
+                3005,
+                &mut sh_rx,
+                None,
+                |blk| async move {
+                    if blk == 3003 {
+                        Err(anyhow::anyhow!("transient transport timeout"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(bf.failed_blocks, vec![3003]);
+            drop(cp_handle);
+            let st = cp.shutdown_and_drain().unwrap();
+            assert_eq!(st.last_contiguous_block, Some(3002));
+        }
+
+        // Run 2 (restart): head=3006 -> resumes from 3003 (first genuinely incomplete block) and finishes through 3006
+        {
+            let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
+            let cp_handle = cp.handle().unwrap();
+            let (_sh_tx, mut sh_rx) = watch::channel(false);
+            let mut seen_run2 = Vec::new();
+            let bf = prepare_and_backfill_live_stream(
+                &db,
+                &cp_handle,
+                8453,
+                "partial_bf",
+                3006,
+                &mut sh_rx,
+                None,
+                |blk| {
+                    seen_run2.push(blk);
+                    async move { Ok(()) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(seen_run2, vec![3003, 3004, 3005, 3006]);
+            assert!(bf.failed_blocks.is_empty());
+            drop(cp_handle);
+            let st = cp.shutdown_and_drain().unwrap();
+            assert_eq!(st.last_contiguous_block, Some(3006));
+        }
+
+        let _ = std::fs::remove_file(&db);
     }
 }
