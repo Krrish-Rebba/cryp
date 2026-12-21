@@ -777,3 +777,13 @@
   4. **Contract & Dependency Audit:** Verified `FlashArbExecutor.sol` (`onlyOwner`, `approvedRouters` allowlist, `_activeLoanHash` reentrancy/initiator lock, `forceApprove(..., 0)` reset, balance-delta accounting, `SafeERC20`, `withdraw` restricted to `owner`) and pinned lockfiles (`Cargo.lock`, `package-lock.json`).
   5. **Review Qualification Cleanup:** Removed unmeasured `~700 KB` memory estimate comment in `bot/src/main.rs`.
 - **Verification:** `cargo test --workspace --locked --offline` (`69 passed, 0 failed`: 4 in `candidate_replay.rs`, 16 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 15 in `monitor`, 16 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`35.16s`, exit code `0`, zero warnings in project crates); Foundry CI passed (`7/7` tests). `DRY_RUN=true`, ₹0 deployed capital, no live broadcasting.
+
+
+### Step 82: Phase 0.6.15.1 — Fail-Closed Configuration Parsing (`a0c2626`)
+- **CI on `a0c2626`:** GitHub Actions run `50809767509` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50809767509`) completed with `conclusion=success` (Foundry Test Suite: 28s, Rust Test Suite: 1m8s).
+- **Fixes (`crates/shared/src/config.rs`):**
+  - **Strict boolean parsing:** Added `parse_strict_bool` accepting only `"true"`/`"false"` (case-insensitive after trimming) and rejecting empty strings, typos (`"treu"`), `"1"`, `"0"`, `"yes"`, etc. Applied to `DRY_RUN`, `RESEARCH_MODE`, and `ENABLE_FACTORY_SCAN`.
+  - **Strict loan-size parsing:** Added `parse_loan_sizes_wei` rejecting empty strings, empty entries (`"100,,200"`), invalid `u128` entries (reporting the offending entry index), and zero values instead of `filter_map` silent drops.
+  - **Complete numeric validation:** Validated `DEX_FEE_BPS <= 10_000`, `POLL_INTERVAL_MS >= 1`, `MULTICALL_MAX_CONCURRENT >= 1` (rejecting `0` rather than silently coercing), `SCALE_OUT_TARGET_INR > 0` & finite, and explicitly documented `MULTICALL_PACE_MS == 0` as permitted for uncapped local/dedicated RPCs.
+  - **Regression tests:** Added `test_strict_boolean_parsing_and_loan_sizes` and `test_from_env_fail_closed_on_malformed_booleans_and_loan_sizes` (via deterministic `from_env_with_lookup`).
+- **Verification:** `cargo test --workspace --locked --offline` (`71 passed, 0 failed`: 4 in `candidate_replay.rs`, 16 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 15 in `monitor`, 18 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`34.82s`, exit code `0`, zero warnings in project crates); Foundry CI passed (`7/7` tests). `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
