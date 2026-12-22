@@ -482,6 +482,34 @@ fn truncate_error_summary(raw: &str, max_chars: usize) -> String {
     }
 }
 
+async fn await_checkpoint_ack<F>(
+    ack: &std::sync::atomic::AtomicU8,
+    is_worker_exited: F,
+    block_number: u64,
+) -> Result<()>
+where
+    F: Fn() -> bool,
+{
+    loop {
+        match ack.load(Ordering::Acquire) {
+            1 => return Ok(()),
+            2 => anyhow::bail!("Checkpoint SQLite write failed for block {block_number}"),
+            _ => {
+                if is_worker_exited() {
+                    match ack.load(Ordering::Acquire) {
+                        1 => return Ok(()),
+                        2 => anyhow::bail!("Checkpoint SQLite write failed for block {block_number}"),
+                        _ => anyhow::bail!(
+                            "CheckpointPersistenceWorker terminated unexpectedly before acknowledging block {block_number}"
+                        ),
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+}
+
 /// Cooperative, non-blocking lossless checkpoint enqueue with durable SQLite write confirmation.
 /// Uses `try_enqueue_block_completed_with_ack` and yields via `tokio::time::sleep` until the
 /// background worker confirms SQLite commit (`ack == 1`), or returns `Err` on write failure (`ack == 2`).
@@ -505,24 +533,7 @@ pub async fn enqueue_checkpoint_lossless_confirmed(
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     };
-    loop {
-        match ack.load(Ordering::Acquire) {
-            1 => return Ok(()),
-            2 => anyhow::bail!("Checkpoint SQLite write failed for block {block_number}"),
-            _ => {
-                if cp.is_worker_exited() {
-                    match ack.load(Ordering::Acquire) {
-                        1 => return Ok(()),
-                        2 => anyhow::bail!("Checkpoint SQLite write failed for block {block_number}"),
-                        _ => anyhow::bail!(
-                            "CheckpointPersistenceWorker terminated unexpectedly before acknowledging block {block_number}"
-                        ),
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        }
-    }
+    await_checkpoint_ack(&ack, || cp.is_worker_exited(), block_number).await
 }
 
 /// Cooperative, non-blocking lossless checkpoint enqueue for async Tokio tasks.
@@ -5213,38 +5224,27 @@ mod tests {
         let _ = std::fs::remove_file(&db);
     }
 
-    // Phase 0.7.0.2.5 Requirement 3: Worker unexpected termination cannot leave ack pending forever
+    // Phase 0.7.0.2.5 Requirement 3: Already-pending ack waiter returns Err when worker exits
     #[tokio::test]
     async fn test_checkpoint_ack_fails_if_worker_terminates_unexpectedly() {
-        let mut p = std::env::temp_dir();
-        p.push(format!("cryp_ack_exit_{}.db", std::process::id()));
-        let db = p.to_string_lossy().to_string();
-        let _ = std::fs::remove_file(&db);
+        let ack = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        let cp = CheckpointPersistenceWorker::spawn(&db, 4).unwrap();
-        let cp_handle = cp.handle().unwrap();
-        // Simulate unexpected worker termination while handle is still held
-        cp_handle.simulate_worker_exit_for_test();
+        let ack_w = Arc::clone(&ack);
+        let exited_w = Arc::clone(&exited);
+        let waiter = tokio::spawn(async move {
+            await_checkpoint_ack(&ack_w, || exited_w.load(Ordering::Acquire), 100).await
+        });
 
-        let err = tokio::time::timeout(
-            Duration::from_secs(1),
-            enqueue_checkpoint_lossless_confirmed(
-                &cp_handle,
-                8453,
-                "ack_exit",
-                100,
-                OPEN_ENDED_RANGE_END,
-                100,
-            ),
-        )
-        .await
-        .expect("enqueue_checkpoint_lossless_confirmed hung after worker exit")
-        .unwrap_err();
-        assert!(err.to_string().contains("terminated") || err.to_string().contains("disconnected"));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        exited.store(true, Ordering::Release);
 
-        drop(cp_handle);
-        let _ = cp.shutdown_and_drain().unwrap();
-        let _ = std::fs::remove_file(&db);
+        let err = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("await_checkpoint_ack hung after worker exit")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("terminated unexpectedly"));
     }
 
     // Phase 0.7.0.2.5 Follow-up Test 2: Recovery worker panics during startup backpressure

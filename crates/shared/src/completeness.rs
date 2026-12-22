@@ -883,11 +883,6 @@ impl CheckpointPersistenceHandle {
         self.worker_exited.load(Ordering::Acquire)
     }
 
-    #[doc(hidden)]
-    pub fn simulate_worker_exit_for_test(&self) {
-        self.worker_exited.store(true, Ordering::Release);
-    }
-
     pub fn stats(&self) -> CheckpointWorkerStats {
         CheckpointWorkerStats {
             persisted_blocks: self.persisted_blocks.load(Ordering::Relaxed),
@@ -1079,11 +1074,6 @@ impl CheckpointPersistenceWorker {
 
     pub fn is_worker_exited(&self) -> bool {
         self.worker_exited.load(Ordering::Acquire)
-    }
-
-    #[doc(hidden)]
-    pub fn simulate_worker_exit_for_test(&self) {
-        self.worker_exited.store(true, Ordering::Release);
     }
 
     pub fn stats(&self) -> CheckpointWorkerStats {
@@ -1329,6 +1319,7 @@ mod tests {
         assert_eq!(ack_100.load(Ordering::Acquire), 1);
 
         // Block 101 is dequeued and panics the real worker thread before SQLite write or ack!
+        // Start a concurrent waiter that observes ack_101 == 0 and blocks until worker_exited unblocks it.
         let ack_101 = cp_handle
             .try_enqueue_block_completed_with_ack(
                 8453,
@@ -1339,16 +1330,34 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+        let waiter_handle_cp = cp_handle.clone();
+        let ack_for_waiter = Arc::clone(&ack_101);
+        let waiter = std::thread::spawn(move || -> Result<()> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match ack_for_waiter.load(Ordering::Acquire) {
+                    1 => return Ok(()),
+                    2 => bail!("Checkpoint SQLite write failed for block 101"),
+                    _ => {
+                        if waiter_handle_cp.is_worker_exited() {
+                            match ack_for_waiter.load(Ordering::Acquire) {
+                                1 => return Ok(()),
+                                2 => bail!("Checkpoint SQLite write failed for block 101"),
+                                _ => bail!("CheckpointPersistenceWorker terminated unexpectedly before acknowledging block 101"),
+                            }
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            bail!("Timed out waiting for worker exit");
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            }
+        });
 
-        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !cp_handle.is_worker_exited() {
-            assert!(
-                std::time::Instant::now() < exit_deadline,
-                "WorkerExitGuard did not set worker_exited after real panic"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        // Ack for 101 remained pending (0) while worker_exited became true -> caller unblocks with Err
+        let waiter_err = waiter.join().unwrap().unwrap_err();
+        assert!(waiter_err.to_string().contains("terminated unexpectedly"));
+        assert!(cp_handle.is_worker_exited());
         assert_eq!(ack_101.load(Ordering::Acquire), 0);
         assert!(cp_handle
             .try_enqueue_block_completed_with_ack(
