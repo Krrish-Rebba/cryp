@@ -926,3 +926,12 @@
   - `test_prod_orchestration_recovery_worker_panic_during_startup_backpressure`: recovery worker panics on startup block `1001` with `rec_capacity=1` and 15 failed backfill blocks; `run_ws_monitor_lifecycle` exits promptly with `Err`, stops & joins `recv_handle`, and keeps SQLite cursor at `Some(1000)`.
   - `test_prod_orchestration_recovery_worker_panic_during_normal_monitoring`: recovery worker panics on gap block `1002` during normal monitoring; `tokio::select!` detects the panic, returns `Err`, stops & joins `recv_handle`, and keeps SQLite cursor at `Some(1001)`.
 - **Verification:** `cargo test --workspace --locked --offline` (`110 passed, 0 failed`: 4 in `candidate_replay.rs`, 22 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 44 in `monitor`, 22 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`45.86s`, exit code `0`, zero warnings in project crates); Foundry CI passed. `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+
+### Step 92: Phase 0.7.0.2.5 Cleanup — Scope Panic Hook to `#[cfg(test)]` & Direct Panic Assertion (`9a67f89`)
+- **CI on `9a67f89`:** GitHub Actions run `50841300715` (`https://github.com/Krrish-Rebba/cryp/actions/runs/50841300715`) completed with `conclusion=success` (Rust Test Suite: 1m29s, Foundry Test Suite: 24s).
+- **Cleanup (`crates/shared/src/completeness.rs`, `crates/monitor/src/lib.rs`):**
+  1. Removed `pub fn spawn_with_panic_on_block_for_test` from the production API in `crates/shared/src/completeness.rs`, scoping it to `#[cfg(test)]`.
+  2. Moved `test_real_checkpoint_worker_panic_after_dequeue_unblocks_ack_and_preserves_cursor` into `crates/shared/src/completeness.rs` (`mod tests`), verifying `WorkerExitGuard::drop()` sets `worker_exited = true` after real thread panic on block `101` while `ack_101` remains `0` and the SQLite cursor stays at `Some(100)`.
+  3. Strengthened `test_prod_orchestration_recovery_worker_panic_during_startup_backpressure` in `crates/monitor/src/lib.rs` to assert `err_msg.contains("Recovery worker panicked")` directly.
+- **Verification:** `cargo test --workspace --locked --offline` (`110 passed, 0 failed`: 4 in `candidate_replay.rs`, 22 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 43 in `monitor`, 23 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`46.45s`, exit code `0`, zero warnings in project crates); Foundry CI passed. `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
