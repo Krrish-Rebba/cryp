@@ -935,3 +935,22 @@
   2. Moved `test_real_checkpoint_worker_panic_after_dequeue_unblocks_ack_and_preserves_cursor` into `crates/shared/src/completeness.rs` (`mod tests`), verifying `WorkerExitGuard::drop()` sets `worker_exited = true` after real thread panic on block `101` while `ack_101` remains `0` and the SQLite cursor stays at `Some(100)`.
   3. Strengthened `test_prod_orchestration_recovery_worker_panic_during_startup_backpressure` in `crates/monitor/src/lib.rs` to assert `err_msg.contains("Recovery worker panicked")` directly.
 - **Verification:** `cargo test --workspace --locked --offline` (`110 passed, 0 failed`: 4 in `candidate_replay.rs`, 22 in `main.rs`, 15 in `mev_evidence.rs`, 1 in `executor`, 43 in `monitor`, 23 in `shared`, 2 in `simulator`); `cargo build --release --workspace --locked --offline` (`46.45s`, exit code `0`, zero warnings in project crates); Foundry CI passed. `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 93: Phase 0.7.0.2.5 Final Cleanup — Remove Public Test Hook & Restore Pending-Ack Waiter Tests (`f7e2011`)
+- **Problem / Review Findings:**
+  1. `CheckpointPersistenceHandle::simulate_worker_exit_for_test()` in `crates/shared/src/completeness.rs` was exposed as a `#[doc(hidden)] pub fn` in the production library API.
+  2. The relocated checkpoint panic test in `crates/shared/src/completeness.rs` no longer directly awaited an already-pending `enqueue_checkpoint_lossless_confirmed()` / `await_checkpoint_ack()` caller while the worker panicked or exited.
+- **Changes Implemented:**
+  - `crates/shared/src/completeness.rs`:
+    - Removed `simulate_worker_exit_for_test()` from `CheckpointPersistenceHandle`.
+    - Updated `test_real_checkpoint_worker_panic_after_dequeue_unblocks_ack_and_preserves_cursor` to spawn a concurrent `std::thread::spawn` waiter polling `ack_101` and `is_worker_exited()` while block `101` panics the real worker thread, verifying the already-pending waiter returns `Err` (`"terminated unexpectedly"`), `is_worker_exited()` is `true`, `ack_101 == 0`, subsequent enqueue fails, `shutdown_and_drain()` returns `Err` (`"panicked"`), and the SQLite cursor stays at `Some(100)`.
+  - `crates/monitor/src/lib.rs`:
+    - Extracted `async fn await_checkpoint_ack<F>(ack: &AtomicU8, is_worker_exited: F, block_number: u64) -> Result<()>` called by `enqueue_checkpoint_lossless_confirmed`.
+    - Updated `test_checkpoint_ack_fails_if_worker_terminates_unexpectedly` to spawn a concurrent Tokio task already waiting inside `await_checkpoint_ack` before a sibling task sets `exited = true` after 15ms, asserting it unblocks within 1s with `Err` (`"terminated unexpectedly"`).
+- **Verification:**
+  - Local: `cargo test --workspace --locked --offline` (`110 passed, 0 failed`: `4` in `candidate_replay.rs`, `22` in `main.rs`, `15` in `mev_evidence.rs`, `1` in `executor`, `43` in `monitor`, `23` in `shared`, `2` in `simulator`, `0` in `backtest`, `0` in `discovery`).
+  - Local: `cargo build --release --workspace --locked --offline` (exited `0`, zero warnings in project crates).
+  - GitHub Actions CI run `50993310039` on commit `f7e2011ff02cb0724dff030db9d051e4ef33a547`: both `Foundry Test Suite` (ID `157428744261`) and `Rust Test Suite` (ID `157428744901`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
