@@ -1012,3 +1012,29 @@
   - Local `cargo build --release --workspace --locked --offline`: exited `0`.
   - GitHub Actions CI run `51531473897` on commit `c958a418aa3cea04aa96b2e774d0573f8a51da7f`: both `Foundry Test Suite` (ID `159258617344`) and `Rust Test Suite` (ID `159258617702`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 97: Phase 0.7.2 — Transaction Cost Reconstruction & Strict Cost Provenance (`d3a0f14`)
+- **Objective:** Reconstruct transaction costs from actual transaction receipts and block data while keeping actual L1 fees, L2 execution fees, priority fees, and estimates strictly distinct, and ensuring missing cost data remains `Unknown` rather than silently becoming zero.
+- **Changes Implemented:**
+  - `crates/shared/src/tx_cost.rs` (exported via `crates/shared/src/lib.rs`, with `serde_json = "1.0"` in `crates/shared/Cargo.toml`):
+    - `ReconstructedAmount` (`Actual { wei, source }`, `Estimated { wei, source }`, `Unknown { reason }`) and `CostSource` (`ActualReceipt`, `ActualBlockAndReceipt`, `EstimatedGasPriceOracle`).
+    - `CostCompleteness` (`ActualComplete`, `EstimateAssisted { notes }`, `Incomplete { missing }`).
+    - `parse_receipt_cost_fields` and `reconstruct_tx_cost_from_parts`:
+      - Reconstructs `l2_execution_fee`, `l2_base_fee`, `priority_fee_per_gas`, `priority_fee_total`, and `l1_data_fee` with `checked_mul`/`checked_add`.
+      - Uses receipt `l1Fee` as authoritative `Actual` without overwriting with oracle estimates; only falls back to `IGasPriceOracleCost::getL1Fee` as `Estimated` when receipt `l1Fee` is absent.
+      - Keeps `total_actual_only_wei` strictly `None` unless `CostCompleteness::ActualComplete`, and keeps `total_with_estimates_wei` `None` whenever any required component is `Unknown`.
+      - Provides `net_profit_actual_wei` and `net_profit_with_estimates_wei` so net-profit evidence never treats missing costs as zero.
+    - `reconstruct_tx_cost_from_rpc`: fetches `eth_getTransactionReceipt`, block `baseFeePerGas`, and (only if `l1Fee` is absent) `eth_getTransactionByHash` + historical `getL1Fee`.
+  - `bot/src/bin/tx_cost_reconstruct.rs`:
+    - Read-only CLI tool to reconstruct and inspect transaction costs from Base Mainnet receipts (`--tx <hash>` or `--sample-latest <n>`, optional `--gross-wei`, `--json`).
+  - `crates/shared/src/pool_state.rs`:
+    - Made `validate_and_decode_cl_tick_return` private (`fn`) per Phase 0.7.1.1 review cleanup note.
+- **Verification:**
+  - Local `cargo test --workspace --locked --offline`: `128` tests passed, `0` failed (`39` in `shared`, including `4` new `tx_cost` unit tests; `1` in `tx_cost_reconstruct.rs`; `1` in `pool_state_validate.rs`; `43` in `monitor`; `22` in `main.rs`; `15` in `mev_evidence.rs`; `4` in `candidate_replay.rs`; `2` in `simulator`; `1` in `executor`).
+  - Live read-only Base Mainnet reconstruction (`tx_cost_reconstruct.exe --rpc-url https://base-rpc.publicnode.com --sample-latest 3` on block `74529987`):
+    - Two system/deposit transactions (`effectiveGasPrice=0 < baseFeePerGas=5000000`) were fail-closed classified as `Incomplete` with `priority_fee_per_gas = Unknown`.
+    - User transaction `0x63721f7d651b667baff5106b2ed422568cd7068a54f62dc64ea1ebae3f1e10c9` reconstructed as `ActualComplete` (`l2_fee=4971525418967`, `priority_fee_per_gas=16509557`, `l1_data_fee=1179835927`, `total_actual_only_wei=Some(4972705254894)`).
+  - GitHub Actions CI run `51533743964` on commit `d3a0f1476f0c55899bae3fe3a2a00c63f6504f91`: both `Rust Test Suite` (ID `159265988494`) and `Foundry Test Suite` (ID `159265989015`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
