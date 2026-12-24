@@ -481,7 +481,6 @@ async fn main() -> Result<()> {
     let cost_assumptions = ReplayCostAssumptions {
         assumed_gas_units: 320_000,
         assumed_priority_fee_wei: 10_000_000,
-        execution_delay_blocks: 1,
         l1_calldata_scenario_note:
             "Synthetic 452-byte 0xaa calldata L1 oracle estimate; excludes RLP envelope and actual execution calldata"
                 .to_string(),

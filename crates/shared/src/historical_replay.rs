@@ -162,7 +162,6 @@ pub struct ReplayRouteSpec {
 pub struct ReplayCostAssumptions {
     pub assumed_gas_units: u128,
     pub assumed_priority_fee_wei: u128,
-    pub execution_delay_blocks: u64,
     pub l1_calldata_scenario_note: String,
 }
 
@@ -917,7 +916,6 @@ mod tests {
         ReplayCostAssumptions {
             assumed_gas_units: 200_000,
             assumed_priority_fee_wei: 10_000_000,
-            execution_delay_blocks: 1,
             l1_calldata_scenario_note:
                 "Synthetic 452-byte 0xaa calldata L1 oracle estimate; excludes RLP envelope"
                     .to_string(),
@@ -1177,7 +1175,8 @@ mod tests {
         )
         .unwrap();
 
-        // (101 -> 102) uses block 102's 500 bps financing fee (500_000_000_000_000 wei)
+        // (101 -> 102) uses block 102's 500 bps financing fee (500_000_000_000_000 wei),
+        // never observation block 101's 0 bps fee!
         assert_eq!(
             rep.records[0].report.verdict,
             VerificationVerdict::VerifiedProfitable
@@ -1190,6 +1189,32 @@ mod tests {
         // (102 -> 103) rejects due to block 103's mismatched financing block_hash
         assert!(matches!(
             rep.records[1].report.verdict,
+            VerificationVerdict::Rejected(VerificationRejection::IncompleteCostEvidence { .. })
+        ));
+
+        // Prove observation block 0 bps cannot rescue an execution block with Unknown financing
+        let mut ds_obs_0_exec_unk = dataset;
+        ds_obs_0_exec_unk.blocks.truncate(2);
+        ds_obs_0_exec_unk.blocks[1].financing = BlockFinancingEvidence {
+            lender: "BalancerV2".to_string(),
+            block_number: 102,
+            block_hash: hash(102),
+            source_contract: addr(0xBA),
+            fee_evidence: FinancingFeeEvidence::Unknown {
+                reason: "historical RPC failed at 102".to_string(),
+            },
+        };
+        let rep_unk = replay_historical_dataset(
+            &ds_obs_0_exec_unk,
+            &build_v2_routes(),
+            &[10_000_000_000_000_000_u128],
+            &policy,
+            &default_cost_assumptions(),
+        )
+        .unwrap();
+        assert_eq!(rep_unk.candidates_verified_profitable, 0);
+        assert!(matches!(
+            rep_unk.records[0].report.verdict,
             VerificationVerdict::Rejected(VerificationRejection::IncompleteCostEvidence { .. })
         ));
     }
@@ -1274,6 +1299,9 @@ mod tests {
 
     #[test]
     fn test_execution_parent_hash_inconsistency_fails_closed() {
+        // Even with a profitable arb spread at block 101 AND synthetic profitable quotes at 102,
+        // a parent-hash mismatch (reorg) at execution block 102 MUST fail closed and NEVER
+        // increment candidates_verified_profitable.
         let dataset = HistoricalReplayDataset {
             chain_id: 8453,
             baseline_block: 100,
@@ -1288,7 +1316,19 @@ mod tests {
                     estimated_l1_fee_wei: Some(1_000_000_000),
                     estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
                     financing: mk_fin(101, 0),
-                    events: vec![],
+                    events: vec![PoolLogEvent {
+                        key: PoolEventKey {
+                            block_number: 101,
+                            tx_index: 0,
+                            log_index: 0,
+                        },
+                        block_hash: hash(101),
+                        pool_address: addr(0x20),
+                        kind: PoolEventKind::V2Sync {
+                            reserve0: 2_000_000_000_000_000_000,
+                            reserve1: 500_000_000_000_000_000,
+                        },
+                    }],
                     recorded_quotes: vec![],
                 },
                 RecordedBlockData {
@@ -1320,10 +1360,79 @@ mod tests {
         .unwrap();
         assert_eq!(rep.blocks_with_gaps_or_reorgs, 1);
         assert_eq!(rep.candidates_verified_profitable, 0);
-        assert_eq!(
-            rep.rejection_breakdown.get("PoolStateUnavailable"),
-            Some(&1)
-        );
+        assert!(matches!(
+            rep.records[0].report.verdict,
+            VerificationVerdict::Rejected(VerificationRejection::PoolStateUnavailable { .. })
+        ));
+    }
+
+    #[test]
+    fn test_non_contiguous_execution_block_rejected_as_not_executable() {
+        // Blocks [101, 103] (missing 102): even with an arb spread at 101, (101 -> 103) is
+        // non-contiguous and MUST fail closed as PoolStateUnavailable, not executable.
+        let dataset = HistoricalReplayDataset {
+            chain_id: 8453,
+            baseline_block: 100,
+            baseline_block_hash: hash(100),
+            initial_pools: build_two_v2_initial_pools(),
+            blocks: vec![
+                RecordedBlockData {
+                    block_number: 101,
+                    block_hash: hash(101),
+                    parent_hash: hash(100),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(101, 0),
+                    events: vec![PoolLogEvent {
+                        key: PoolEventKey {
+                            block_number: 101,
+                            tx_index: 0,
+                            log_index: 0,
+                        },
+                        block_hash: hash(101),
+                        pool_address: addr(0x20),
+                        kind: PoolEventKind::V2Sync {
+                            reserve0: 2_000_000_000_000_000_000,
+                            reserve1: 500_000_000_000_000_000,
+                        },
+                    }],
+                    recorded_quotes: vec![],
+                },
+                RecordedBlockData {
+                    block_number: 103, // Gap: block 102 missing!
+                    block_hash: hash(103),
+                    parent_hash: hash(102),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(103, 0),
+                    events: vec![],
+                    recorded_quotes: vec![],
+                },
+            ],
+        };
+        let policy = VerificationPolicy {
+            max_signal_age_blocks: 2,
+            min_net_profit_wei: 1,
+            allow_estimate_assisted_costs: true,
+            min_priority_fee_per_gas_wei: None,
+        };
+        let rep = replay_historical_dataset(
+            &dataset,
+            &build_v2_routes(),
+            &[10_000_000_000_000_000_u128],
+            &policy,
+            &default_cost_assumptions(),
+        )
+        .unwrap();
+        assert_eq!(rep.blocks_with_gaps_or_reorgs, 1);
+        assert_eq!(rep.candidates_verified_profitable, 0);
+        assert!(matches!(
+            rep.records[0].report.verdict,
+            VerificationVerdict::Rejected(VerificationRejection::PoolStateUnavailable { .. })
+        ));
+        assert_eq!(rep.records[1].execution_block, None);
     }
 
     #[test]
