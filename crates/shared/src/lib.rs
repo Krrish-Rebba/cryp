@@ -1,6 +1,7 @@
 pub mod calldata;
 pub mod completeness;
 pub mod config;
+pub mod historical_replay;
 pub mod ledger;
 pub mod opportunity_verifier;
 pub mod pool_state;

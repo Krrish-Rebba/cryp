@@ -1,0 +1,392 @@
+use alloy::eips::BlockId;
+use alloy::primitives::{Address, Bytes};
+use alloy::providers::{Provider, ProviderBuilder};
+use alloy::rpc::types::Filter;
+use anyhow::{bail, Context, Result};
+use shared::config::redact_url_credentials;
+use shared::historical_replay::{
+    replay_historical_dataset, HistoricalReplayDataset, InitialPoolSnapshot, RecordedBlockData,
+    RecordedPairQuote, ReplayCostAssumptions, ReplayRouteSpec,
+};
+use shared::opportunity_verifier::{quote_leg_at_block, VerificationPolicy, VerifiedSwapLeg};
+use shared::pool_state::{
+    decode_pool_log, fetch_pool_state_at_block, IAerodromeCLPoolState, IUniswapV3PoolState,
+    PoolId, PoolLogEvent, PoolProtocol,
+};
+use shared::tx_cost::{CostSource, IGasPriceOracleCost, BASE_GAS_PRICE_ORACLE_ADDRESS};
+use std::collections::HashMap;
+use std::str::FromStr;
+use tracing::info;
+
+const BASE_CHAIN_ID: u64 = 8453;
+const DEFAULT_RPC_URL: &str = "https://base-rpc.publicnode.com";
+const WETH_BASE: &str = "0x4200000000000000000000000000000000000006";
+const USDC_BASE: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const UNI_V3_POOL_WETH_USDC: &str = "0xd0b53d9277642d899df5c87a3966a349a798f224";
+const UNI_V3_QUOTER_V2: &str = "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a";
+const UNI_V3_FACTORY: &str = "0x33128a8fc17869897dce68ed026d694621f6fdfd";
+const AERO_CL_POOL_WETH_USDC: &str = "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59";
+const AERO_CL_QUOTER: &str = "0x254cF9E1E6e233aa1AC962CB9B05b2cfeAaE15b0";
+const AERO_CL_FACTORY: &str = "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliArgs {
+    record: bool,
+    rpc_url: String,
+    from_block: Option<u64>,
+    to_block: Option<u64>,
+    blocks: u64,
+    pace_ms: u64,
+    loan_wei: u128,
+    dataset_path: String,
+    report_out: Option<String>,
+}
+
+fn parse_cli_args<I, S>(args: I) -> Result<CliArgs>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut record = false;
+    let mut rpc_url = std::env::var("RPC_URL").unwrap_or_else(|_| DEFAULT_RPC_URL.to_string());
+    let mut from_block = None;
+    let mut to_block = None;
+    let mut blocks = 3_u64;
+    let mut pace_ms = 250_u64;
+    let mut loan_wei = 100_000_000_000_000_000_u128; // 0.1 WETH
+    let mut dataset_path = "replay_dataset.json".to_string();
+    let mut report_out = None;
+
+    let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    let mut i = 1;
+    while i < items.len() {
+        match items[i].as_str() {
+            "--record" => record = true,
+            "--rpc-url" => {
+                i += 1;
+                rpc_url = items.get(i).context("--rpc-url requires a value")?.clone();
+            }
+            "--from-block" => {
+                i += 1;
+                from_block = Some(items.get(i).context("--from-block requires a value")?.parse()?);
+            }
+            "--to-block" => {
+                i += 1;
+                to_block = Some(items.get(i).context("--to-block requires a value")?.parse()?);
+            }
+            "--blocks" => {
+                i += 1;
+                blocks = items.get(i).context("--blocks requires a value")?.parse()?;
+            }
+            "--pace-ms" => {
+                i += 1;
+                pace_ms = items.get(i).context("--pace-ms requires a value")?.parse()?;
+            }
+            "--loan-wei" => {
+                i += 1;
+                loan_wei = items.get(i).context("--loan-wei requires a value")?.parse()?;
+            }
+            "--dataset" | "--out" => {
+                i += 1;
+                dataset_path = items.get(i).context("--dataset/--out requires a path")?.clone();
+            }
+            "--report-out" => {
+                i += 1;
+                report_out = Some(items.get(i).context("--report-out requires a path")?.clone());
+            }
+            other => bail!("Unknown argument '{other}'"),
+        }
+        i += 1;
+    }
+
+    Ok(CliArgs {
+        record,
+        rpc_url,
+        from_block,
+        to_block,
+        blocks: blocks.max(1),
+        pace_ms,
+        loan_wei,
+        dataset_path,
+        report_out,
+    })
+}
+
+fn default_routes() -> Result<Vec<ReplayRouteSpec>> {
+    let weth = Address::from_str(WETH_BASE)?;
+    let usdc = Address::from_str(USDC_BASE)?;
+    let v3_leg = VerifiedSwapLeg {
+        pool: Address::from_str(UNI_V3_POOL_WETH_USDC)?,
+        protocol: PoolProtocol::UniswapV3,
+        router_or_quoter: Address::from_str(UNI_V3_QUOTER_V2)?,
+        factory: Address::from_str(UNI_V3_FACTORY)?,
+        fee_or_tick_spacing: 500,
+        stable: false,
+    };
+    let aero_leg = VerifiedSwapLeg {
+        pool: Address::from_str(AERO_CL_POOL_WETH_USDC)?,
+        protocol: PoolProtocol::AerodromeCL,
+        router_or_quoter: Address::from_str(AERO_CL_QUOTER)?,
+        factory: Address::from_str(AERO_CL_FACTORY)?,
+        fee_or_tick_spacing: 100,
+        stable: false,
+    };
+    Ok(vec![
+        ReplayRouteSpec {
+            symbol: "WETH/USDC (V3->AeroCL)".to_string(),
+            borrow_token: weth,
+            intermediate_token: usdc,
+            leg1: v3_leg.clone(),
+            leg2: aero_leg.clone(),
+            flash_loan_fee_bps: 0,
+        },
+        ReplayRouteSpec {
+            symbol: "WETH/USDC (AeroCL->V3)".to_string(),
+            borrow_token: weth,
+            intermediate_token: usdc,
+            leg1: aero_leg,
+            leg2: v3_leg,
+            flash_loan_fee_bps: 0,
+        },
+    ])
+}
+
+async fn record_dataset(cli: &CliArgs, routes: &[ReplayRouteSpec]) -> Result<HistoricalReplayDataset> {
+    let url = cli.rpc_url.parse().context("Invalid --rpc-url")?;
+    let provider = ProviderBuilder::new().on_http(url);
+    let chain_id = provider.get_chain_id().await?;
+    if chain_id != BASE_CHAIN_ID {
+        bail!("Expected Base Mainnet chain_id {BASE_CHAIN_ID}, got {chain_id}");
+    }
+
+    let latest = provider.get_block_number().await?;
+    let to_block = cli.to_block.unwrap_or(latest);
+    let from_block = cli.from_block.unwrap_or_else(|| to_block.saturating_sub(cli.blocks));
+    if from_block >= to_block {
+        bail!("from_block ({from_block}) must be < to_block ({to_block})");
+    }
+
+    info!(
+        rpc = %redact_url_credentials(&cli.rpc_url),
+        from_block,
+        to_block,
+        "Recording read-only historical replay dataset"
+    );
+
+    let base_blk = provider
+        .get_block_by_number(from_block.into(), false.into())
+        .await?
+        .with_context(|| format!("Baseline block {from_block} not found"))?;
+    let base_bid = BlockId::number(from_block);
+
+    let v3_addr = Address::from_str(UNI_V3_POOL_WETH_USDC)?;
+    let aero_addr = Address::from_str(AERO_CL_POOL_WETH_USDC)?;
+    let v3_c = IUniswapV3PoolState::new(v3_addr, &provider);
+    let v3_id = PoolId::new(
+        BASE_CHAIN_ID,
+        v3_addr,
+        PoolProtocol::UniswapV3,
+        v3_c.token0().block(base_bid).call().await?._0,
+        v3_c.token1().block(base_bid).call().await?._0,
+        None,
+        Some(v3_c.fee().block(base_bid).call().await?._0.to::<u32>()),
+        None,
+        Some(v3_c.tickSpacing().block(base_bid).call().await?._0.as_i32()),
+    )?;
+    let aero_c = IAerodromeCLPoolState::new(aero_addr, &provider);
+    let aero_id = PoolId::new(
+        BASE_CHAIN_ID,
+        aero_addr,
+        PoolProtocol::AerodromeCL,
+        aero_c.token0().block(base_bid).call().await?._0,
+        aero_c.token1().block(base_bid).call().await?._0,
+        None,
+        None,
+        None,
+        Some(aero_c.tickSpacing().block(base_bid).call().await?._0.as_i32()),
+    )?;
+
+    let initial_pools = vec![
+        InitialPoolSnapshot {
+            id: v3_id.clone(),
+            state: fetch_pool_state_at_block(&provider, &v3_id, base_bid).await?,
+        },
+        InitialPoolSnapshot {
+            id: aero_id.clone(),
+            state: fetch_pool_state_at_block(&provider, &aero_id, base_bid).await?,
+        },
+    ];
+
+    let mut proto_map = HashMap::new();
+    proto_map.insert(v3_addr, PoolProtocol::UniswapV3);
+    proto_map.insert(aero_addr, PoolProtocol::AerodromeCL);
+    let addrs = vec![v3_addr, aero_addr];
+    let oracle_addr = Address::from_str(BASE_GAS_PRICE_ORACLE_ADDRESS)?;
+    let oracle = IGasPriceOracleCost::new(oracle_addr, &provider);
+    let sample_calldata = Bytes::from(vec![0xaa_u8; 452]);
+
+    let mut blocks = Vec::new();
+    for b in (from_block + 1)..=to_block {
+        if cli.pace_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(cli.pace_ms)).await;
+        }
+        let blk = provider
+            .get_block_by_number(b.into(), false.into())
+            .await?
+            .with_context(|| format!("Block {b} not found"))?;
+        let bid = BlockId::number(b);
+
+        let filter = Filter::new().address(addrs.clone()).from_block(b).to_block(b);
+        let raw_logs = provider.get_logs(&filter).await?;
+        let mut events: Vec<PoolLogEvent> = Vec::new();
+        for log in &raw_logs {
+            if let Some(&proto) = proto_map.get(&log.address()) {
+                if let Some(ev) = decode_pool_log(log, proto)? {
+                    events.push(ev);
+                }
+            }
+        }
+
+        let l1_est = u128::try_from(
+            oracle
+                .getL1Fee(sample_calldata.clone())
+                .block(bid)
+                .call()
+                .await?
+                ._0,
+        )?;
+
+        let mut recorded_quotes = Vec::new();
+        for route in routes {
+            let l1_out = quote_leg_at_block(
+                &provider,
+                &route.leg1,
+                route.borrow_token,
+                route.intermediate_token,
+                cli.loan_wei,
+                bid,
+            )
+            .await?;
+            let l2_out = quote_leg_at_block(
+                &provider,
+                &route.leg2,
+                route.intermediate_token,
+                route.borrow_token,
+                l1_out,
+                bid,
+            )
+            .await?;
+            recorded_quotes.push(RecordedPairQuote {
+                pool: route.leg1.pool,
+                token_in: route.borrow_token,
+                token_out: route.intermediate_token,
+                amount_in_wei: cli.loan_wei,
+                amount_out_wei: l1_out,
+            });
+            recorded_quotes.push(RecordedPairQuote {
+                pool: route.leg2.pool,
+                token_in: route.intermediate_token,
+                token_out: route.borrow_token,
+                amount_in_wei: l1_out,
+                amount_out_wei: l2_out,
+            });
+        }
+
+        blocks.push(RecordedBlockData {
+            block_number: b,
+            block_hash: blk.header.hash,
+            parent_hash: blk.header.parent_hash,
+            base_fee_per_gas_wei: blk.header.base_fee_per_gas.map(|x| x as u128),
+            estimated_l1_fee_wei: Some(l1_est),
+            estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+            events,
+            recorded_quotes,
+        });
+    }
+
+    Ok(HistoricalReplayDataset {
+        chain_id: BASE_CHAIN_ID,
+        baseline_block: from_block,
+        baseline_block_hash: base_blk.header.hash,
+        initial_pools,
+        blocks,
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let _ = dotenvy::dotenv();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = parse_cli_args(std::env::args())?;
+    let routes = default_routes()?;
+
+    if cli.record {
+        let dataset = record_dataset(&cli, &routes).await?;
+        let json = serde_json::to_string_pretty(&dataset)?;
+        std::fs::write(&cli.dataset_path, json)?;
+        info!(path = %cli.dataset_path, blocks = dataset.blocks.len(), "Saved recorded replay dataset");
+        return Ok(());
+    }
+
+    let raw = std::fs::read_to_string(&cli.dataset_path)
+        .with_context(|| format!("Failed to read dataset '{}'", cli.dataset_path))?;
+    let dataset: HistoricalReplayDataset = serde_json::from_str(&raw)?;
+
+    let policy = VerificationPolicy {
+        max_signal_age_blocks: 2,
+        min_net_profit_wei: 1,
+        allow_estimate_assisted_costs: true,
+        min_priority_fee_per_gas_wei: None,
+    };
+    let cost_assumptions = ReplayCostAssumptions {
+        assumed_gas_units: 320_000,
+        assumed_priority_fee_wei: 10_000_000,
+    };
+
+    let report = replay_historical_dataset(
+        &dataset,
+        &routes,
+        &[cli.loan_wei],
+        &policy,
+        &cost_assumptions,
+    )?;
+
+    let report_json = serde_json::to_string_pretty(&report)?;
+    if let Some(out_path) = &cli.report_out {
+        std::fs::write(out_path, &report_json)?;
+    } else {
+        println!("{report_json}");
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cli_args_historical_replay() {
+        let cli = parse_cli_args([
+            "historical_replay",
+            "--record",
+            "--blocks",
+            "5",
+            "--dataset",
+            "my_ds.json",
+            "--report-out",
+            "my_rep.json",
+        ])
+        .unwrap();
+        assert!(cli.record);
+        assert_eq!(cli.blocks, 5);
+        assert_eq!(cli.dataset_path, "my_ds.json");
+        assert_eq!(cli.report_out.as_deref(), Some("my_rep.json"));
+    }
+}
