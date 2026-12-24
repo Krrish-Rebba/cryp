@@ -1143,3 +1143,21 @@
   - `cargo build --release --workspace --locked --offline`: exited `0`.
   - GitHub Actions CI run `51542560992` on commit `75b29fd1fa324ff1e6a900cd9f2e6ae088a671a2`: both `Rust Test Suite` (ID `159294773935`) and `Foundry Test Suite` (ID `159294774490`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 103: Phase 0.7.4.2 Cleanup — Remove `execution_delay_blocks` & Add Reorg/Gap/Financing Regression Tests (`3d38699`)
+- **Objective:** Close the remaining configuration and regression-test items from the independent review of `75b29fd`.
+- **Changes Implemented:**
+  - `crates/shared/src/historical_replay.rs` & `bot/src/bin/historical_replay.rs`:
+    - Removed `execution_delay_blocks` from `ReplayCostAssumptions` so the report never implies configurable delay while the engine is explicitly one-block-only (`ConservativeNextBlock(obs=b, exec=b+1)`).
+  - `crates/shared/src/historical_replay.rs` (tests):
+    - Strengthened `test_execution_parent_hash_inconsistency_fails_closed` with an active arb spread at observation block `101` and parent-hash mismatch at execution block `102`, proving `candidates_verified_profitable == 0` and `PoolStateUnavailable` rejection.
+    - Added `test_non_contiguous_execution_block_rejected_as_not_executable` (`blocks = [101, 103]`, missing `102`), proving `(101 -> 103)` rejects as `PoolStateUnavailable` and trailing `103` rejects with `execution_block == None`.
+    - Strengthened `test_per_block_financing_fee_change_mismatch_and_unknown_rejected` to prove observation block `101`'s `0 bps` financing fee cannot rescue execution block `102` when `102` has `Unknown` financing evidence.
+- **Verification:**
+  - `cargo fmt --all -- --check`: passed (`0` exit code).
+  - `cargo test --workspace --locked --offline`: `148` tests passed, `0` failed (`57` in `shared`, `1` in `historical_replay.rs`, `1` in `opportunity_verify.rs`, `1` in `tx_cost_reconstruct.rs`, `1` in `pool_state_validate.rs`, `43` in `monitor`, `22` in `main.rs`, `15` in `mev_evidence.rs`, `4` in `candidate_replay.rs`, `2` in `simulator`, `1` in `executor`).
+  - `cargo build --release --workspace --locked --offline`: exited `0`.
+  - GitHub Actions CI run `51544975411` on commit `3d38699cbc1d55479157b71278a2342db791f4c6`: both `Rust Test Suite` (ID `159302765280`) and `Foundry Test Suite` (ID `159302765701`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
