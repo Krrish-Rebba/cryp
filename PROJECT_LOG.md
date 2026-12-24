@@ -1161,3 +1161,26 @@
   - `cargo build --release --workspace --locked --offline`: exited `0`.
   - GitHub Actions CI run `51544975411` on commit `3d38699cbc1d55479157b71278a2342db791f4c6`: both `Rust Test Suite` (ID `159302765280`) and `Foundry Test Suite` (ID `159302765701`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 104: Phase 0.8.0 — Same-Chain Cross-DEX Arbitrage Research Runner & Initial Multi-Route Dataset (`d4cbc61`)
+- **Objective:** Build and run a read-only multi-route, multi-loan-size same-chain cross-DEX arbitrage research pipeline on Base Mainnet to measure spread frequency, next-block persistence/decay, next-block competing pool activity, loan-size sensitivity, and hypothetical post-tax net profitability.
+- **Changes Implemented:**
+  - `crates/shared/src/historical_replay.rs`:
+    - Added `RouteResearchStats`, `LoanSizeResearchStats`, `ResearchSummary`, and `summarize_replay_report()` to aggregate `HistoricalReplayReport` and `HistoricalReplayDataset` into per-route and per-loan-size metrics (`observation_spreads`, `spreads_persisting_to_next_block`, `spreads_vanished_before_next_block`, `observation_spreads_with_next_block_pool_activity`, `verified_profitable_hypothetical`, `total_hypothetical_post_tax_net_wei`, `rejection_breakdown`, `research_verdict`, and `limitations`).
+    - Added unit test `test_research_summary_tracks_decay_competition_and_loan_size_breakdown`.
+  - `bot/src/bin/phase_0_8_research.rs`:
+    - Added read-only CLI runner covering 6 directional WETH/USDC cross-DEX routes (`V2`, `V3(500)`, `AeroCL(100)`) and 4 loan sizes (`0.01`, `0.05`, `0.10`, `0.50` WETH) with per-block Balancer V2 `getFlashLoanFeePercentage()` queries, local V2 constant-product quoting (`quote_v2_constant_product_out`), CL quoting (`quote_leg_at_block`), and `ConservativeNextBlock(obs=b, exec=b+1)` replay evaluation.
+- **Base Mainnet Empirical Run (Read-Only):**
+  - Command: `phase_0_8_research.exe --rpc-url https://base-rpc.publicnode.com --blocks 6 --pace-ms 150`
+  - Block range: `74565927..=74565933` (`6` blocks replayed, `0` gaps/reorgs)
+  - Manifest hash: `0x6745dfcd0462094540733406639478aad9f272f2cbe621cb0e572c9d6a9ede9b`
+  - Results: `144` route/size evaluations (`24` per route, `36` per loan size); `0` observation spreads; `0` spreads persisting to next block; `0` verified hypothetical profitable opportunities; `rejection_breakdown`: `NoGrossSpreadAfterFlashFee: 120`, `QuoteVerificationFailed: 24`.
+  - Verdict: `NO_HYPOTHETICAL_NET_PROFITABLE_OPPORTUNITIES_OBSERVED`.
+- **Verification:**
+  - `cargo fmt --all -- --check`: passed (`0` exit code).
+  - `cargo test --workspace --locked --offline`: `150` tests passed, `0` failed.
+  - `cargo build --release --workspace --locked --offline`: exited `0`.
+  - GitHub Actions CI run `51553630421` on commit `d4cbc610e5457eca63ae74b03f48eaf5c21c36ac`: both `Rust Test Suite` (ID `159331406248`) and `Foundry Test Suite` (ID `159331406783`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
