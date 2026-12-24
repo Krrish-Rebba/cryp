@@ -954,3 +954,24 @@
   - Local: `cargo build --release --workspace --locked --offline` (exited `0`, zero warnings in project crates).
   - GitHub Actions CI run `50993310039` on commit `f7e2011ff02cb0724dff030db9d051e4ef33a547`: both `Foundry Test Suite` (ID `157428744261`) and `Rust Test Suite` (ID `157428744901`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 94: Phase 0.7.1 — Pool State Reconstruction, Canonical Event Ordering, Reorg Rollback & RPC Validation (`4d2c366`)
+- **Objective:** Establish reliable, fail-closed pool-state reconstruction before feeding pool state into opportunity detection, while remaining strictly read-only (`DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital).
+- **Changes Implemented:**
+  - `crates/shared/src/pool_state.rs` (exported via `crates/shared/src/lib.rs`):
+    - **Canonical Pool Identity (`PoolId`):** Enforces `token0 < token1`, non-zero addresses, and protocol-specific metadata (`UniswapV2`, `UniswapV3`, `AerodromeV2`, `AerodromeCL`).
+    - **Canonical Event Decoding & Ordering (`decode_pool_log`, `PoolEventKey`):** Decodes `UniswapV2` `Sync(uint112,uint112)`, `AerodromeV2` `Sync(uint256,uint256)`, and `UniswapV3`/`AerodromeCL` `Swap`, `Mint`, and `Burn` events; rejects missing block/tx/log metadata and `removed == true` logs; sorts and deduplicates events by `(block_number, tx_index, log_index)`.
+    - **Protocol-Specific Transitions & Atomic Block Commit (`PoolStateStore::apply_block_logs`):** Stages transitions in a temporary working copy and commits atomically at the block boundary; tracks CL active liquidity and `tick_liquidity_net` across `Swap`, `Mint`, and `Burn`.
+    - **Block Consistency & Fail-Closed Detector Gate (`usable_pool_state`, `usable_pools_at`):** Detects block gaps and transition errors, marking affected pools `Unavailable` so stale, uninitialized, or incomplete pool state can never silently enter opportunity detection.
+    - **Reorg Handling (`rollback_from_block`):** Retains bounded pre-block snapshots (`DEFAULT_MAX_REORG_HISTORY = 64`), detects parent-hash mismatches or conflicting block hashes, rolls back invalidated blocks, and marks pools `Unavailable(ReorgHistoryExhausted)` if the fork depth exceeds retained history.
+    - **Independent RPC Validation (`fetch_pool_state_at_block`, `validate_pool_against_rpc`, `compare_pool_states`):** Uses protocol-accurate `sol!` bindings (including Aerodrome Slipstream's 6-tuple `slot0` without `feeProtocol`) to compare reconstructed state against independent RPC reads at exact block boundaries, marking any mismatch `Unavailable(RpcStateMismatch)`.
+  - `bot/src/bin/pool_state_validate.rs`:
+    - Read-only CLI tool for validating reconstructed pool states against independent Base Mainnet RPC reads across block ranges with configurable `--pace-ms` and `--checkpoint-every`.
+- **Verification:**
+  - Local `cargo test --workspace --locked --offline`: `120` tests passed, `0` failed (`32` in `shared`, including `9` new `pool_state` unit tests; `1` in `pool_state_validate.rs`; `43` in `monitor`; `22` in `main.rs`; `15` in `mev_evidence.rs`; `4` in `candidate_replay.rs`; `2` in `simulator`; `1` in `executor`; `0` in `backtest` and `discovery`).
+  - Local `cargo build --release --bin pool_state_validate --locked --offline`: exited `0`.
+  - Live read-only Base Mainnet validation (`pool_state_validate.exe --rpc-url https://base-rpc.publicnode.com --blocks 3 --checkpoint-every 3 --pace-ms 300`): initialized `0xd0b53d9277642d899df5c87a3966a349a798f224` (`UniswapV3`) and `0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59` (`AerodromeCL`) at block `74518529`, applied blocks `74518530`–`74518532`, and passed RPC boundary validation for both pools at block `74518532`.
+  - GitHub Actions CI run `51528000916` on commit `4d2c3661c05840d32a1b650d812e46d87081716d`: both `Foundry Test Suite` (ID `159247281307`) and `Rust Test Suite` (ID `159247281768`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
