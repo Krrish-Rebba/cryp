@@ -1038,3 +1038,23 @@
     - User transaction `0x63721f7d651b667baff5106b2ed422568cd7068a54f62dc64ea1ebae3f1e10c9` reconstructed as `ActualComplete` (`l2_fee=4971525418967`, `priority_fee_per_gas=16509557`, `l1_data_fee=1179835927`, `total_actual_only_wei=Some(4972705254894)`).
   - GitHub Actions CI run `51533743964` on commit `d3a0f1476f0c55899bae3fe3a2a00c63f6504f91`: both `Rust Test Suite` (ID `159265988494`) and `Foundry Test Suite` (ID `159265989015`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 98: Phase 0.7.2 Follow-Ups & Phase 0.7.3 — Independent Opportunity Verification (`36806e4`)
+- **Objective:** Complete the two Phase 0.7.2 verification follow-ups (oracle fallback provenance and RPC-level tests) and implement Phase 0.7.3 Independent Opportunity Verification (verifying pool-state completeness, exact-block quotes, single-count flash fee, reconstructed transaction costs, and 31.2% VDA tax reserve) in read-only mode.
+- **Changes Implemented:**
+  - `crates/shared/src/tx_cost.rs` (and `tokio` dev-dependency in `crates/shared/Cargo.toml`):
+    - Distinguished `CostSource::EstimatedGasPriceOracleRawTx` (from `eth_getRawTransactionByHash`, including RLP tx envelope) from `CostSource::EstimatedGasPriceOracleCalldataOnly` (from `tx.input` calldata only, explicitly annotated as excluding RLP envelope).
+    - Added 4 deterministic mock-RPC tests: `test_rpc_receipt_with_l1_fee_never_calls_oracle`, `test_rpc_receipt_missing_l1_fee_calls_historical_oracle`, `test_rpc_missing_tx_or_input_keeps_l1_fee_unknown`, and `test_rpc_missing_historical_block_fails_closed`.
+  - `crates/shared/src/opportunity_verifier.rs` (exported via `crates/shared/src/lib.rs`):
+    - `verify_opportunity_with_evidence`: enforces `loan_amount_wei > 0`, `leg1.pool != leg2.pool`, `evaluation_block <= block_number + max_signal_age_blocks`, `PoolStateStore::usable_pool_state` (blocking uninitialized, stale, or incomplete CL tick maps), single-count flash-loan fee, fail-closed `CostCompleteness` (refusing `Incomplete` cost evidence and optionally `EstimateAssisted` costs), `POST_TAX_RETENTION` (31.2% tax reserve), and `min_net_profit_wei`.
+    - `quote_leg_at_block`: independent exact-block read-only quoting across `UniswapV2`, `UniswapV3`, `AerodromeV2`, and `AerodromeCL`.
+    - Added 4 unit tests covering `VerifiedProfitable`, `IncompleteTickMap` rejection, `IncompleteCostEvidence` rejection, `UnprofitableAfterTxCost`, `StaleSignal`, and `EstimateAssistedCostsDisallowed`.
+  - `bot/src/bin/opportunity_verify.rs`:
+    - Read-only CLI binary loading complete CL tick bitmaps at an exact Base Mainnet block, quoting both legs independently, estimating L1 + L2 costs, and reporting the `OpportunityVerificationReport`.
+- **Verification:**
+  - Local `cargo test --workspace --locked --offline`: `137` tests passed, `0` failed (`47` in `shared`, `1` in `opportunity_verify.rs`, `1` in `tx_cost_reconstruct.rs`, `1` in `pool_state_validate.rs`, `43` in `monitor`, `22` in `main.rs`, `15` in `mev_evidence.rs`, `4` in `candidate_replay.rs`, `2` in `simulator`, `1` in `executor`).
+  - Live read-only Base Mainnet run (`opportunity_verify.exe --rpc-url https://base-rpc.publicnode.com` at block `74532642`, `0.1 WETH` across Uniswap V3 and Aerodrome CL): loaded full CL tick bitmaps, quoted `leg1_out=154908045` -> `leg2_out=99891495660164482`, and rejected `NoGrossSpreadAfterFlashFee`.
+  - GitHub Actions CI run `51535268318` on commit `36806e48a662716e7d0a54e783f714209dc9d45f`: both `Foundry Test Suite` (ID `159270927090`) and `Rust Test Suite` (ID `159270927467`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
