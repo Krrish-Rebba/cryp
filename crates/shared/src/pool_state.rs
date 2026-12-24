@@ -1488,7 +1488,7 @@ where
 
 /// Validates and decodes a `ticks(tick_idx)` return payload for a bitmap-discovered tick.
 /// Fails closed if `initialized == false` or `liquidityGross == 0`.
-pub fn validate_and_decode_cl_tick_return(
+fn validate_and_decode_cl_tick_return(
     protocol: PoolProtocol,
     tick_idx: i32,
     return_data: &[u8],

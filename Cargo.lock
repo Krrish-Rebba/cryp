@@ -3658,6 +3658,7 @@ dependencies = [
  "dotenvy",
  "rusqlite",
  "serde",
+ "serde_json",
  "tracing",
 ]
 
