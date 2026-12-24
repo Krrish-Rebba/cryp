@@ -202,6 +202,189 @@ pub struct HistoricalReplayReport {
     pub records: Vec<EvaluatedCandidateRecord>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteResearchStats {
+    pub evaluated: usize,
+    pub observation_spreads: usize,
+    pub spreads_persisting_to_next_block: usize,
+    pub spreads_vanished_before_next_block: usize,
+    pub observation_spreads_with_next_block_pool_activity: usize,
+    pub verified_profitable_hypothetical: usize,
+    pub total_hypothetical_post_tax_net_wei: i128,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoanSizeResearchStats {
+    pub evaluated: usize,
+    pub observation_spreads: usize,
+    pub execution_gross_spreads: usize,
+    pub verified_profitable_hypothetical: usize,
+    pub total_hypothetical_post_tax_net_wei: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResearchSummary {
+    pub replay_manifest_hash: B256,
+    pub evidence_mode: EvidenceMode,
+    pub execution_timing_model: String,
+    pub blocks_replayed: usize,
+    pub blocks_with_gaps_or_reorgs: usize,
+    pub candidates_evaluated: usize,
+    pub observation_spreads: usize,
+    pub spreads_persisting_to_next_block: usize,
+    pub spreads_vanished_before_next_block: usize,
+    pub observation_spreads_with_next_block_pool_activity: usize,
+    pub verified_profitable_hypothetical: usize,
+    pub total_hypothetical_post_tax_net_wei: i128,
+    pub per_route: BTreeMap<String, RouteResearchStats>,
+    pub per_loan_size_wei: BTreeMap<String, LoanSizeResearchStats>,
+    pub rejection_breakdown: BTreeMap<String, usize>,
+    pub research_verdict: String,
+    pub limitations: Vec<String>,
+}
+
+/// Aggregates a `HistoricalReplayReport` and its source `HistoricalReplayDataset` + `routes` into
+/// a Phase 0.8.0 empirical research summary tracking spread persistence, next-block competing pool
+/// activity, and per-route / per-loan-size sensitivity.
+pub fn summarize_replay_report(
+    dataset: &HistoricalReplayDataset,
+    routes: &[ReplayRouteSpec],
+    report: &HistoricalReplayReport,
+) -> Result<ResearchSummary> {
+    let mut route_pools: BTreeMap<String, (Address, Address)> = BTreeMap::new();
+    for r in routes {
+        route_pools.insert(r.symbol.clone(), (r.leg1.pool, r.leg2.pool));
+    }
+
+    let mut block_events_by_num: BTreeMap<u64, std::collections::HashSet<Address>> = BTreeMap::new();
+    for b in &dataset.blocks {
+        let addrs = b.events.iter().map(|e| e.pool_address).collect();
+        block_events_by_num.insert(b.block_number, addrs);
+    }
+
+    let mut per_route: BTreeMap<String, RouteResearchStats> = BTreeMap::new();
+    let mut per_loan: BTreeMap<String, LoanSizeResearchStats> = BTreeMap::new();
+
+    let mut observation_spreads = 0_usize;
+    let mut spreads_persisting_to_next_block = 0_usize;
+    let mut spreads_vanished_before_next_block = 0_usize;
+    let mut observation_spreads_with_next_block_pool_activity = 0_usize;
+
+    for rec in &report.records {
+        let r_stats = per_route.entry(rec.route_symbol.clone()).or_default();
+        let l_stats = per_loan.entry(rec.loan_amount_wei.to_string()).or_default();
+
+        r_stats.evaluated = r_stats.evaluated.checked_add(1).context("overflow")?;
+        l_stats.evaluated = l_stats.evaluated.checked_add(1).context("overflow")?;
+
+        let had_obs_spread = rec
+            .observation_leg2_out_wei
+            .is_some_and(|out| out > rec.loan_amount_wei);
+        let had_exec_gross = rec
+            .report
+            .gross_profit_after_flash_wei
+            .is_some_and(|g| g > 0);
+        if had_exec_gross {
+            l_stats.execution_gross_spreads =
+                l_stats.execution_gross_spreads.checked_add(1).context("overflow")?;
+        }
+
+        if had_obs_spread {
+            observation_spreads = observation_spreads.checked_add(1).context("overflow")?;
+            r_stats.observation_spreads =
+                r_stats.observation_spreads.checked_add(1).context("overflow")?;
+            l_stats.observation_spreads =
+                l_stats.observation_spreads.checked_add(1).context("overflow")?;
+
+            if let Some(exec_b) = rec.execution_block {
+                if had_exec_gross {
+                    spreads_persisting_to_next_block = spreads_persisting_to_next_block
+                        .checked_add(1)
+                        .context("overflow")?;
+                    r_stats.spreads_persisting_to_next_block = r_stats
+                        .spreads_persisting_to_next_block
+                        .checked_add(1)
+                        .context("overflow")?;
+                } else {
+                    spreads_vanished_before_next_block = spreads_vanished_before_next_block
+                        .checked_add(1)
+                        .context("overflow")?;
+                    r_stats.spreads_vanished_before_next_block = r_stats
+                        .spreads_vanished_before_next_block
+                        .checked_add(1)
+                        .context("overflow")?;
+                }
+
+                if let (Some((p1, p2)), Some(touched)) = (
+                    route_pools.get(&rec.route_symbol),
+                    block_events_by_num.get(&exec_b),
+                ) {
+                    if touched.contains(p1) || touched.contains(p2) {
+                        observation_spreads_with_next_block_pool_activity =
+                            observation_spreads_with_next_block_pool_activity
+                                .checked_add(1)
+                                .context("overflow")?;
+                        r_stats.observation_spreads_with_next_block_pool_activity = r_stats
+                            .observation_spreads_with_next_block_pool_activity
+                            .checked_add(1)
+                            .context("overflow")?;
+                    }
+                }
+            }
+        }
+
+        if rec.report.verdict == VerificationVerdict::VerifiedProfitable {
+            r_stats.verified_profitable_hypothetical = r_stats
+                .verified_profitable_hypothetical
+                .checked_add(1)
+                .context("overflow")?;
+            l_stats.verified_profitable_hypothetical = l_stats
+                .verified_profitable_hypothetical
+                .checked_add(1)
+                .context("overflow")?;
+            if let Some(net) = rec.report.post_tax_net_wei {
+                r_stats.total_hypothetical_post_tax_net_wei = r_stats
+                    .total_hypothetical_post_tax_net_wei
+                    .checked_add(net)
+                    .context("route post_tax_net_wei overflow")?;
+                l_stats.total_hypothetical_post_tax_net_wei = l_stats
+                    .total_hypothetical_post_tax_net_wei
+                    .checked_add(net)
+                    .context("loan post_tax_net_wei overflow")?;
+            }
+        }
+    }
+
+    let research_verdict = if report.candidates_verified_profitable == 0 {
+        "NO_HYPOTHETICAL_NET_PROFITABLE_OPPORTUNITIES_OBSERVED".to_string()
+    } else {
+        "HYPOTHETICAL_NEXT_BLOCK_EDGE_OBSERVED_UNMODELLED_COMPETITION_REMAINS".to_string()
+    };
+
+    Ok(ResearchSummary {
+        replay_manifest_hash: report.replay_manifest_hash,
+        evidence_mode: report.evidence_mode,
+        execution_timing_model: report.execution_timing_model.clone(),
+        blocks_replayed: report.blocks_replayed,
+        blocks_with_gaps_or_reorgs: report.blocks_with_gaps_or_reorgs,
+        candidates_evaluated: report.candidates_evaluated,
+        observation_spreads,
+        spreads_persisting_to_next_block,
+        spreads_vanished_before_next_block,
+        observation_spreads_with_next_block_pool_activity,
+        verified_profitable_hypothetical: report.candidates_verified_profitable,
+        total_hypothetical_post_tax_net_wei: report.total_hypothetical_post_tax_net_wei,
+        per_route,
+        per_loan_size_wei: per_loan,
+        rejection_breakdown: report.rejection_breakdown.clone(),
+        research_verdict,
+        limitations: vec![
+            report.cost_scenario_warning.clone(),
+            "Transaction inclusion probability, builder/sequencer priority auctions, and revert gas losses are not modelled.".to_string(),
+        ],
+    })
+}
+
 /// Computes exact Uniswap V2 constant-product output (`amountIn * (10000 - fee_bps) * rOut / (rIn * 10000 + amountIn * (10000 - fee_bps))`).
 pub fn quote_v2_constant_product_out(
     pool_id: &PoolId,
@@ -1572,5 +1755,91 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("overflowed i128"));
+    }
+
+    #[test]
+    fn test_research_summary_tracks_decay_competition_and_loan_size_breakdown() {
+        let dataset = HistoricalReplayDataset {
+            chain_id: 8453,
+            baseline_block: 100,
+            baseline_block_hash: hash(100),
+            initial_pools: build_two_v2_initial_pools(),
+            blocks: vec![
+                RecordedBlockData {
+                    block_number: 101,
+                    block_hash: hash(101),
+                    parent_hash: hash(100),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(101, 0),
+                    events: vec![PoolLogEvent {
+                        key: PoolEventKey {
+                            block_number: 101,
+                            tx_index: 0,
+                            log_index: 0,
+                        },
+                        block_hash: hash(101),
+                        pool_address: addr(0x20),
+                        kind: PoolEventKind::V2Sync {
+                            reserve0: 2_000_000_000_000_000_000,
+                            reserve1: 500_000_000_000_000_000,
+                        },
+                    }],
+                    recorded_quotes: vec![],
+                },
+                RecordedBlockData {
+                    block_number: 102,
+                    block_hash: hash(102),
+                    parent_hash: hash(101),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(102, 0),
+                    events: vec![PoolLogEvent {
+                        key: PoolEventKey {
+                            block_number: 102,
+                            tx_index: 0,
+                            log_index: 0,
+                        },
+                        block_hash: hash(102),
+                        pool_address: addr(0x20),
+                        kind: PoolEventKind::V2Sync {
+                            reserve0: 1_000_000_000_000_000_000,
+                            reserve1: 1_000_000_000_000_000_000,
+                        },
+                    }],
+                    recorded_quotes: vec![],
+                },
+            ],
+        };
+        let routes = build_v2_routes();
+        let policy = VerificationPolicy {
+            max_signal_age_blocks: 2,
+            min_net_profit_wei: 1,
+            allow_estimate_assisted_costs: true,
+            min_priority_fee_per_gas_wei: None,
+        };
+        let loans = vec![10_000_000_000_000_000_u128, 50_000_000_000_000_000_u128];
+        let rep = replay_historical_dataset(
+            &dataset,
+            &routes,
+            &loans,
+            &policy,
+            &default_cost_assumptions(),
+        )
+        .unwrap();
+        let summary = summarize_replay_report(&dataset, &routes, &rep).unwrap();
+
+        assert_eq!(summary.observation_spreads, 2);
+        assert_eq!(summary.spreads_persisting_to_next_block, 0);
+        assert_eq!(summary.spreads_vanished_before_next_block, 2);
+        assert_eq!(summary.observation_spreads_with_next_block_pool_activity, 2);
+        assert_eq!(summary.verified_profitable_hypothetical, 0);
+        assert_eq!(summary.per_loan_size_wei.len(), 2);
+        assert_eq!(
+            summary.research_verdict,
+            "NO_HYPOTHETICAL_NET_PROFITABLE_OPPORTUNITIES_OBSERVED"
+        );
     }
 }
