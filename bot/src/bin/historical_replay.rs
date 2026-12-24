@@ -6,9 +6,9 @@ use alloy::sol;
 use anyhow::{bail, Context, Result};
 use shared::config::redact_url_credentials;
 use shared::historical_replay::{
-    replay_historical_dataset, FinancingConfig, FinancingFeeEvidence, HistoricalReplayDataset,
-    InitialPoolSnapshot, QuoteProvenanceSource, RecordedBlockData, RecordedPairQuote,
-    ReplayCostAssumptions, ReplayRouteSpec,
+    replay_historical_dataset, BlockFinancingEvidence, FinancingFeeEvidence,
+    HistoricalReplayDataset, InitialPoolSnapshot, QuoteProvenanceSource, RecordedBlockData,
+    RecordedPairQuote, ReplayCostAssumptions, ReplayRouteSpec,
 };
 use shared::opportunity_verifier::{quote_leg_at_block, VerificationPolicy, VerifiedSwapLeg};
 use shared::pool_state::{
@@ -151,7 +151,7 @@ where
     })
 }
 
-fn default_routes(financing: FinancingConfig) -> Result<Vec<ReplayRouteSpec>> {
+fn default_routes() -> Result<Vec<ReplayRouteSpec>> {
     let weth = Address::from_str(WETH_BASE)?;
     let usdc = Address::from_str(USDC_BASE)?;
     let v3_leg = VerifiedSwapLeg {
@@ -173,19 +173,19 @@ fn default_routes(financing: FinancingConfig) -> Result<Vec<ReplayRouteSpec>> {
     Ok(vec![
         ReplayRouteSpec {
             symbol: "WETH/USDC (V3->AeroCL)".to_string(),
+            lender: "BalancerV2".to_string(),
             borrow_token: weth,
             intermediate_token: usdc,
             leg1: v3_leg.clone(),
             leg2: aero_leg.clone(),
-            financing: financing.clone(),
         },
         ReplayRouteSpec {
             symbol: "WETH/USDC (AeroCL->V3)".to_string(),
+            lender: "BalancerV2".to_string(),
             borrow_token: weth,
             intermediate_token: usdc,
             leg1: aero_leg,
             leg2: v3_leg,
-            financing,
         },
     ])
 }
@@ -193,8 +193,8 @@ fn default_routes(financing: FinancingConfig) -> Result<Vec<ReplayRouteSpec>> {
 async fn resolve_balancer_financing_at_block<P, T>(
     provider: &P,
     block_number: u64,
-    valid_to_block: Option<u64>,
-) -> FinancingConfig
+    block_hash: alloy::primitives::B256,
+) -> BlockFinancingEvidence
 where
     P: Provider<T>,
     T: alloy::transports::Transport + Clone,
@@ -210,10 +210,11 @@ where
     {
         Ok(res) => res._0,
         Err(e) => {
-            return FinancingConfig {
+            return BlockFinancingEvidence {
                 lender: "BalancerV2".to_string(),
-                valid_from_block: Some(block_number),
-                valid_to_block,
+                block_number,
+                block_hash,
+                source_contract: vault_addr,
                 fee_evidence: FinancingFeeEvidence::Unknown {
                     reason: format!("getProtocolFeesCollector failed: {e}"),
                 },
@@ -233,22 +234,23 @@ where
             let unit = U256::from(100_000_000_000_000_u128);
             let bps_u256 = (wad + unit - U256::from(1)) / unit;
             let fee_bps = u128::try_from(bps_u256).unwrap_or(u128::MAX);
-            FinancingConfig {
+            BlockFinancingEvidence {
                 lender: "BalancerV2".to_string(),
-                valid_from_block: Some(block_number),
-                valid_to_block,
+                block_number,
+                block_hash,
+                source_contract: collector_addr,
                 fee_evidence: FinancingFeeEvidence::VerifiedOnChain {
                     fee_bps,
-                    verified_at_block: block_number,
                     source: "BalancerV2 ProtocolFeesCollector.getFlashLoanFeePercentage()"
                         .to_string(),
                 },
             }
         }
-        Err(e) => FinancingConfig {
+        Err(e) => BlockFinancingEvidence {
             lender: "BalancerV2".to_string(),
-            valid_from_block: Some(block_number),
-            valid_to_block,
+            block_number,
+            block_hash,
+            source_contract: collector_addr,
             fee_evidence: FinancingFeeEvidence::Unknown {
                 reason: format!("getFlashLoanFeePercentage failed: {e}"),
             },
@@ -280,9 +282,7 @@ async fn record_dataset(cli: &CliArgs) -> Result<HistoricalReplayDataset> {
         "Recording read-only historical replay dataset"
     );
 
-    let financing =
-        resolve_balancer_financing_at_block(&provider, from_block, Some(to_block)).await;
-    let routes = default_routes(financing.clone())?;
+    let routes = default_routes()?;
 
     let base_blk = provider
         .get_block_by_number(from_block.into(), false.into())
@@ -424,6 +424,7 @@ async fn record_dataset(cli: &CliArgs) -> Result<HistoricalReplayDataset> {
             });
         }
 
+        let financing = resolve_balancer_financing_at_block(&provider, b, blk.header.hash).await;
         blocks.push(RecordedBlockData {
             block_number: b,
             block_hash: blk.header.hash,
@@ -431,6 +432,7 @@ async fn record_dataset(cli: &CliArgs) -> Result<HistoricalReplayDataset> {
             base_fee_per_gas_wei: blk.header.base_fee_per_gas.map(|x| x as u128),
             estimated_l1_fee_wei: Some(l1_est),
             estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+            financing,
             events,
             recorded_quotes,
         });
@@ -440,7 +442,6 @@ async fn record_dataset(cli: &CliArgs) -> Result<HistoricalReplayDataset> {
         chain_id: BASE_CHAIN_ID,
         baseline_block: from_block,
         baseline_block_hash: base_blk.header.hash,
-        financing,
         initial_pools,
         blocks,
     })
@@ -469,7 +470,7 @@ async fn main() -> Result<()> {
     let raw = std::fs::read_to_string(&cli.dataset_path)
         .with_context(|| format!("Failed to read dataset '{}'", cli.dataset_path))?;
     let dataset: HistoricalReplayDataset = serde_json::from_str(&raw)?;
-    let routes = default_routes(dataset.financing.clone())?;
+    let routes = default_routes()?;
 
     let policy = VerificationPolicy {
         max_signal_age_blocks: 2,
@@ -480,6 +481,7 @@ async fn main() -> Result<()> {
     let cost_assumptions = ReplayCostAssumptions {
         assumed_gas_units: 320_000,
         assumed_priority_fee_wei: 10_000_000,
+        execution_delay_blocks: 1,
         l1_calldata_scenario_note:
             "Synthetic 452-byte 0xaa calldata L1 oracle estimate; excludes RLP envelope and actual execution calldata"
                 .to_string(),

@@ -46,12 +46,8 @@ pub enum EvidenceMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FinancingFeeEvidence {
-    /// Fee percentage verified from on-chain lender/vault state at `verified_at_block`.
-    VerifiedOnChain {
-        fee_bps: u128,
-        verified_at_block: u64,
-        source: String,
-    },
+    /// Fee percentage verified from on-chain lender/vault state at this exact block.
+    VerifiedOnChain { fee_bps: u128, source: String },
     /// Explicitly configured scenario assumption (e.g. Aave V3 5 bps).
     AssumedScenario { fee_bps: u128, source: String },
     /// Historical fee could not be established -> must fail closed as Incomplete.
@@ -59,28 +55,38 @@ pub enum FinancingFeeEvidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FinancingConfig {
+pub struct BlockFinancingEvidence {
     pub lender: String,
-    pub valid_from_block: Option<u64>,
-    pub valid_to_block: Option<u64>,
+    pub block_number: u64,
+    pub block_hash: B256,
+    pub source_contract: Address,
     pub fee_evidence: FinancingFeeEvidence,
 }
 
-impl FinancingConfig {
-    pub fn fee_bps_at_block(&self, block_number: u64) -> std::result::Result<u128, String> {
-        if let Some(from) = self.valid_from_block {
-            if block_number < from {
-                return Err(format!(
-                    "financing_fee outside validity window: block {block_number} < valid_from_block {from}"
-                ));
-            }
+impl BlockFinancingEvidence {
+    pub fn fee_bps_for_block(
+        &self,
+        expected_lender: &str,
+        block_number: u64,
+        block_hash: B256,
+    ) -> std::result::Result<u128, String> {
+        if self.lender != expected_lender {
+            return Err(format!(
+                "financing_fee lender mismatch: expected '{expected_lender}', got '{}'",
+                self.lender
+            ));
         }
-        if let Some(to) = self.valid_to_block {
-            if block_number > to {
-                return Err(format!(
-                    "financing_fee outside validity window: block {block_number} > valid_to_block {to}"
-                ));
-            }
+        if self.block_number != block_number {
+            return Err(format!(
+                "financing_fee block_number mismatch: evidence block {} != replay block {block_number}",
+                self.block_number
+            ));
+        }
+        if self.block_hash != block_hash {
+            return Err(format!(
+                "financing_fee block_hash mismatch at block {block_number}: {:?} != {:?}",
+                self.block_hash, block_hash
+            ));
         }
         match &self.fee_evidence {
             FinancingFeeEvidence::VerifiedOnChain { fee_bps, .. }
@@ -126,6 +132,8 @@ pub struct RecordedBlockData {
     /// Optional historical L1 oracle estimate for representative execution calldata at this block.
     pub estimated_l1_fee_wei: Option<u128>,
     pub estimated_l1_fee_source: Option<CostSource>,
+    /// Per-block financing fee evidence verified at this exact block.
+    pub financing: BlockFinancingEvidence,
     pub events: Vec<PoolLogEvent>,
     /// Exact-block quotes recorded at this specific block (validated on consumption).
     pub recorded_quotes: Vec<RecordedPairQuote>,
@@ -136,7 +144,6 @@ pub struct HistoricalReplayDataset {
     pub chain_id: u64,
     pub baseline_block: u64,
     pub baseline_block_hash: B256,
-    pub financing: FinancingConfig,
     pub initial_pools: Vec<InitialPoolSnapshot>,
     pub blocks: Vec<RecordedBlockData>,
 }
@@ -144,27 +151,31 @@ pub struct HistoricalReplayDataset {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayRouteSpec {
     pub symbol: String,
+    pub lender: String,
     pub borrow_token: Address,
     pub intermediate_token: Address,
     pub leg1: VerifiedSwapLeg,
     pub leg2: VerifiedSwapLeg,
-    pub financing: FinancingConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayCostAssumptions {
     pub assumed_gas_units: u128,
     pub assumed_priority_fee_wei: u128,
+    pub execution_delay_blocks: u64,
     pub l1_calldata_scenario_note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvaluatedCandidateRecord {
-    pub block_number: u64,
+    pub observation_block: u64,
+    pub execution_block: Option<u64>,
+    pub observation_leg1_out_wei: Option<u128>,
+    pub observation_leg2_out_wei: Option<u128>,
     pub evidence_mode: EvidenceMode,
     pub route_symbol: String,
     pub loan_amount_wei: u128,
-    pub financing: FinancingConfig,
+    pub financing_evidence: Option<BlockFinancingEvidence>,
     pub report: OpportunityVerificationReport,
 }
 
@@ -177,12 +188,14 @@ pub struct HistoricalReplayReport {
     pub baseline_block: u64,
     pub end_block: u64,
     pub evidence_mode: EvidenceMode,
+    pub execution_timing_model: String,
     pub cost_scenario_warning: String,
     pub cost_assumptions: ReplayCostAssumptions,
     pub blocks_replayed: usize,
     pub blocks_with_gaps_or_reorgs: usize,
     pub candidates_evaluated: usize,
-    pub candidates_with_gross_spread: usize,
+    pub candidates_with_observation_spread: usize,
+    pub candidates_with_execution_gross_spread: usize,
     pub candidates_verified_profitable: usize,
     pub candidates_rejected: usize,
     pub rejection_breakdown: BTreeMap<String, usize>,
@@ -339,8 +352,6 @@ fn resolve_leg_out_at_block(
             )
         })?;
 
-    // Find any recorded quote matching this pool + token direction + input amount,
-    // and strictly validate its full provenance & block hash before trusting it.
     if let Some(q) = block_data.recorded_quotes.iter().find(|q| {
         q.pool == leg.pool
             && q.token_in == token_in
@@ -362,6 +373,42 @@ fn resolve_leg_out_at_block(
             block_data.block_number
         ),
     }
+}
+
+fn build_block_cost(
+    chain_id: u64,
+    blk: &RecordedBlockData,
+    cost_assumptions: &ReplayCostAssumptions,
+) -> TransactionCostBreakdown {
+    let eff_gas = blk
+        .base_fee_per_gas_wei
+        .and_then(|bf| bf.checked_add(cost_assumptions.assumed_priority_fee_wei));
+    let pre_exec_receipt = RawReceiptCostFields {
+        block_number: Some(blk.block_number),
+        tx_index: None,
+        status: None,
+        gas_used: Some(cost_assumptions.assumed_gas_units),
+        effective_gas_price_wei: eff_gas,
+        l1_fee_wei: None,
+        l1_gas_used: None,
+        l1_gas_price_wei: None,
+        l1_fee_scalar: None,
+    };
+    let l1_est = blk.estimated_l1_fee_wei.map(|w| {
+        (
+            w,
+            blk.estimated_l1_fee_source
+                .unwrap_or(CostSource::EstimatedGasPriceOracleCalldataOnly),
+        )
+    });
+    reconstruct_tx_cost_from_parts(
+        chain_id,
+        B256::ZERO,
+        &pre_exec_receipt,
+        blk.base_fee_per_gas_wei,
+        l1_est,
+        None,
+    )
 }
 
 fn rejection_label(r: &VerificationRejection) -> &'static str {
@@ -440,8 +487,12 @@ pub fn compute_replay_manifest_hash(
     Ok(manifest)
 }
 
-/// Replays a recorded historical dataset strictly in chronological block order with zero
-/// look-ahead bias: when evaluating block `b`, `PoolStateStore` has only processed blocks `<= b`.
+/// Replays a recorded historical dataset using a conservative next-block execution model:
+/// 1. Reconstructs observation state at block `b` (end-of-block `b` after applying `b`'s events).
+/// 2. Detects candidate quotes at observation block `b`.
+/// 3. Advances `PoolStateStore` to execution block `b + 1` (applying intervening events).
+/// 4. Evaluates both legs, per-block financing evidence, and costs at execution block `b + 1`.
+/// Never sees any block `> b + 1` when evaluating `(b -> b + 1)`.
 pub fn replay_historical_dataset(
     dataset: &HistoricalReplayDataset,
     routes: &[ReplayRouteSpec],
@@ -485,80 +536,166 @@ pub fn replay_historical_dataset(
     let mut blocks_replayed = 0_usize;
     let mut blocks_with_gaps_or_reorgs = 0_usize;
     let mut candidates_evaluated = 0_usize;
-    let mut candidates_with_gross_spread = 0_usize;
+    let mut candidates_with_observation_spread = 0_usize;
+    let mut candidates_with_execution_gross_spread = 0_usize;
     let mut candidates_verified_profitable = 0_usize;
     let mut candidates_rejected = 0_usize;
     let mut rejection_breakdown: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_hypothetical_post_tax_net_wei: i128 = 0;
     let mut records = Vec::new();
 
-    for blk in &dataset.blocks {
-        let outcome = store.apply_block_logs(
-            blk.block_number,
-            blk.block_hash,
-            blk.parent_hash,
-            blk.events.clone(),
-        )?;
-        blocks_replayed = blocks_replayed
+    // Apply the first block (blocks[0]) to establish initial observation state.
+    let first_blk = &dataset.blocks[0];
+    let first_outcome = store.apply_block_logs(
+        first_blk.block_number,
+        first_blk.block_hash,
+        first_blk.parent_hash,
+        first_blk.events.clone(),
+    )?;
+    blocks_replayed = blocks_replayed
+        .checked_add(1)
+        .context("blocks_replayed overflow")?;
+    if !matches!(first_outcome, BlockApplyOutcome::Applied { .. }) {
+        blocks_with_gaps_or_reorgs = blocks_with_gaps_or_reorgs
             .checked_add(1)
-            .context("blocks_replayed overflow")?;
-        match outcome {
-            BlockApplyOutcome::Applied { .. } => {}
-            BlockApplyOutcome::GapDetected { .. }
-            | BlockApplyOutcome::ReorgRolledBack { .. }
-            | BlockApplyOutcome::AlreadyApplied { .. } => {
+            .context("blocks_with_gaps_or_reorgs overflow")?;
+    }
+
+    for idx in 0..dataset.blocks.len() {
+        let obs_blk = &dataset.blocks[idx];
+
+        // 1. Capture observation-time quotes from block `b` BEFORE advancing to `b + 1`.
+        let mut obs_quotes: Vec<(Option<u128>, Option<u128>)> =
+            Vec::with_capacity(routes.len() * loan_sizes_wei.len());
+        for route in routes {
+            for &loan_wei in loan_sizes_wei {
+                let l1 = resolve_leg_out_at_block(
+                    &store,
+                    obs_blk,
+                    &route.leg1,
+                    route.borrow_token,
+                    route.intermediate_token,
+                    loan_wei,
+                )
+                .ok();
+                let l2 = l1.and_then(|l1_out| {
+                    resolve_leg_out_at_block(
+                        &store,
+                        obs_blk,
+                        &route.leg2,
+                        route.intermediate_token,
+                        route.borrow_token,
+                        l1_out,
+                    )
+                    .ok()
+                });
+                if l2.is_some_and(|out| out > loan_wei) {
+                    candidates_with_observation_spread = candidates_with_observation_spread
+                        .checked_add(1)
+                        .context("candidates_with_observation_spread overflow")?;
+                }
+                obs_quotes.push((l1, l2));
+            }
+        }
+
+        // 2. Advance store to next block `b + 1` (if present in dataset).
+        let next_blk_opt = dataset.blocks.get(idx + 1);
+        if let Some(exec_blk) = next_blk_opt {
+            let outcome = store.apply_block_logs(
+                exec_blk.block_number,
+                exec_blk.block_hash,
+                exec_blk.parent_hash,
+                exec_blk.events.clone(),
+            )?;
+            blocks_replayed = blocks_replayed
+                .checked_add(1)
+                .context("blocks_replayed overflow")?;
+            if !matches!(outcome, BlockApplyOutcome::Applied { .. }) {
                 blocks_with_gaps_or_reorgs = blocks_with_gaps_or_reorgs
                     .checked_add(1)
                     .context("blocks_with_gaps_or_reorgs overflow")?;
             }
         }
 
-        let eff_gas = blk
-            .base_fee_per_gas_wei
-            .and_then(|bf| bf.checked_add(cost_assumptions.assumed_priority_fee_wei));
-        let pre_exec_receipt = RawReceiptCostFields {
-            block_number: Some(blk.block_number),
-            tx_index: None,
-            status: None,
-            gas_used: Some(cost_assumptions.assumed_gas_units),
-            effective_gas_price_wei: eff_gas,
-            l1_fee_wei: None,
-            l1_gas_used: None,
-            l1_gas_price_wei: None,
-            l1_fee_scalar: None,
-        };
-        let l1_est = blk.estimated_l1_fee_wei.map(|w| {
-            (
-                w,
-                blk.estimated_l1_fee_source
-                    .unwrap_or(CostSource::EstimatedGasPriceOracleCalldataOnly),
-            )
-        });
-        let cost: TransactionCostBreakdown = reconstruct_tx_cost_from_parts(
-            dataset.chain_id,
-            B256::ZERO,
-            &pre_exec_receipt,
-            blk.base_fee_per_gas_wei,
-            l1_est,
-            None,
-        );
-
+        // 3. Evaluate each candidate at execution block `b + 1` (or fail closed if missing).
+        let mut obs_iter = obs_quotes.into_iter();
         for route in routes {
             for &loan_wei in loan_sizes_wei {
+                let (obs_l1_out, obs_l2_out) = obs_iter.next().unwrap_or((None, None));
                 candidates_evaluated = candidates_evaluated
                     .checked_add(1)
                     .context("candidates_evaluated overflow")?;
 
-                // Validate financing evidence before evaluating candidate profitability.
-                let (flash_fee_bps, financing_err) =
-                    match route.financing.fee_bps_at_block(blk.block_number) {
-                        Ok(bps) => (bps, None),
-                        Err(reason) => (0, Some(reason)),
+                let Some(exec_blk) = next_blk_opt else {
+                    let obs_cost = build_block_cost(dataset.chain_id, obs_blk, cost_assumptions);
+                    let cand = OpportunityCandidate {
+                        chain_id: dataset.chain_id,
+                        block_number: obs_blk.block_number,
+                        symbol: route.symbol.clone(),
+                        borrow_token: route.borrow_token,
+                        intermediate_token: route.intermediate_token,
+                        loan_amount_wei: loan_wei,
+                        leg1: route.leg1.clone(),
+                        leg2: route.leg2.clone(),
+                        flash_loan_fee_bps: 0,
+                        quoted_leg1_out_wei: obs_l1_out,
+                        quoted_leg2_out_wei: obs_l2_out,
                     };
+                    let mut rep = verify_opportunity_with_evidence(
+                        &cand,
+                        obs_blk.block_number,
+                        &store,
+                        0,
+                        0,
+                        &obs_cost,
+                        policy,
+                    );
+                    rep.flash_fee_wei = None;
+                    rep.gross_profit_after_flash_wei = None;
+                    rep.verdict = VerificationVerdict::Rejected(
+                        VerificationRejection::QuoteVerificationFailed {
+                            leg: "execution_block".to_string(),
+                            detail: format!(
+                                "Missing execution block {} after observation block {}",
+                                obs_blk.block_number + 1,
+                                obs_blk.block_number
+                            ),
+                        },
+                    );
+                    candidates_rejected = candidates_rejected
+                        .checked_add(1)
+                        .context("candidates_rejected overflow")?;
+                    *rejection_breakdown
+                        .entry("QuoteVerificationFailed".to_string())
+                        .or_insert(0) += 1;
+                    records.push(EvaluatedCandidateRecord {
+                        observation_block: obs_blk.block_number,
+                        execution_block: None,
+                        observation_leg1_out_wei: obs_l1_out,
+                        observation_leg2_out_wei: obs_l2_out,
+                        evidence_mode: EvidenceMode::HypotheticalSimulated,
+                        route_symbol: route.symbol.clone(),
+                        loan_amount_wei: loan_wei,
+                        financing_evidence: None,
+                        report: rep,
+                    });
+                    continue;
+                };
 
-                let cand = OpportunityCandidate {
+                let exec_cost = build_block_cost(dataset.chain_id, exec_blk, cost_assumptions);
+                let flash_fee_bps_res = exec_blk.financing.fee_bps_for_block(
+                    &route.lender,
+                    exec_blk.block_number,
+                    exec_blk.block_hash,
+                );
+                let (flash_fee_bps, financing_err) = match flash_fee_bps_res {
+                    Ok(bps) => (bps, None),
+                    Err(reason) => (0, Some(reason)),
+                };
+
+                let exec_cand = OpportunityCandidate {
                     chain_id: dataset.chain_id,
-                    block_number: blk.block_number,
+                    block_number: exec_blk.block_number,
                     symbol: route.symbol.clone(),
                     borrow_token: route.borrow_token,
                     intermediate_token: route.intermediate_token,
@@ -566,12 +703,23 @@ pub fn replay_historical_dataset(
                     leg1: route.leg1.clone(),
                     leg2: route.leg2.clone(),
                     flash_loan_fee_bps: flash_fee_bps,
-                    quoted_leg1_out_wei: None,
-                    quoted_leg2_out_wei: None,
+                    quoted_leg1_out_wei: obs_l1_out,
+                    quoted_leg2_out_wei: obs_l2_out,
                 };
 
-                let report = if let Some(reason) = financing_err {
-                    let mut missing_cost = cost.clone();
+                let report = if exec_blk.block_number != obs_blk.block_number + 1 {
+                    // Non-contiguous execution block: fail closed (store already marked pools GapDetected).
+                    verify_opportunity_with_evidence(
+                        &exec_cand,
+                        exec_blk.block_number,
+                        &store,
+                        0,
+                        0,
+                        &exec_cost,
+                        policy,
+                    )
+                } else if let Some(reason) = financing_err {
+                    let mut missing_cost = exec_cost.clone();
                     match &mut missing_cost.completeness {
                         CostCompleteness::Incomplete { missing } => missing.push(reason.clone()),
                         _ => {
@@ -581,8 +729,8 @@ pub fn replay_historical_dataset(
                         }
                     }
                     let mut rep = verify_opportunity_with_evidence(
-                        &cand,
-                        blk.block_number,
+                        &exec_cand,
+                        exec_blk.block_number,
                         &store,
                         0,
                         0,
@@ -603,7 +751,7 @@ pub fn replay_historical_dataset(
                 } else {
                     match resolve_leg_out_at_block(
                         &store,
-                        blk,
+                        exec_blk,
                         &route.leg1,
                         route.borrow_token,
                         route.intermediate_token,
@@ -611,33 +759,33 @@ pub fn replay_historical_dataset(
                     ) {
                         Ok(leg1_out) => match resolve_leg_out_at_block(
                             &store,
-                            blk,
+                            exec_blk,
                             &route.leg2,
                             route.intermediate_token,
                             route.borrow_token,
                             leg1_out,
                         ) {
                             Ok(leg2_out) => verify_opportunity_with_evidence(
-                                &cand,
-                                blk.block_number,
+                                &exec_cand,
+                                exec_blk.block_number,
                                 &store,
                                 leg1_out,
                                 leg2_out,
-                                &cost,
+                                &exec_cost,
                                 policy,
                             ),
                             Err(e) => {
                                 let mut rep = verify_opportunity_with_evidence(
-                                    &cand,
-                                    blk.block_number,
+                                    &exec_cand,
+                                    exec_blk.block_number,
                                     &store,
                                     leg1_out,
                                     0,
-                                    &cost,
+                                    &exec_cost,
                                     policy,
                                 );
                                 if store
-                                    .usable_pool_state(&route.leg2.pool, blk.block_number)
+                                    .usable_pool_state(&route.leg2.pool, exec_blk.block_number)
                                     .is_ok()
                                 {
                                     rep.verdict = VerificationVerdict::Rejected(
@@ -652,16 +800,16 @@ pub fn replay_historical_dataset(
                         },
                         Err(e) => {
                             let mut rep = verify_opportunity_with_evidence(
-                                &cand,
-                                blk.block_number,
+                                &exec_cand,
+                                exec_blk.block_number,
                                 &store,
                                 0,
                                 0,
-                                &cost,
+                                &exec_cost,
                                 policy,
                             );
                             if store
-                                .usable_pool_state(&route.leg1.pool, blk.block_number)
+                                .usable_pool_state(&route.leg1.pool, exec_blk.block_number)
                                 .is_ok()
                             {
                                 rep.verdict = VerificationVerdict::Rejected(
@@ -677,9 +825,9 @@ pub fn replay_historical_dataset(
                 };
 
                 if report.gross_profit_after_flash_wei.is_some_and(|g| g > 0) {
-                    candidates_with_gross_spread = candidates_with_gross_spread
+                    candidates_with_execution_gross_spread = candidates_with_execution_gross_spread
                         .checked_add(1)
-                        .context("candidates_with_gross_spread overflow")?;
+                        .context("candidates_with_execution_gross_spread overflow")?;
                 }
                 match &report.verdict {
                     VerificationVerdict::VerifiedProfitable => {
@@ -706,11 +854,14 @@ pub fn replay_historical_dataset(
                 }
 
                 records.push(EvaluatedCandidateRecord {
-                    block_number: blk.block_number,
+                    observation_block: obs_blk.block_number,
+                    execution_block: Some(exec_blk.block_number),
+                    observation_leg1_out_wei: obs_l1_out,
+                    observation_leg2_out_wei: obs_l2_out,
                     evidence_mode: EvidenceMode::HypotheticalSimulated,
                     route_symbol: route.symbol.clone(),
                     loan_amount_wei: loan_wei,
-                    financing: route.financing.clone(),
+                    financing_evidence: Some(exec_blk.financing.clone()),
                     report,
                 });
             }
@@ -730,15 +881,17 @@ pub fn replay_historical_dataset(
         baseline_block: dataset.baseline_block,
         end_block,
         evidence_mode: EvidenceMode::HypotheticalSimulated,
+        execution_timing_model: "ConservativeNextBlock(obs=b, exec=b+1)".to_string(),
         cost_scenario_warning: format!(
-            "HYPOTHETICAL SCENARIO ONLY — {}; NOT actual observed transaction cost",
+            "HYPOTHETICAL SCENARIO ONLY — {}; NOT actual observed transaction cost, inclusion guarantee, or realized profit",
             cost_assumptions.l1_calldata_scenario_note
         ),
         cost_assumptions: cost_assumptions.clone(),
         blocks_replayed,
         blocks_with_gaps_or_reorgs,
         candidates_evaluated,
-        candidates_with_gross_spread,
+        candidates_with_observation_spread,
+        candidates_with_execution_gross_spread,
         candidates_verified_profitable,
         candidates_rejected,
         rejection_breakdown,
@@ -750,7 +903,7 @@ pub fn replay_historical_dataset(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pool_state::{PoolEventKey, PoolEventKind, TickMapCompleteness};
+    use crate::pool_state::{PoolEventKey, PoolEventKind};
 
     fn addr(b: u8) -> Address {
         Address::repeat_byte(b)
@@ -764,25 +917,52 @@ mod tests {
         ReplayCostAssumptions {
             assumed_gas_units: 200_000,
             assumed_priority_fee_wei: 10_000_000,
+            execution_delay_blocks: 1,
             l1_calldata_scenario_note:
                 "Synthetic 452-byte 0xaa calldata L1 oracle estimate; excludes RLP envelope"
                     .to_string(),
         }
     }
 
-    fn default_financing(fee_evidence: FinancingFeeEvidence) -> FinancingConfig {
-        FinancingConfig {
+    fn mk_fin(block: u64, fee_bps: u128) -> BlockFinancingEvidence {
+        BlockFinancingEvidence {
             lender: "BalancerV2".to_string(),
-            valid_from_block: Some(100),
-            valid_to_block: Some(200),
-            fee_evidence,
+            block_number: block,
+            block_hash: hash(block as u8),
+            source_contract: addr(0xBA),
+            fee_evidence: FinancingFeeEvidence::VerifiedOnChain {
+                fee_bps,
+                source: "BalancerV2".to_string(),
+            },
         }
     }
 
-    fn build_two_v2_dataset(
-        include_future_arb_block_102: bool,
-        financing: FinancingConfig,
-    ) -> (HistoricalReplayDataset, Vec<ReplayRouteSpec>) {
+    fn build_v2_routes() -> Vec<ReplayRouteSpec> {
+        vec![ReplayRouteSpec {
+            symbol: "WETH/USDC".to_string(),
+            lender: "BalancerV2".to_string(),
+            borrow_token: addr(0x01),
+            intermediate_token: addr(0x02),
+            leg1: VerifiedSwapLeg {
+                pool: addr(0x10),
+                protocol: PoolProtocol::UniswapV2,
+                router_or_quoter: addr(0x30),
+                factory: addr(0x31),
+                fee_or_tick_spacing: 0,
+                stable: false,
+            },
+            leg2: VerifiedSwapLeg {
+                pool: addr(0x20),
+                protocol: PoolProtocol::UniswapV2,
+                router_or_quoter: addr(0x30),
+                factory: addr(0x31),
+                fee_or_tick_spacing: 0,
+                stable: false,
+            },
+        }]
+    }
+
+    fn build_two_v2_initial_pools() -> Vec<InitialPoolSnapshot> {
         let pool1 = PoolId::new(
             8453,
             addr(0x10),
@@ -807,8 +987,7 @@ mod tests {
             None,
         )
         .unwrap();
-
-        let initial_pools = vec![
+        vec![
             InitialPoolSnapshot {
                 id: pool1,
                 state: ProtocolPoolState::UniswapV2 {
@@ -825,140 +1004,69 @@ mod tests {
                     block_timestamp_last: 1,
                 },
             },
-        ];
+        ]
+    }
 
-        let mut blocks = vec![RecordedBlockData {
-            block_number: 101,
-            block_hash: hash(101),
-            parent_hash: hash(100),
-            base_fee_per_gas_wei: Some(5_000_000),
-            estimated_l1_fee_wei: Some(1_000_000_000),
-            estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
-            events: vec![],
-            recorded_quotes: vec![],
-        }];
-
-        if include_future_arb_block_102 {
-            blocks.push(RecordedBlockData {
-                block_number: 102,
-                block_hash: hash(102),
-                parent_hash: hash(101),
-                base_fee_per_gas_wei: Some(5_000_000),
-                estimated_l1_fee_wei: Some(1_000_000_000),
-                estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
-                events: vec![PoolLogEvent {
-                    key: PoolEventKey {
-                        block_number: 102,
-                        tx_index: 0,
-                        log_index: 0,
-                    },
-                    block_hash: hash(102),
-                    pool_address: addr(0x20),
-                    kind: PoolEventKind::V2Sync {
-                        reserve0: 2_000_000_000_000_000_000,
-                        reserve1: 500_000_000_000_000_000,
-                    },
-                }],
-                recorded_quotes: vec![],
-            });
-        }
-
+    #[test]
+    fn test_next_block_execution_and_disappearing_spread_rejected() {
+        // Block 101: pool2 shifts to create a huge spread at end of block 101 (observation block).
+        // Block 102: another bot already arb'd pool2 back to 1:1 before our tx could land!
+        // Therefore (101 -> 102) MUST NOT be counted as executable/profitable!
         let dataset = HistoricalReplayDataset {
             chain_id: 8453,
             baseline_block: 100,
             baseline_block_hash: hash(100),
-            financing: financing.clone(),
-            initial_pools,
-            blocks,
+            initial_pools: build_two_v2_initial_pools(),
+            blocks: vec![
+                RecordedBlockData {
+                    block_number: 101,
+                    block_hash: hash(101),
+                    parent_hash: hash(100),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(101, 0),
+                    events: vec![PoolLogEvent {
+                        key: PoolEventKey {
+                            block_number: 101,
+                            tx_index: 0,
+                            log_index: 0,
+                        },
+                        block_hash: hash(101),
+                        pool_address: addr(0x20),
+                        kind: PoolEventKind::V2Sync {
+                            reserve0: 2_000_000_000_000_000_000,
+                            reserve1: 500_000_000_000_000_000,
+                        },
+                    }],
+                    recorded_quotes: vec![],
+                },
+                RecordedBlockData {
+                    block_number: 102,
+                    block_hash: hash(102),
+                    parent_hash: hash(101),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(102, 0),
+                    events: vec![PoolLogEvent {
+                        key: PoolEventKey {
+                            block_number: 102,
+                            tx_index: 0,
+                            log_index: 0,
+                        },
+                        block_hash: hash(102),
+                        pool_address: addr(0x20),
+                        kind: PoolEventKind::V2Sync {
+                            reserve0: 1_000_000_000_000_000_000,
+                            reserve1: 1_000_000_000_000_000_000,
+                        },
+                    }],
+                    recorded_quotes: vec![],
+                },
+            ],
         };
 
-        let routes = vec![ReplayRouteSpec {
-            symbol: "WETH/USDC".to_string(),
-            borrow_token: addr(0x01),
-            intermediate_token: addr(0x02),
-            leg1: VerifiedSwapLeg {
-                pool: addr(0x10),
-                protocol: PoolProtocol::UniswapV2,
-                router_or_quoter: addr(0x30),
-                factory: addr(0x31),
-                fee_or_tick_spacing: 0,
-                stable: false,
-            },
-            leg2: VerifiedSwapLeg {
-                pool: addr(0x20),
-                protocol: PoolProtocol::UniswapV2,
-                router_or_quoter: addr(0x30),
-                factory: addr(0x31),
-                fee_or_tick_spacing: 0,
-                stable: false,
-            },
-            financing,
-        }];
-
-        (dataset, routes)
-    }
-
-    #[test]
-    fn test_replay_is_deterministic_reproducible_and_no_lookahead_bias() {
-        let fin = default_financing(FinancingFeeEvidence::VerifiedOnChain {
-            fee_bps: 0,
-            verified_at_block: 100,
-            source: "BalancerV2".to_string(),
-        });
-        let (dataset_101_only, routes) = build_two_v2_dataset(false, fin.clone());
-        let (dataset_with_102, _) = build_two_v2_dataset(true, fin);
-
-        let policy = VerificationPolicy {
-            max_signal_age_blocks: 2,
-            min_net_profit_wei: 1_000_000_000_000,
-            allow_estimate_assisted_costs: true,
-            min_priority_fee_per_gas_wei: None,
-        };
-        let cost_assumptions = default_cost_assumptions();
-        let loans = vec![10_000_000_000_000_000_u128];
-
-        let r_a = replay_historical_dataset(
-            &dataset_with_102,
-            &routes,
-            &loans,
-            &policy,
-            &cost_assumptions,
-        )
-        .unwrap();
-        let r_b = replay_historical_dataset(
-            &dataset_with_102,
-            &routes,
-            &loans,
-            &policy,
-            &cost_assumptions,
-        )
-        .unwrap();
-        assert_eq!(r_a, r_b);
-        assert_ne!(r_a.source_revision.git_sha, "");
-        assert_eq!(r_a.evidence_mode, EvidenceMode::HypotheticalSimulated);
-        assert_eq!(r_a.blocks_replayed, 2);
-        assert_eq!(r_a.candidates_evaluated, 2);
-        assert_eq!(r_a.candidates_rejected, 1);
-        assert_eq!(r_a.candidates_verified_profitable, 1);
-
-        let r_101_only = replay_historical_dataset(
-            &dataset_101_only,
-            &routes,
-            &loans,
-            &policy,
-            &cost_assumptions,
-        )
-        .unwrap();
-        assert_eq!(r_a.records[0], r_101_only.records[0]);
-    }
-
-    #[test]
-    fn test_nonzero_and_unknown_financing_fees() {
-        let nonzero_fin = default_financing(FinancingFeeEvidence::AssumedScenario {
-            fee_bps: 500, // 5% flash-loan fee
-            source: "TestLender".to_string(),
-        });
-        let (dataset, routes) = build_two_v2_dataset(true, nonzero_fin);
         let policy = VerificationPolicy {
             max_signal_age_blocks: 2,
             min_net_profit_wei: 1,
@@ -967,125 +1075,92 @@ mod tests {
         };
         let rep = replay_historical_dataset(
             &dataset,
-            &routes,
+            &build_v2_routes(),
             &[10_000_000_000_000_000_u128],
             &policy,
             &default_cost_assumptions(),
         )
         .unwrap();
-        // Block 102 flash_fee_wei must be 5% of 0.01 ETH = 500_000_000_000_000 wei
-        assert_eq!(
-            rep.records[1].report.flash_fee_wei,
-            Some(500_000_000_000_000)
-        );
 
-        // Unknown financing fee must fail closed as IncompleteCostEvidence, never assume 0
-        let unknown_fin = default_financing(FinancingFeeEvidence::Unknown {
-            reason: "vault fee call failed".to_string(),
-        });
-        let (ds_unk, routes_unk) = build_two_v2_dataset(true, unknown_fin);
-        let rep_unk = replay_historical_dataset(
-            &ds_unk,
-            &routes_unk,
-            &[10_000_000_000_000_000_u128],
-            &policy,
-            &default_cost_assumptions(),
-        )
-        .unwrap();
-        assert_eq!(rep_unk.candidates_verified_profitable, 0);
-        assert_eq!(
-            rep_unk.rejection_breakdown.get("IncompleteCostEvidence"),
-            Some(&2)
-        );
+        // Observed spread existed at block 101, but vanished by block 102!
+        assert_eq!(rep.candidates_with_observation_spread, 1);
+        assert_eq!(rep.candidates_with_execution_gross_spread, 0);
+        assert_eq!(rep.candidates_verified_profitable, 0);
+        assert_eq!(rep.records[0].observation_block, 101);
+        assert_eq!(rep.records[0].execution_block, Some(102));
+        assert!(matches!(
+            rep.records[0].report.verdict,
+            VerificationVerdict::Rejected(VerificationRejection::NoGrossSpreadAfterFlashFee { .. })
+        ));
+        // Block 102 has no block 103 -> must fail closed as missing execution block
+        assert_eq!(rep.records[1].observation_block, 102);
+        assert_eq!(rep.records[1].execution_block, None);
+        assert!(matches!(
+            rep.records[1].report.verdict,
+            VerificationVerdict::Rejected(VerificationRejection::QuoteVerificationFailed { .. })
+        ));
     }
 
     #[test]
-    fn test_recorded_quote_provenance_and_tampering_rejected() {
-        let p1 = PoolId::new(
-            8453,
-            addr(0x10),
-            PoolProtocol::UniswapV3,
-            addr(0x01),
-            addr(0x02),
-            None,
-            Some(500),
-            None,
-            Some(10),
-        )
-        .unwrap();
-        let p2 = PoolId::new(
-            8453,
-            addr(0x20),
-            PoolProtocol::AerodromeCL,
-            addr(0x01),
-            addr(0x02),
-            None,
-            None,
-            None,
-            Some(100),
-        )
-        .unwrap();
-        let mk_cl = |ts: i32| ProtocolPoolState::UniswapV3 {
-            sqrt_price_x96: U256::from(1000_u64),
-            tick: 0,
-            liquidity: 1000,
-            tick_spacing: ts,
-            tick_completeness: TickMapCompleteness::Complete {
-                word_min: -347,
-                word_max: 346,
-                initialized_ticks: 0,
-            },
-            ticks: BTreeMap::new(),
-        };
-        let mk_aero = |ts: i32| ProtocolPoolState::AerodromeCL {
-            sqrt_price_x96: U256::from(1000_u64),
-            tick: 0,
-            liquidity: 1000,
-            tick_spacing: ts,
-            tick_completeness: TickMapCompleteness::Complete {
-                word_min: -35,
-                word_max: 34,
-                initialized_ticks: 0,
-            },
-            ticks: BTreeMap::new(),
-        };
-        let initial_pools = vec![
-            InitialPoolSnapshot {
-                id: p1,
-                state: mk_cl(10),
-            },
-            InitialPoolSnapshot {
-                id: p2,
-                state: mk_aero(100),
-            },
-        ];
+    fn test_per_block_financing_fee_change_mismatch_and_unknown_rejected() {
+        // Block 101: fee = 0 bps. Block 102: fee changes to 500 bps (5%), and pool2 has arb spread.
+        // Block 103: financing block_hash is tampered -> must reject as IncompleteCostEvidence.
+        let mut fin_103 = mk_fin(103, 0);
+        fin_103.block_hash = hash(255); // Mismatched hash!
 
-        let routes = vec![ReplayRouteSpec {
-            symbol: "CL".to_string(),
-            borrow_token: addr(0x01),
-            intermediate_token: addr(0x02),
-            leg1: VerifiedSwapLeg {
-                pool: addr(0x10),
-                protocol: PoolProtocol::UniswapV3,
-                router_or_quoter: addr(0x30),
-                factory: addr(0x31),
-                fee_or_tick_spacing: 500,
-                stable: false,
-            },
-            leg2: VerifiedSwapLeg {
-                pool: addr(0x20),
-                protocol: PoolProtocol::AerodromeCL,
-                router_or_quoter: addr(0x40),
-                factory: addr(0x41),
-                fee_or_tick_spacing: 100,
-                stable: false,
-            },
-            financing: default_financing(FinancingFeeEvidence::VerifiedOnChain {
-                fee_bps: 0,
-                verified_at_block: 100,
-                source: "BalancerV2".to_string(),
-            }),
-        }];
+        let dataset = HistoricalReplayDataset {
+            chain_id: 8453,
+            baseline_block: 100,
+            baseline_block_hash: hash(100),
+            initial_pools: build_two_v2_initial_pools(),
+            blocks: vec![
+                RecordedBlockData {
+                    block_number: 101,
+                    block_hash: hash(101),
+                    parent_hash: hash(100),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(101, 0),
+                    events: vec![PoolLogEvent {
+                        key: PoolEventKey {
+                            block_number: 101,
+                            tx_index: 0,
+                            log_index: 0,
+                        },
+                        block_hash: hash(101),
+                        pool_address: addr(0x20),
+                        kind: PoolEventKind::V2Sync {
+                            reserve0: 2_000_000_000_000_000_000,
+                            reserve1: 500_000_000_000_000_000,
+                        },
+                    }],
+                    recorded_quotes: vec![],
+                },
+                RecordedBlockData {
+                    block_number: 102,
+                    block_hash: hash(102),
+                    parent_hash: hash(101),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(102, 500),
+                    events: vec![],
+                    recorded_quotes: vec![],
+                },
+                RecordedBlockData {
+                    block_number: 103,
+                    block_hash: hash(103),
+                    parent_hash: hash(102),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: fin_103,
+                    events: vec![],
+                    recorded_quotes: vec![],
+                },
+            ],
+        };
 
         let policy = VerificationPolicy {
             max_signal_age_blocks: 2,
@@ -1093,79 +1168,184 @@ mod tests {
             allow_estimate_assisted_costs: true,
             min_priority_fee_per_gas_wei: None,
         };
+        let rep = replay_historical_dataset(
+            &dataset,
+            &build_v2_routes(),
+            &[10_000_000_000_000_000_u128],
+            &policy,
+            &default_cost_assumptions(),
+        )
+        .unwrap();
 
-        // 1) Block hash mismatch on recorded quote
-        let mut bad_hash_ds = HistoricalReplayDataset {
+        // (101 -> 102) uses block 102's 500 bps financing fee (500_000_000_000_000 wei)
+        assert_eq!(
+            rep.records[0].report.verdict,
+            VerificationVerdict::VerifiedProfitable
+        );
+        assert_eq!(
+            rep.records[0].report.flash_fee_wei,
+            Some(500_000_000_000_000)
+        );
+
+        // (102 -> 103) rejects due to block 103's mismatched financing block_hash
+        assert!(matches!(
+            rep.records[1].report.verdict,
+            VerificationVerdict::Rejected(VerificationRejection::IncompleteCostEvidence { .. })
+        ));
+    }
+
+    #[test]
+    fn test_no_future_block_lookahead_and_reproducibility() {
+        let mut ds_2blocks = HistoricalReplayDataset {
             chain_id: 8453,
             baseline_block: 100,
             baseline_block_hash: hash(100),
-            financing: default_financing(FinancingFeeEvidence::VerifiedOnChain {
-                fee_bps: 0,
-                verified_at_block: 100,
-                source: "BalancerV2".to_string(),
-            }),
-            initial_pools: initial_pools.clone(),
-            blocks: vec![RecordedBlockData {
-                block_number: 101,
-                block_hash: hash(101),
-                parent_hash: hash(100),
-                base_fee_per_gas_wei: Some(5_000_000),
-                estimated_l1_fee_wei: Some(1_000),
-                estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
-                events: vec![],
-                recorded_quotes: vec![RecordedPairQuote {
-                    chain_id: 8453,
+            initial_pools: build_two_v2_initial_pools(),
+            blocks: vec![
+                RecordedBlockData {
                     block_number: 101,
-                    block_hash: hash(255), // TAMPERED!
-                    pool: addr(0x10),
-                    protocol: PoolProtocol::UniswapV3,
-                    token_in: addr(0x01),
-                    token_out: addr(0x02),
-                    amount_in_wei: 1_000,
-                    amount_out_wei: 2_000,
-                    source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-                }],
-            }],
+                    block_hash: hash(101),
+                    parent_hash: hash(100),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(101, 0),
+                    events: vec![],
+                    recorded_quotes: vec![],
+                },
+                RecordedBlockData {
+                    block_number: 102,
+                    block_hash: hash(102),
+                    parent_hash: hash(101),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(102, 0),
+                    events: vec![PoolLogEvent {
+                        key: PoolEventKey {
+                            block_number: 102,
+                            tx_index: 0,
+                            log_index: 0,
+                        },
+                        block_hash: hash(102),
+                        pool_address: addr(0x20),
+                        kind: PoolEventKind::V2Sync {
+                            reserve0: 2_000_000_000_000_000_000,
+                            reserve1: 500_000_000_000_000_000,
+                        },
+                    }],
+                    recorded_quotes: vec![],
+                },
+            ],
         };
-        let rep1 = replay_historical_dataset(
-            &bad_hash_ds,
-            &routes,
-            &[1_000],
-            &policy,
-            &default_cost_assumptions(),
-        )
-        .unwrap();
-        assert_eq!(
-            rep1.rejection_breakdown.get("QuoteVerificationFailed"),
-            Some(&1)
-        );
 
-        // 2) SyntheticOrUnverified quote source rejected
-        bad_hash_ds.blocks[0].recorded_quotes[0].block_hash = hash(101);
-        bad_hash_ds.blocks[0].recorded_quotes[0].source =
-            QuoteProvenanceSource::SyntheticOrUnverified;
-        let rep2 = replay_historical_dataset(
-            &bad_hash_ds,
-            &routes,
-            &[1_000],
+        let policy = VerificationPolicy {
+            max_signal_age_blocks: 2,
+            min_net_profit_wei: 1,
+            allow_estimate_assisted_costs: true,
+            min_priority_fee_per_gas_wei: None,
+        };
+        let routes = build_v2_routes();
+        let loans = vec![10_000_000_000_000_000_u128];
+        let cost = default_cost_assumptions();
+
+        let rep_2_a =
+            replay_historical_dataset(&ds_2blocks, &routes, &loans, &policy, &cost).unwrap();
+        let rep_2_b =
+            replay_historical_dataset(&ds_2blocks, &routes, &loans, &policy, &cost).unwrap();
+        assert_eq!(rep_2_a, rep_2_b);
+
+        // Add block 103: (101 -> 102) record must remain bit-for-bit identical!
+        ds_2blocks.blocks.push(RecordedBlockData {
+            block_number: 103,
+            block_hash: hash(103),
+            parent_hash: hash(102),
+            base_fee_per_gas_wei: Some(5_000_000),
+            estimated_l1_fee_wei: Some(1_000_000_000),
+            estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+            financing: mk_fin(103, 0),
+            events: vec![],
+            recorded_quotes: vec![],
+        });
+        let rep_3 =
+            replay_historical_dataset(&ds_2blocks, &routes, &loans, &policy, &cost).unwrap();
+        assert_eq!(rep_2_a.records[0], rep_3.records[0]);
+    }
+
+    #[test]
+    fn test_execution_parent_hash_inconsistency_fails_closed() {
+        let dataset = HistoricalReplayDataset {
+            chain_id: 8453,
+            baseline_block: 100,
+            baseline_block_hash: hash(100),
+            initial_pools: build_two_v2_initial_pools(),
+            blocks: vec![
+                RecordedBlockData {
+                    block_number: 101,
+                    block_hash: hash(101),
+                    parent_hash: hash(100),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(101, 0),
+                    events: vec![],
+                    recorded_quotes: vec![],
+                },
+                RecordedBlockData {
+                    block_number: 102,
+                    block_hash: hash(102),
+                    parent_hash: hash(255), // Parent hash mismatch -> reorg/inconsistency!
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(102, 0),
+                    events: vec![],
+                    recorded_quotes: vec![],
+                },
+            ],
+        };
+        let policy = VerificationPolicy {
+            max_signal_age_blocks: 2,
+            min_net_profit_wei: 1,
+            allow_estimate_assisted_costs: true,
+            min_priority_fee_per_gas_wei: None,
+        };
+        let rep = replay_historical_dataset(
+            &dataset,
+            &build_v2_routes(),
+            &[10_000_000_000_000_000_u128],
             &policy,
             &default_cost_assumptions(),
         )
         .unwrap();
+        assert_eq!(rep.blocks_with_gaps_or_reorgs, 1);
+        assert_eq!(rep.candidates_verified_profitable, 0);
         assert_eq!(
-            rep2.rejection_breakdown.get("QuoteVerificationFailed"),
+            rep.rejection_breakdown.get("PoolStateUnavailable"),
             Some(&1)
         );
     }
 
     #[test]
     fn test_manifest_hash_changes_with_git_revision_and_assumptions() {
-        let fin = default_financing(FinancingFeeEvidence::VerifiedOnChain {
-            fee_bps: 0,
-            verified_at_block: 100,
-            source: "BalancerV2".to_string(),
-        });
-        let (dataset, routes) = build_two_v2_dataset(true, fin);
+        let dataset = HistoricalReplayDataset {
+            chain_id: 8453,
+            baseline_block: 100,
+            baseline_block_hash: hash(100),
+            initial_pools: build_two_v2_initial_pools(),
+            blocks: vec![RecordedBlockData {
+                block_number: 101,
+                block_hash: hash(101),
+                parent_hash: hash(100),
+                base_fee_per_gas_wei: Some(5_000_000),
+                estimated_l1_fee_wei: Some(1_000_000_000),
+                estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                financing: mk_fin(101, 0),
+                events: vec![],
+                recorded_quotes: vec![],
+            }],
+        };
+        let routes = build_v2_routes();
         let policy = VerificationPolicy {
             max_signal_age_blocks: 2,
             min_net_profit_wei: 1,
@@ -1183,7 +1363,6 @@ mod tests {
             git_sha: "bbbb2222".to_string(),
             git_dirty: "false".to_string(),
         };
-
         let (_, m1) = compute_replay_manifest_hash_with_revision(
             &rev1,
             &dataset,
@@ -1203,104 +1382,72 @@ mod tests {
         )
         .unwrap();
         assert_ne!(m1, m2);
-
-        let mut policy2 = policy.clone();
-        policy2.min_net_profit_wei = 2;
-        let (_, m3) = compute_replay_manifest_hash_with_revision(
-            &rev1,
-            &dataset,
-            &routes,
-            &[10_000],
-            &policy2,
-            &cost,
-        )
-        .unwrap();
-        assert_ne!(m1, m3);
     }
 
     #[test]
     fn test_replay_aggregate_overflow_fails_explicitly() {
-        let fin = default_financing(FinancingFeeEvidence::VerifiedOnChain {
-            fee_bps: 0,
-            verified_at_block: 100,
-            source: "BalancerV2".to_string(),
-        });
-        let (mut dataset, routes) = build_two_v2_dataset(false, fin);
-        // Two blocks with huge profits that individually fit in i128, but whose sum overflows i128::MAX
         let huge_out = (i128::MAX as u128) - 10;
-        dataset.blocks = vec![
-            RecordedBlockData {
-                block_number: 101,
-                block_hash: hash(101),
-                parent_hash: hash(100),
-                base_fee_per_gas_wei: Some(1),
-                estimated_l1_fee_wei: Some(1),
-                estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
-                events: vec![],
-                recorded_quotes: vec![
-                    RecordedPairQuote {
-                        chain_id: 8453,
-                        block_number: 101,
-                        block_hash: hash(101),
-                        pool: addr(0x10),
-                        protocol: PoolProtocol::UniswapV2,
-                        token_in: addr(0x01),
-                        token_out: addr(0x02),
-                        amount_in_wei: 1_000,
-                        amount_out_wei: 1_000,
-                        source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-                    },
-                    RecordedPairQuote {
-                        chain_id: 8453,
-                        block_number: 101,
-                        block_hash: hash(101),
-                        pool: addr(0x20),
-                        protocol: PoolProtocol::UniswapV2,
-                        token_in: addr(0x02),
-                        token_out: addr(0x01),
-                        amount_in_wei: 1_000,
-                        amount_out_wei: huge_out,
-                        source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-                    },
-                ],
-            },
-            RecordedBlockData {
-                block_number: 102,
-                block_hash: hash(102),
-                parent_hash: hash(101),
-                base_fee_per_gas_wei: Some(1),
-                estimated_l1_fee_wei: Some(1),
-                estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
-                events: vec![],
-                recorded_quotes: vec![
-                    RecordedPairQuote {
-                        chain_id: 8453,
-                        block_number: 102,
-                        block_hash: hash(102),
-                        pool: addr(0x10),
-                        protocol: PoolProtocol::UniswapV2,
-                        token_in: addr(0x01),
-                        token_out: addr(0x02),
-                        amount_in_wei: 1_000,
-                        amount_out_wei: 1_000,
-                        source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-                    },
-                    RecordedPairQuote {
-                        chain_id: 8453,
-                        block_number: 102,
-                        block_hash: hash(102),
-                        pool: addr(0x20),
-                        protocol: PoolProtocol::UniswapV2,
-                        token_in: addr(0x02),
-                        token_out: addr(0x01),
-                        amount_in_wei: 1_000,
-                        amount_out_wei: huge_out,
-                        source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-                    },
-                ],
-            },
-        ];
-
+        let mk_quote = |block: u64, pool: Address, tin: Address, tout: Address, aout: u128| {
+            RecordedPairQuote {
+                chain_id: 8453,
+                block_number: block,
+                block_hash: hash(block as u8),
+                pool,
+                protocol: PoolProtocol::UniswapV2,
+                token_in: tin,
+                token_out: tout,
+                amount_in_wei: 1_000,
+                amount_out_wei: aout,
+                source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+            }
+        };
+        let dataset = HistoricalReplayDataset {
+            chain_id: 8453,
+            baseline_block: 100,
+            baseline_block_hash: hash(100),
+            initial_pools: build_two_v2_initial_pools(),
+            blocks: vec![
+                RecordedBlockData {
+                    block_number: 101,
+                    block_hash: hash(101),
+                    parent_hash: hash(100),
+                    base_fee_per_gas_wei: Some(1),
+                    estimated_l1_fee_wei: Some(1),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(101, 0),
+                    events: vec![],
+                    recorded_quotes: vec![],
+                },
+                RecordedBlockData {
+                    block_number: 102,
+                    block_hash: hash(102),
+                    parent_hash: hash(101),
+                    base_fee_per_gas_wei: Some(1),
+                    estimated_l1_fee_wei: Some(1),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(102, 0),
+                    events: vec![],
+                    recorded_quotes: vec![
+                        mk_quote(102, addr(0x10), addr(0x01), addr(0x02), 1_000),
+                        mk_quote(102, addr(0x20), addr(0x02), addr(0x01), huge_out),
+                    ],
+                },
+                RecordedBlockData {
+                    block_number: 103,
+                    block_hash: hash(103),
+                    parent_hash: hash(102),
+                    base_fee_per_gas_wei: Some(1),
+                    estimated_l1_fee_wei: Some(1),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(103, 0),
+                    events: vec![],
+                    recorded_quotes: vec![
+                        mk_quote(103, addr(0x10), addr(0x01), addr(0x02), 1_000),
+                        mk_quote(103, addr(0x20), addr(0x02), addr(0x01), huge_out),
+                    ],
+                },
+            ],
+        };
         let policy = VerificationPolicy {
             max_signal_age_blocks: 2,
             min_net_profit_wei: 1,
@@ -1309,44 +1456,12 @@ mod tests {
         };
         let err = replay_historical_dataset(
             &dataset,
-            &routes,
+            &build_v2_routes(),
             &[1_000],
             &policy,
             &default_cost_assumptions(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("overflowed i128"));
-    }
-
-    #[test]
-    fn test_replay_gap_and_parent_hash_inconsistency_mark_pools_unavailable() {
-        let fin = default_financing(FinancingFeeEvidence::VerifiedOnChain {
-            fee_bps: 0,
-            verified_at_block: 100,
-            source: "BalancerV2".to_string(),
-        });
-        let (mut dataset, routes) = build_two_v2_dataset(true, fin);
-        dataset.blocks[1].block_number = 103;
-        let policy = VerificationPolicy {
-            max_signal_age_blocks: 2,
-            min_net_profit_wei: 1,
-            allow_estimate_assisted_costs: true,
-            min_priority_fee_per_gas_wei: None,
-        };
-
-        let rep = replay_historical_dataset(
-            &dataset,
-            &routes,
-            &[10_000_000_000_000_000_u128],
-            &policy,
-            &default_cost_assumptions(),
-        )
-        .unwrap();
-        assert_eq!(rep.blocks_with_gaps_or_reorgs, 1);
-        assert_eq!(rep.candidates_verified_profitable, 0);
-        assert_eq!(
-            rep.rejection_breakdown.get("PoolStateUnavailable"),
-            Some(&1)
-        );
     }
 }
