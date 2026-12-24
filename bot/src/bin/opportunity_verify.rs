@@ -24,8 +24,10 @@ const WETH_BASE: &str = "0x4200000000000000000000000000000000000006";
 const USDC_BASE: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const UNI_V3_POOL_WETH_USDC: &str = "0xd0b53d9277642d899df5c87a3966a349a798f224";
 const UNI_V3_QUOTER_V2: &str = "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a";
+const UNI_V3_FACTORY: &str = "0x33128a8fc17869897dce68ed026d694621f6fdfd";
 const AERO_CL_POOL_WETH_USDC: &str = "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59";
 const AERO_CL_QUOTER: &str = "0x254cF9E1E6e233aa1AC962CB9B05b2cfeAaE15b0";
+const AERO_CL_FACTORY: &str = "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliArgs {
@@ -202,7 +204,7 @@ async fn main() -> Result<()> {
             pool: v3_pool_addr,
             protocol: PoolProtocol::UniswapV3,
             router_or_quoter: Address::from_str(UNI_V3_QUOTER_V2)?,
-            factory: Address::ZERO,
+            factory: Address::from_str(UNI_V3_FACTORY)?,
             fee_or_tick_spacing: v3_fee as i32,
             stable: false,
         },
@@ -210,7 +212,7 @@ async fn main() -> Result<()> {
             pool: aero_pool_addr,
             protocol: PoolProtocol::AerodromeCL,
             router_or_quoter: Address::from_str(AERO_CL_QUOTER)?,
-            factory: Address::ZERO,
+            factory: Address::from_str(AERO_CL_FACTORY)?,
             fee_or_tick_spacing: aero_ts,
             stable: false,
         },
@@ -283,17 +285,34 @@ async fn main() -> Result<()> {
         &policy,
     );
 
+    let warning = "HYPOTHETICAL SCENARIO ONLY — uses assumed gas units, assumed priority fee, and synthetic 452-byte 0xaa calldata for L1 oracle estimate; NOT independently verified executable profitability";
+    let cli_report = serde_json::json!({
+        "warning": warning,
+        "scenario_assumptions": {
+            "assumed_gas_units": cli.estimated_gas_units,
+            "assumed_priority_fee_wei": cli.priority_fee_wei,
+            "synthetic_l1_calldata_bytes": 452,
+            "synthetic_l1_calldata_note": "Calldata-only synthetic 0xaa probe passed to GasPriceOracle.getL1Fee; excludes RLP tx envelope and actual execution calldata"
+        },
+        "report": report,
+    });
+
     if cli.json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", serde_json::to_string_pretty(&cli_report)?);
     } else {
         info!(
+            warning,
             block = target_block,
             leg1_out,
             leg2_out,
+            assumed_gas_units = cli.estimated_gas_units,
+            assumed_priority_fee_wei = cli.priority_fee_wei,
+            cost_is_actual_only = report.cost_is_actual_only,
+            cost_completeness = ?report.cost_completeness,
             verdict = ?report.verdict,
             total_cost_wei = ?report.total_cost_wei,
             post_tax_net_wei = ?report.post_tax_net_wei,
-            "Independent opportunity verification finished"
+            "Hypothetical scenario opportunity check finished (NOT actual execution cost)"
         );
     }
 
