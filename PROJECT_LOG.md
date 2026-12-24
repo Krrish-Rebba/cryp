@@ -975,3 +975,25 @@
   - Live read-only Base Mainnet validation (`pool_state_validate.exe --rpc-url https://base-rpc.publicnode.com --blocks 3 --checkpoint-every 3 --pace-ms 300`): initialized `0xd0b53d9277642d899df5c87a3966a349a798f224` (`UniswapV3`) and `0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59` (`AerodromeCL`) at block `74518529`, applied blocks `74518530`–`74518532`, and passed RPC boundary validation for both pools at block `74518532`.
   - GitHub Actions CI run `51528000916` on commit `4d2c3661c05840d32a1b650d812e46d87081716d`: both `Foundry Test Suite` (ID `159247281307`) and `Rust Test Suite` (ID `159247281768`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 95: Phase 0.7.1.1 — Concentrated Liquidity State Completeness & 4-Protocol Live RPC Validation (`7950157`)
+- **Objective:** Close the concentrated-liquidity tick-completeness gap identified in Phase 0.7.1 review and validate all four supported protocols (`UniswapV2`, `AerodromeV2`, `UniswapV3`, `AerodromeCL`) against independent Base Mainnet RPC reads across multiple block boundaries.
+- **Changes Implemented:**
+  - `crates/shared/src/pool_state.rs`:
+    - **Baseline Tick-Bitmap Loading (`fetch_cl_initialized_ticks`, `cl_full_word_range`):** Queries `tickBitmap(int16)` and `ticks(int24)` across the full CL word range at the exact baseline block via `IMulticall3State::aggregate3` (`0xcA11bde05977b3631167028862bE2a173976CA11`), using protocol-specific `sol!` decoders (8-tuple `ticks()` for Uniswap V3, 10-tuple `ticks()` with `stakedLiquidityNet` for Aerodrome Slipstream CL).
+    - **Explicit Tick Completeness (`TickMapCompleteness`, `TickLiquidityState`):** Stores `tick_completeness` (`Complete { word_min, word_max, initialized_ticks }` vs `Incomplete { reason }`) and `ticks: BTreeMap<i32, TickLiquidityState>` (`liquidity_gross`, `liquidity_net`) in `UniswapV3` / `AerodromeCL` state.
+    - **Fail-Closed Gate (`initialize_pool`, `usable_pool_state`):** Any CL pool with `TickMapCompleteness::Incomplete` is marked `Unavailable(UnavailableReason::IncompleteTickMap)` and refused by `usable_pool_state` / `usable_pools_at`. Swaps moving outside the loaded word window also mark `tick_completeness` `Incomplete`.
+    - **Mint/Burn Tick Lifecycle:** Updates both `liquidity_gross` and `liquidity_net` on `Mint`/`Burn` and removes ticks when `liquidity_gross == 0`.
+    - **Full RPC Tick Validation (`compare_pool_states`):** Compares `tick_completeness` and every initialized tick's `liquidity_gross` and `liquidity_net` against independent RPC reads, marking any mismatch `Unavailable(RpcStateMismatch)`.
+    - **Bidirectional Tick Crossing & Reorg Tests:** Added `simulate_cl_liquidity_at_tick`, `test_incomplete_cl_tick_map_is_never_usable_for_quoting`, `test_tick_crossings_bidirectional_mint_burn_and_reorg_replay`, and `test_compare_pool_states_detects_tick_mismatch_and_incomplete_ticks`.
+  - `bot/src/bin/pool_state_validate.rs`:
+    - Updated default Base Mainnet pool suite to cover all 4 protocols: Uniswap V2 (`0x88a43bbdf9d098eec7bceda4e2494615dfd9bb9c`), Aerodrome V2 (`0xcdac0d6c6c59727a65f871236188350531885c43`), Uniswap V3 (`0xd0b53d9277642d899df5c87a3966a349a798f224`), and Aerodrome CL (`0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59`).
+- **Verification:**
+  - Local `cargo test --workspace --locked --offline`: `122` tests passed, `0` failed (`34` in `shared`, `1` in `pool_state_validate.rs`, `43` in `monitor`, `22` in `main.rs`, `15` in `mev_evidence.rs`, `4` in `candidate_replay.rs`, `2` in `simulator`, `1` in `executor`).
+  - Live read-only Base Mainnet validation (`pool_state_validate.exe --rpc-url https://base-rpc.publicnode.com --blocks 6 --checkpoint-every 2 --pace-ms 300`):
+    - Initialized all 4 pools at block `74522346` (`UniswapV3` loaded `2095` initialized ticks across words `-347..=346`; `AerodromeCL` loaded `293` initialized ticks across words `-35..=34`).
+    - Applied blocks `74522347`–`74522352` and passed full RPC boundary validation for all 4 pools at blocks `74522348`, `74522350`, and `74522352`.
+  - GitHub Actions CI run `51529895274` on commit `795015715756a0cca0bbea906b79cfdf042cca2f`: both `Foundry Test Suite` (ID `159253472414`) and `Rust Test Suite` (ID `159253472662`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
