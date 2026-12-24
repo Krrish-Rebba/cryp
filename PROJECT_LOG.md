@@ -1099,3 +1099,25 @@
   - Recorded 3-block Base Mainnet dataset (`74539837`–`74539840`) and ran `historical_replay.exe --dataset ...` twice offline: identical SHA-256 (`ADFAB5F826F182AA4EC48588895681CA1CC0253265FB16DE47C7062431FD2770`), `replay_manifest_hash=0x07526d3c48e53da46ccba63aca9fbc539db0fa08f7a8294fe958fe542a0ff829`, `blocks_replayed=3`, `candidates_evaluated=6`, `candidates_verified_profitable=0`, `candidates_rejected=6` (`NoGrossSpreadAfterFlashFee: 6`), `evidence_mode=HypotheticalSimulated`.
   - GitHub Actions CI run `51539353002` on commit `fbe644ad58e454f267c2cb0da40e8795e4ee8a73`: both `Rust Test Suite` (ID `159284239267`) and `Foundry Test Suite` (ID `159284239745`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 101: Phase 0.7.4.1 — Historical Replay Integrity, Financing Config, Quote Provenance, Git Revision Manifest & Checked Accounting (`363e867`)
+- **Objective:** Address all independent-review findings on `fbe644a` before closing Phase 0.7.4.
+- **Changes Implemented:**
+  - `crates/shared/build.rs`: Captures `CRYP_GIT_SHA` and `CRYP_GIT_DIRTY` at compile time (`"UNKNOWN"`/`"unknown"` fallback if git metadata is unavailable).
+  - `crates/shared/src/historical_replay.rs`:
+    - **Explicit Financing Evidence (`FinancingConfig`, `FinancingFeeEvidence`):** Replaced hardcoded `flash_loan_fee_bps: 0` with `VerifiedOnChain`, `AssumedScenario`, or `Unknown`, plus block validity bounds (`valid_from_block`, `valid_to_block`). Unknown or out-of-window financing fees fail closed immediately as `IncompleteCostEvidence`.
+    - **Recorded Quote Provenance & Integrity (`RecordedPairQuote`, `QuoteProvenanceSource`, `validate_recorded_quote`):** Enforces `chain_id`, `block_number`, `block_hash`, `pool`, `protocol`, `token_in`/`token_out`, `amount_in_wei`, and `QuoteProvenanceSource::ExactBlockRpcQuoter` before consuming any recorded quote.
+    - **Exact Source Revision in Manifest (`SourceRevision`, `compute_dataset_hash`, `compute_replay_manifest_hash_with_revision`):** Includes `package_version`, `git_sha`, `git_dirty`, `dataset_hash`, `routes` (with `financing`), `loan_sizes_wei`, `policy`, and `cost_assumptions`.
+    - **Checked Aggregate Accounting:** Replaced `saturating_add` on `total_hypothetical_post_tax_net_wei` and counters with `checked_add`, returning an explicit error on overflow.
+    - **Cost Scenario Separation:** Added `cost_scenario_warning` and `cost_assumptions` (`l1_calldata_scenario_note`) to `HistoricalReplayReport`.
+    - **Tests:** Added `test_nonzero_and_unknown_financing_fees`, `test_recorded_quote_provenance_and_tampering_rejected`, `test_manifest_hash_changes_with_git_revision_and_assumptions`, and `test_replay_aggregate_overflow_fails_explicitly`.
+  - `bot/src/bin/historical_replay.rs`: Queries Balancer V2 `ProtocolFeesCollector.getFlashLoanFeePercentage()` on-chain at the baseline block when recording (falling back to `FinancingFeeEvidence::Unknown` on RPC error), records full `RecordedPairQuote` provenance, and replays offline from `dataset.financing`.
+  - Workspace formatting: Ran `cargo fmt --all` across all Rust crates.
+- **Verification:**
+  - `cargo fmt --all -- --check`: passed (`0` exit code).
+  - `cargo test --workspace --locked --offline`: `147` tests passed, `0` failed (`56` in `shared`, `1` in `historical_replay.rs`, `1` in `opportunity_verify.rs`, `1` in `tx_cost_reconstruct.rs`, `1` in `pool_state_validate.rs`, `43` in `monitor`, `22` in `main.rs`, `15` in `mev_evidence.rs`, `4` in `candidate_replay.rs`, `2` in `simulator`, `1` in `executor`).
+  - `cargo build --release --workspace --locked --offline`: exited `0`.
+  - GitHub Actions CI run `51541308030` on commit `363e8674c85d89e349451762c1310e62f0b93448`: both `Rust Test Suite` (ID `159290654548`) and `Foundry Test Suite` (ID `159290655070`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
