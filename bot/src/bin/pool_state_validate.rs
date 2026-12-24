@@ -43,8 +43,8 @@ fn parse_pool_arg(raw: &str) -> Result<PoolArg> {
         "aerocl" | "aerodrome_cl" | "slipstream" => PoolProtocol::AerodromeCL,
         other => bail!("Unknown pool protocol '{other}'"),
     };
-    let address =
-        Address::from_str(addr_str.trim()).with_context(|| format!("Invalid pool address '{addr_str}'"))?;
+    let address = Address::from_str(addr_str.trim())
+        .with_context(|| format!("Invalid pool address '{addr_str}'"))?;
     if address == Address::ZERO {
         bail!("Pool address cannot be zero");
     }
@@ -118,7 +118,9 @@ where
             }
             "--pool" => {
                 i += 1;
-                let spec = items.get(i).context("--pool requires <protocol>:<address>")?;
+                let spec = items
+                    .get(i)
+                    .context("--pool requires <protocol>:<address>")?;
                 pools.push(parse_pool_arg(spec)?);
             }
             other => bail!("Unknown argument '{other}'"),
@@ -128,10 +130,18 @@ where
 
     if pools.is_empty() {
         // Default Base mainnet WETH/USDC pools across all four supported protocols
-        pools.push(parse_pool_arg("v2:0x88a43bbdf9d098eec7bceda4e2494615dfd9bb9c")?);
-        pools.push(parse_pool_arg("aerov2:0xcdac0d6c6c59727a65f871236188350531885c43")?);
-        pools.push(parse_pool_arg("v3:0xd0b53d9277642d899df5c87a3966a349a798f224")?);
-        pools.push(parse_pool_arg("aerocl:0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59")?);
+        pools.push(parse_pool_arg(
+            "v2:0x88a43bbdf9d098eec7bceda4e2494615dfd9bb9c",
+        )?);
+        pools.push(parse_pool_arg(
+            "aerov2:0xcdac0d6c6c59727a65f871236188350531885c43",
+        )?);
+        pools.push(parse_pool_arg(
+            "v3:0xd0b53d9277642d899df5c87a3966a349a798f224",
+        )?);
+        pools.push(parse_pool_arg(
+            "aerocl:0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59",
+        )?);
     }
 
     Ok(CliArgs {
@@ -236,14 +246,22 @@ async fn main() -> Result<()> {
     let url = cli.rpc_url.parse().context("Invalid --rpc-url")?;
     let provider = ProviderBuilder::new().on_http(url);
 
-    let chain_id = provider.get_chain_id().await.context("Failed to fetch chain_id")?;
+    let chain_id = provider
+        .get_chain_id()
+        .await
+        .context("Failed to fetch chain_id")?;
     if chain_id != BASE_CHAIN_ID {
         bail!("Expected Base Mainnet chain_id {BASE_CHAIN_ID}, got {chain_id}");
     }
 
-    let latest = provider.get_block_number().await.context("Failed to fetch latest block")?;
+    let latest = provider
+        .get_block_number()
+        .await
+        .context("Failed to fetch latest block")?;
     let to_block = cli.to_block.unwrap_or(latest);
-    let from_block = cli.from_block.unwrap_or_else(|| to_block.saturating_sub(cli.blocks));
+    let from_block = cli
+        .from_block
+        .unwrap_or_else(|| to_block.saturating_sub(cli.blocks));
     if from_block >= to_block {
         bail!("from_block ({from_block}) must be strictly less than to_block ({to_block})");
     }
@@ -320,7 +338,10 @@ async fn main() -> Result<()> {
     }
 
     if total_mismatches > 0 {
-        warn!(total_mismatches, "Pool-state validation completed with mismatches");
+        warn!(
+            total_mismatches,
+            "Pool-state validation completed with mismatches"
+        );
         bail!("Pool-state validation failed with {total_mismatches} mismatches");
     }
 

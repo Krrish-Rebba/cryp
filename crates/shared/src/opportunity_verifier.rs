@@ -387,23 +387,24 @@ pub fn verify_opportunity_with_evidence(
         );
     }
 
-    let flash_fee_wei = match checked_flash_fee_wei(candidate.loan_amount_wei, candidate.flash_loan_fee_bps) {
-        Ok(f) => f,
-        Err(e) => {
-            return reject_report(
-                candidate,
-                evaluation_block,
-                Some(verified_leg1_out_wei),
-                Some(verified_leg2_out_wei),
-                None,
-                None,
-                cost,
-                VerificationRejection::ArithmeticOverflow {
-                    context: e.to_string(),
-                },
-            );
-        }
-    };
+    let flash_fee_wei =
+        match checked_flash_fee_wei(candidate.loan_amount_wei, candidate.flash_loan_fee_bps) {
+            Ok(f) => f,
+            Err(e) => {
+                return reject_report(
+                    candidate,
+                    evaluation_block,
+                    Some(verified_leg1_out_wei),
+                    Some(verified_leg2_out_wei),
+                    None,
+                    None,
+                    cost,
+                    VerificationRejection::ArithmeticOverflow {
+                        context: e.to_string(),
+                    },
+                );
+            }
+        };
 
     if candidate.loan_amount_wei == 0 {
         return reject_report(
@@ -468,8 +469,18 @@ pub fn verify_opportunity_with_evidence(
 
     // Fail closed if either pool is unavailable/incomplete OR if its PoolId does not match the leg.
     for (leg_name, leg, t_in, t_out) in [
-        ("leg1", &candidate.leg1, candidate.borrow_token, candidate.intermediate_token),
-        ("leg2", &candidate.leg2, candidate.intermediate_token, candidate.borrow_token),
+        (
+            "leg1",
+            &candidate.leg1,
+            candidate.borrow_token,
+            candidate.intermediate_token,
+        ),
+        (
+            "leg2",
+            &candidate.leg2,
+            candidate.intermediate_token,
+            candidate.borrow_token,
+        ),
     ] {
         let rec = match pool_store.usable_pool_state(&leg.pool, candidate.block_number) {
             Ok(r) => r,
@@ -489,7 +500,9 @@ pub fn verify_opportunity_with_evidence(
                 );
             }
         };
-        if let Err(detail) = validate_pool_id_against_leg(&rec.id, candidate.chain_id, leg, t_in, t_out) {
+        if let Err(detail) =
+            validate_pool_id_against_leg(&rec.id, candidate.chain_id, leg, t_in, t_out)
+        {
             return reject_report(
                 candidate,
                 evaluation_block,
@@ -845,7 +858,8 @@ where
                     leg.factory
                 );
             }
-            let ts = I24::try_from(leg.fee_or_tick_spacing).context("Invalid AeroCL tickSpacing")?;
+            let ts =
+                I24::try_from(leg.fee_or_tick_spacing).context("Invalid AeroCL tickSpacing")?;
             let factory = IAeroClFactoryVerify::new(leg.factory, provider);
             factory
                 .getPool(token_in, token_out, ts)
@@ -932,7 +946,8 @@ where
         }
         PoolProtocol::AerodromeCL => {
             let quoter = IAeroClQuoterVerify::new(leg.router_or_quoter, provider);
-            let ts = I24::try_from(leg.fee_or_tick_spacing).context("Invalid AeroCL tickSpacing")?;
+            let ts =
+                I24::try_from(leg.fee_or_tick_spacing).context("Invalid AeroCL tickSpacing")?;
             let res = quoter
                 .quoteExactInputSingle(IAeroClQuoterVerify::QuoteExactInputSingleParams {
                     tokenIn: token_in,
@@ -1356,7 +1371,9 @@ mod tests {
         );
         assert!(matches!(
             before.verdict,
-            VerificationVerdict::Rejected(VerificationRejection::EvaluationBeforeSignalBlock { .. })
+            VerificationVerdict::Rejected(
+                VerificationRejection::EvaluationBeforeSignalBlock { .. }
+            )
         ));
 
         // Estimate-assisted disallowed
@@ -1429,17 +1446,20 @@ mod tests {
                         .unwrap_or("");
                     let result = if data_hex.starts_with("0xc45a0155") {
                         // factory()
-                        let encoded = IV3QuoterVerify::factoryCall::abi_encode_returns(&(expected_factory,));
+                        let encoded =
+                            IV3QuoterVerify::factoryCall::abi_encode_returns(&(expected_factory,));
                         json!(format!("0x{}", alloy::hex::encode(encoded)))
                     } else {
                         // getPool() -> returns a DIFFERENT pool than leg.pool!
-                        let encoded =
-                            IV3FactoryVerify::getPoolCall::abi_encode_returns(&(different_deployed_pool,));
+                        let encoded = IV3FactoryVerify::getPoolCall::abi_encode_returns(&(
+                            different_deployed_pool,
+                        ));
                         json!(format!("0x{}", alloy::hex::encode(encoded)))
                     };
-                    let resp_body =
-                        serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
-                            .unwrap();
+                    let resp_body = serde_json::to_string(
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    )
+                    .unwrap();
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         resp_body.len(),
@@ -1460,11 +1480,19 @@ mod tests {
             fee_or_tick_spacing: 500,
             stable: false,
         };
-        let err = quote_leg_at_block(&provider, &leg, addr(0x01), addr(0x02), 1_000, BlockId::number(100))
-            .await
-            .unwrap_err();
+        let err = quote_leg_at_block(
+            &provider,
+            &leg,
+            addr(0x01),
+            addr(0x02),
+            1_000,
+            BlockId::number(100),
+        )
+        .await
+        .unwrap_err();
         assert!(
-            err.to_string().contains("Exact pool-to-quote identity mismatch"),
+            err.to_string()
+                .contains("Exact pool-to-quote identity mismatch"),
             "unexpected error: {err:#}"
         );
     }

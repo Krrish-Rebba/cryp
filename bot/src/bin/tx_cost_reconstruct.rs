@@ -40,7 +40,8 @@ where
             "--tx" => {
                 i += 1;
                 let h = items.get(i).context("--tx requires a tx hash")?;
-                tx_hashes.push(B256::from_str(h).with_context(|| format!("Invalid tx hash '{h}'"))?);
+                tx_hashes
+                    .push(B256::from_str(h).with_context(|| format!("Invalid tx hash '{h}'"))?);
             }
             "--sample-latest" => {
                 i += 1;
@@ -91,7 +92,10 @@ async fn main() -> Result<()> {
     let url = cli.rpc_url.parse().context("Invalid --rpc-url")?;
     let provider = ProviderBuilder::new().on_http(url);
 
-    let chain_id = provider.get_chain_id().await.context("Failed to fetch chain_id")?;
+    let chain_id = provider
+        .get_chain_id()
+        .await
+        .context("Failed to fetch chain_id")?;
     if chain_id != BASE_CHAIN_ID {
         bail!("Expected Base Mainnet chain_id {BASE_CHAIN_ID}, got {chain_id}");
     }

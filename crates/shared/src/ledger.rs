@@ -472,12 +472,16 @@ mod tests {
         let trade = dummy_trade(10.0, 4.5);
 
         // Paper trade must NOT increment live tax totals
-        let s1 = ledger.record_trade("SHADOW_1", 100, &trade, 300_000.0, true).unwrap();
+        let s1 = ledger
+            .record_trade("SHADOW_1", 100, &trade, 300_000.0, true)
+            .unwrap();
         assert_eq!(s1.cumulative_true_net_profit_inr, 0.0);
         assert_eq!(s1.cumulative_tax_reserve_inr, 0.0);
 
         // Live trade increments live totals
-        let s2 = ledger.record_trade("0xabc", 101, &trade, 300_000.0, false).unwrap();
+        let s2 = ledger
+            .record_trade("0xabc", 101, &trade, 300_000.0, false)
+            .unwrap();
         assert!((s2.cumulative_true_net_profit_inr - 10.0).abs() < 1e-6);
         assert!((s2.cumulative_tax_reserve_inr - 4.5).abs() < 1e-6);
 
@@ -569,9 +573,15 @@ mod tests {
         assert_eq!(s.exact_scan_events, 2);
 
         // Enforce read-only mode to verify SQLite write failures surface as Err(...)
-        ledger.conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+        ledger
+            .conn
+            .execute_batch("PRAGMA query_only = ON;")
+            .unwrap();
         let err = ledger.mark_exact_scanned(501);
-        assert!(err.is_err(), "SQLite write error must be surfaced, not swallowed");
+        assert!(
+            err.is_err(),
+            "SQLite write error must be surfaced, not swallowed"
+        );
 
         drop(ledger);
         let _ = std::fs::remove_file(&db);
@@ -673,10 +683,22 @@ mod tests {
 
             // Duplicate event_key within same chain+session must apply only once
             let first = ledger
-                .record_idempotent_transition_for_chain(8453, sess.session_id, &k1, 100, "EXACT_SCANNED")
+                .record_idempotent_transition_for_chain(
+                    8453,
+                    sess.session_id,
+                    &k1,
+                    100,
+                    "EXACT_SCANNED",
+                )
                 .unwrap();
             let second = ledger
-                .record_idempotent_transition_for_chain(8453, sess.session_id, &k1, 100, "EXACT_SCANNED")
+                .record_idempotent_transition_for_chain(
+                    8453,
+                    sess.session_id,
+                    &k1,
+                    100,
+                    "EXACT_SCANNED",
+                )
                 .unwrap();
             assert!(first);
             assert!(!second);
@@ -684,7 +706,13 @@ mod tests {
             // Different chain or different context does not collide and is isolated in recovery_blocks
             let k_arb = canonical_event_key(42161, 100, "EXACT_SCANNED", "realtime_scan");
             assert!(ledger
-                .record_idempotent_transition_for_chain(42161, sess.session_id, &k_arb, 100, "EXACT_SCANNED")
+                .record_idempotent_transition_for_chain(
+                    42161,
+                    sess.session_id,
+                    &k_arb,
+                    100,
+                    "EXACT_SCANNED"
+                )
                 .unwrap());
 
             // Chain-state isolation: block 100 on 8453 vs 42161 have independent recovery_blocks rows & summaries
@@ -722,7 +750,13 @@ mod tests {
             // Add an extra enqueued block on 8453 so durable > in_memory (1 > 0) is also detected
             let k_enq = canonical_event_key(8453, 102, "ENQUEUED", "backlog_enqueue");
             ledger
-                .record_idempotent_transition_for_chain(8453, sess.session_id, &k_enq, 102, "ENQUEUED")
+                .record_idempotent_transition_for_chain(
+                    8453,
+                    sess.session_id,
+                    &k_enq,
+                    102,
+                    "ENQUEUED",
+                )
                 .unwrap();
             let dir_gt = ledger
                 .reconcile_in_memory(8453, sess.session_id, Some(1), Some(0), Some(0), Some(0))
@@ -752,11 +786,23 @@ mod tests {
             let sess2 = ledger2.start_session("commit_y").unwrap();
             let k1 = canonical_event_key(8453, 100, "EXACT_SCANNED", "realtime_scan");
             assert!(ledger2
-                .record_idempotent_transition_for_chain(8453, sess2.session_id, &k1, 100, "EXACT_SCANNED")
+                .record_idempotent_transition_for_chain(
+                    8453,
+                    sess2.session_id,
+                    &k1,
+                    100,
+                    "EXACT_SCANNED"
+                )
                 .unwrap());
             // Replaying same key in sess2 is still deduplicated
             assert!(!ledger2
-                .record_idempotent_transition_for_chain(8453, sess2.session_id, &k1, 100, "EXACT_SCANNED")
+                .record_idempotent_transition_for_chain(
+                    8453,
+                    sess2.session_id,
+                    &k1,
+                    100,
+                    "EXACT_SCANNED"
+                )
                 .unwrap());
         }
 
@@ -785,15 +831,31 @@ mod tests {
             .unwrap();
 
         let k = canonical_event_key(8453, 999, "ENQUEUED", "backlog_enqueue");
-        let res = ledger.record_idempotent_transition_for_chain(8453, sess.session_id, &k, 999, "ENQUEUED");
-        assert!(res.is_err(), "Simulated recovery_blocks failure must fail the call");
+        let res = ledger.record_idempotent_transition_for_chain(
+            8453,
+            sess.session_id,
+            &k,
+            999,
+            "ENQUEUED",
+        );
+        assert!(
+            res.is_err(),
+            "Simulated recovery_blocks failure must fail the call"
+        );
 
         // Atomicity check: recovery_events row MUST have been rolled back!
-        assert_eq!(ledger.event_count().unwrap(), 0, "Event insert must roll back on state update failure");
+        assert_eq!(
+            ledger.event_count().unwrap(),
+            0,
+            "Event insert must roll back on state update failure"
+        );
         assert_eq!(ledger.summary().unwrap().observed_blocks, 0);
 
         // Drop the trigger and retry with the exact same event_key -> MUST now succeed!
-        ledger.conn.execute_batch("DROP TRIGGER fail_recovery_blocks_insert;").unwrap();
+        ledger
+            .conn
+            .execute_batch("DROP TRIGGER fail_recovery_blocks_insert;")
+            .unwrap();
         let retry_ok = ledger
             .record_idempotent_transition_for_chain(8453, sess.session_id, &k, 999, "ENQUEUED")
             .unwrap();
@@ -822,7 +884,13 @@ mod tests {
             .unwrap();
         let k_rec_scan = canonical_event_key(8453, 200, "RECOVERY_EXACT_SCANNED", "recovery_scan");
         ledger
-            .record_idempotent_transition_for_chain(8453, sess.session_id, &k_rec_scan, 200, "RECOVERY_EXACT_SCANNED")
+            .record_idempotent_transition_for_chain(
+                8453,
+                sess.session_id,
+                &k_rec_scan,
+                200,
+                "RECOVERY_EXACT_SCANNED",
+            )
             .unwrap();
 
         let s1 = ledger.summary_for_chain(8453).unwrap();
@@ -840,7 +908,13 @@ mod tests {
             .unwrap();
         let k_rt_scan = canonical_event_key(8453, 201, "EXACT_SCANNED", "realtime_scan");
         ledger
-            .record_idempotent_transition_for_chain(8453, sess.session_id, &k_rt_scan, 201, "EXACT_SCANNED")
+            .record_idempotent_transition_for_chain(
+                8453,
+                sess.session_id,
+                &k_rt_scan,
+                201,
+                "EXACT_SCANNED",
+            )
             .unwrap();
 
         let s2 = ledger.summary_for_chain(8453).unwrap();
@@ -852,10 +926,22 @@ mod tests {
         // 3. u64 > i64::MAX must be rejected cleanly before any DB write
         let too_big = (i64::MAX as u64) + 1;
         assert!(ledger
-            .record_idempotent_transition_for_chain(too_big, sess.session_id, "k", 1, "EXACT_SCANNED")
+            .record_idempotent_transition_for_chain(
+                too_big,
+                sess.session_id,
+                "k",
+                1,
+                "EXACT_SCANNED"
+            )
             .is_err());
         assert!(ledger
-            .record_idempotent_transition_for_chain(8453, sess.session_id, "k", too_big, "EXACT_SCANNED")
+            .record_idempotent_transition_for_chain(
+                8453,
+                sess.session_id,
+                "k",
+                too_big,
+                "EXACT_SCANNED"
+            )
             .is_err());
         assert!(ledger.mark_exact_scanned(u64::MAX).is_err());
         assert!(ledger.summary_for_chain(too_big).is_err());
@@ -872,7 +958,12 @@ fn to_sqlite_i64(val: u64, field: &str) -> Result<i64> {
 /// Canonical deterministic event identity key scoped by chain, block, transition, and logical context.
 /// Combined with `UNIQUE(chain_id, session_id, event_key)` in SQLite, this prevents collisions across
 /// chains, blocks, transition types, and sessions without relying on resetting in-memory counters.
-pub fn canonical_event_key(chain_id: u64, block_number: u64, transition: &str, context: &str) -> String {
+pub fn canonical_event_key(
+    chain_id: u64,
+    block_number: u64,
+    transition: &str,
+    context: &str,
+) -> String {
     format!("chain:{chain_id}:blk:{block_number}:tx:{transition}:ctx:{context}")
 }
 
@@ -1159,7 +1250,9 @@ impl DurableRecoveryLedger {
 
     /// Returns total number of persisted rows in `recovery_events`.
     pub fn event_count(&self) -> Result<u64> {
-        let cnt: i64 = self.conn.query_row("SELECT COUNT(*) FROM recovery_events", [], |r| r.get(0))?;
+        let cnt: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM recovery_events", [], |r| r.get(0))?;
         Ok(cnt as u64)
     }
 
@@ -1190,7 +1283,9 @@ impl DurableRecoveryLedger {
                 | "FAILED"
                 | "GAP_UNRECOVERED"
         ) {
-            return Err(anyhow::anyhow!("Unsupported recovery transition: {transition}"));
+            return Err(anyhow::anyhow!(
+                "Unsupported recovery transition: {transition}"
+            ));
         }
 
         let now = Utc::now().to_rfc3339();
@@ -1217,12 +1312,22 @@ impl DurableRecoveryLedger {
         block_number: u64,
         transition: &str,
     ) -> Result<bool> {
-        self.record_idempotent_transition_for_chain(8453, session_id, event_key, block_number, transition)
+        self.record_idempotent_transition_for_chain(
+            8453,
+            session_id,
+            event_key,
+            block_number,
+            transition,
+        )
     }
 
     /// Returns chain- and session-scoped unique-block counts from `recovery_events` for apples-to-apples
     /// reconciliation against per-session in-memory `LatencyTelemetryAggregator` lifetime unique counters.
-    pub fn session_unique_summary(&self, chain_id: u64, session_id: i64) -> Result<SessionUniqueSummary> {
+    pub fn session_unique_summary(
+        &self,
+        chain_id: u64,
+        session_id: i64,
+    ) -> Result<SessionUniqueSummary> {
         let chain_i64 = to_sqlite_i64(chain_id, "chain_id")?;
         let count_for = |tr: &str| -> Result<u64> {
             let v: i64 = self.conn.query_row(
@@ -1263,22 +1368,39 @@ impl DurableRecoveryLedger {
     ) -> Result<DurableReconciliationReport> {
         let dur = self.session_unique_summary(chain_id, session_id)?;
         let mut discrepancies = Vec::new();
-        let mut check_pair = |name: &str, durable_val: u64, in_mem_opt: Option<u64>| match in_mem_opt {
-            None => discrepancies.push(format!(
+        let mut check_pair =
+            |name: &str, durable_val: u64, in_mem_opt: Option<u64>| match in_mem_opt {
+                None => discrepancies.push(format!(
                 "{name}: in-memory counter unavailable (durable={durable_val}, not treated as 0)"
             )),
-            Some(in_mem_val) if durable_val < in_mem_val => discrepancies.push(format!(
-                "{name}: durable ({durable_val}) < in_memory ({in_mem_val})"
-            )),
-            Some(in_mem_val) if durable_val > in_mem_val => discrepancies.push(format!(
-                "{name}: durable ({durable_val}) > in_memory ({in_mem_val})"
-            )),
-            Some(_) => {}
-        };
-        check_pair("exact_scanned_unique_blocks", dur.exact_scanned_blocks, in_memory_exact_unique);
-        check_pair("recovery_enqueued_unique_blocks", dur.enqueued_blocks, in_memory_enqueued_unique);
-        check_pair("recovery_succeeded_unique_blocks", dur.recovered_blocks, in_memory_recovered_unique);
-        check_pair("recovery_failed_unique_blocks", dur.failed_blocks, in_memory_failed_unique);
+                Some(in_mem_val) if durable_val < in_mem_val => discrepancies.push(format!(
+                    "{name}: durable ({durable_val}) < in_memory ({in_mem_val})"
+                )),
+                Some(in_mem_val) if durable_val > in_mem_val => discrepancies.push(format!(
+                    "{name}: durable ({durable_val}) > in_memory ({in_mem_val})"
+                )),
+                Some(_) => {}
+            };
+        check_pair(
+            "exact_scanned_unique_blocks",
+            dur.exact_scanned_blocks,
+            in_memory_exact_unique,
+        );
+        check_pair(
+            "recovery_enqueued_unique_blocks",
+            dur.enqueued_blocks,
+            in_memory_enqueued_unique,
+        );
+        check_pair(
+            "recovery_succeeded_unique_blocks",
+            dur.recovered_blocks,
+            in_memory_recovered_unique,
+        );
+        check_pair(
+            "recovery_failed_unique_blocks",
+            dur.failed_blocks,
+            in_memory_failed_unique,
+        );
 
         Ok(DurableReconciliationReport {
             in_sync: discrepancies.is_empty(),

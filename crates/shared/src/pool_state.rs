@@ -754,7 +754,8 @@ impl PoolStateStore {
                 return Ok(BlockApplyOutcome::ReorgRolledBack {
                     fork_block: prev.number,
                     rolled_back_blocks: rolled_back,
-                    reconcile_required: exhausted || self.head.is_none_or(|h| h.hash != parent_hash),
+                    reconcile_required: exhausted
+                        || self.head.is_none_or(|h| h.hash != parent_hash),
                 });
             }
 
@@ -774,9 +775,9 @@ impl PoolStateStore {
                 // A previously observed block height arrived with a different hash -> reorg!
                 let (rolled_back, exhausted) = self.rollback_from_block(block_number);
                 let parent_matches = !exhausted
-                    && self
-                        .head
-                        .is_some_and(|new_head| new_head.number + 1 == block_number && new_head.hash == parent_hash);
+                    && self.head.is_some_and(|new_head| {
+                        new_head.number + 1 == block_number && new_head.hash == parent_hash
+                    });
                 return Ok(BlockApplyOutcome::ReorgRolledBack {
                     fork_block: block_number,
                     rolled_back_blocks: rolled_back,
@@ -832,11 +833,10 @@ impl PoolStateStore {
                 continue;
             }
             if let Err(err) = apply_event_to_record(rec, ev) {
-                rec.availability = PoolAvailability::Unavailable(
-                    UnavailableReason::ProtocolTransitionError {
+                rec.availability =
+                    PoolAvailability::Unavailable(UnavailableReason::ProtocolTransitionError {
                         detail: err.to_string(),
-                    },
-                );
+                    });
             } else {
                 touched_pools.insert(ev.pool_address);
                 applied_events += 1;
@@ -1004,7 +1004,9 @@ fn apply_event_to_record(rec: &mut PoolRecord, ev: &PoolLogEvent) -> Result<()> 
 
     match (state, &ev.kind) {
         (
-            ProtocolPoolState::UniswapV2 { reserve0, reserve1, .. },
+            ProtocolPoolState::UniswapV2 {
+                reserve0, reserve1, ..
+            },
             PoolEventKind::V2Sync {
                 reserve0: r0,
                 reserve1: r1,
@@ -1014,7 +1016,9 @@ fn apply_event_to_record(rec: &mut PoolRecord, ev: &PoolLogEvent) -> Result<()> 
             *reserve1 = *r1;
         }
         (
-            ProtocolPoolState::AerodromeV2 { reserve0, reserve1, .. },
+            ProtocolPoolState::AerodromeV2 {
+                reserve0, reserve1, ..
+            },
             PoolEventKind::AeroV2Sync {
                 reserve0: r0,
                 reserve1: r1,
@@ -1150,9 +1154,9 @@ fn apply_event_to_record(rec: &mut PoolRecord, ev: &PoolLogEvent) -> Result<()> 
             if *amount > 0 {
                 let amt_i128 = i128::try_from(*amount).context("Burn amount overflows i128")?;
                 {
-                    let lower_entry = ticks
-                        .get_mut(tick_lower)
-                        .with_context(|| format!("Burn missing initialized tickLower {tick_lower}"))?;
+                    let lower_entry = ticks.get_mut(tick_lower).with_context(|| {
+                        format!("Burn missing initialized tickLower {tick_lower}")
+                    })?;
                     lower_entry.liquidity_gross = lower_entry
                         .liquidity_gross
                         .checked_sub(*amount)
@@ -1166,9 +1170,9 @@ fn apply_event_to_record(rec: &mut PoolRecord, ev: &PoolLogEvent) -> Result<()> 
                     }
                 }
                 {
-                    let upper_entry = ticks
-                        .get_mut(tick_upper)
-                        .with_context(|| format!("Burn missing initialized tickUpper {tick_upper}"))?;
+                    let upper_entry = ticks.get_mut(tick_upper).with_context(|| {
+                        format!("Burn missing initialized tickUpper {tick_upper}")
+                    })?;
                     upper_entry.liquidity_gross = upper_entry
                         .liquidity_gross
                         .checked_sub(*amount)
@@ -1246,8 +1250,10 @@ where
                 .try_into()
                 .context("AerodromeV2 blockTimestampLast overflows u32")?;
             Ok(ProtocolPoolState::AerodromeV2 {
-                reserve0: u128::try_from(res.reserve0).context("AerodromeV2 reserve0 overflows u128")?,
-                reserve1: u128::try_from(res.reserve1).context("AerodromeV2 reserve1 overflows u128")?,
+                reserve0: u128::try_from(res.reserve0)
+                    .context("AerodromeV2 reserve0 overflows u128")?,
+                reserve1: u128::try_from(res.reserve1)
+                    .context("AerodromeV2 reserve1 overflows u128")?,
                 block_timestamp_last: ts,
                 stable: id.stable.unwrap_or(false),
             })
@@ -1377,14 +1383,12 @@ where
             .iter()
             .map(|&w| {
                 let call_data = match protocol {
-                    PoolProtocol::UniswapV3 => IUniswapV3PoolState::tickBitmapCall {
-                        wordPosition: w,
+                    PoolProtocol::UniswapV3 => {
+                        IUniswapV3PoolState::tickBitmapCall { wordPosition: w }.abi_encode()
                     }
-                    .abi_encode(),
-                    PoolProtocol::AerodromeCL => IAerodromeCLPoolState::tickBitmapCall {
-                        wordPosition: w,
+                    PoolProtocol::AerodromeCL => {
+                        IAerodromeCLPoolState::tickBitmapCall { wordPosition: w }.abi_encode()
                     }
-                    .abi_encode(),
                     _ => unreachable!("non-CL protocol"),
                 };
                 IMulticall3State::Call3 {
@@ -2305,10 +2309,22 @@ mod tests {
             .unwrap();
 
         // Verify bidirectional tick crossing math from tick=10 (L=1000) -> tick=35 -> tick=25 -> tick=5
-        assert_eq!(simulate_cl_liquidity_at_tick(10, 25, 1000, &initial_ticks).unwrap(), 1400);
-        assert_eq!(simulate_cl_liquidity_at_tick(10, 35, 1000, &initial_ticks).unwrap(), 400);
-        assert_eq!(simulate_cl_liquidity_at_tick(35, 25, 400, &initial_ticks).unwrap(), 1400);
-        assert_eq!(simulate_cl_liquidity_at_tick(25, 5, 1400, &initial_ticks).unwrap(), 1000);
+        assert_eq!(
+            simulate_cl_liquidity_at_tick(10, 25, 1000, &initial_ticks).unwrap(),
+            1400
+        );
+        assert_eq!(
+            simulate_cl_liquidity_at_tick(10, 35, 1000, &initial_ticks).unwrap(),
+            400
+        );
+        assert_eq!(
+            simulate_cl_liquidity_at_tick(35, 25, 400, &initial_ticks).unwrap(),
+            1400
+        );
+        assert_eq!(
+            simulate_cl_liquidity_at_tick(25, 5, 1400, &initial_ticks).unwrap(),
+            1000
+        );
 
         // Block 101 (Fork A):
         // tx=0, log=0: Mint [40, 60) amount 300 (above current tick 10)
@@ -2384,7 +2400,12 @@ mod tests {
 
         let rec_101 = store.usable_pool_state(&v3_addr, 101).unwrap();
         match rec_101.state.as_ref().unwrap() {
-            ProtocolPoolState::UniswapV3 { tick, liquidity, ticks, .. } => {
+            ProtocolPoolState::UniswapV3 {
+                tick,
+                liquidity,
+                ticks,
+                ..
+            } => {
                 assert_eq!(*tick, 25);
                 assert_eq!(*liquidity, 1000);
                 // Ticks 20 and 50 were fully burned and must be cleared
@@ -2393,7 +2414,10 @@ mod tests {
                 assert!(ticks.contains_key(&40));
                 assert!(ticks.contains_key(&60));
                 // Crossing from 25 -> 45 now crosses 30 (-1000) and 40 (+300) -> 300
-                assert_eq!(simulate_cl_liquidity_at_tick(25, 45, *liquidity, ticks).unwrap(), 300);
+                assert_eq!(
+                    simulate_cl_liquidity_at_tick(25, 45, *liquidity, ticks).unwrap(),
+                    300
+                );
             }
             other => panic!("unexpected state: {other:?}"),
         }
@@ -2413,7 +2437,12 @@ mod tests {
         // Must have rolled back to exact baseline tick map at block 100!
         let rec_100 = store.usable_pool_state(&v3_addr, 100).unwrap();
         match rec_100.state.as_ref().unwrap() {
-            ProtocolPoolState::UniswapV3 { tick, liquidity, ticks, .. } => {
+            ProtocolPoolState::UniswapV3 {
+                tick,
+                liquidity,
+                ticks,
+                ..
+            } => {
                 assert_eq!(*tick, 10);
                 assert_eq!(*liquidity, 1000);
                 assert_eq!(ticks, &initial_ticks);
@@ -2447,7 +2476,12 @@ mod tests {
             .unwrap();
         let rec_fork_b = store.usable_pool_state(&v3_addr, 101).unwrap();
         match rec_fork_b.state.as_ref().unwrap() {
-            ProtocolPoolState::UniswapV3 { tick, liquidity, ticks, .. } => {
+            ProtocolPoolState::UniswapV3 {
+                tick,
+                liquidity,
+                ticks,
+                ..
+            } => {
                 assert_eq!(*tick, 5);
                 assert_eq!(*liquidity, 1000);
                 assert_eq!(ticks, &initial_ticks);
@@ -2475,7 +2509,9 @@ mod tests {
             .unwrap();
 
         for b in 101..=103 {
-            store.apply_block_logs(b, hash(b as u8), hash((b - 1) as u8), vec![]).unwrap();
+            store
+                .apply_block_logs(b, hash(b as u8), hash((b - 1) as u8), vec![])
+                .unwrap();
         }
 
         // Reorg at block 101 is older than max_reorg_history=2 (retains 102, 103 only).
@@ -2492,7 +2528,10 @@ mod tests {
         ));
         assert!(matches!(
             store.usable_pool_state(&v2_addr, 101),
-            Err(UnavailableReason::ReorgHistoryExhausted { fork_block: 101, .. })
+            Err(UnavailableReason::ReorgHistoryExhausted {
+                fork_block: 101,
+                ..
+            })
         ));
     }
 

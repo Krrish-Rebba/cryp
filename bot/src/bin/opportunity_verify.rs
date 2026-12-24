@@ -157,8 +157,20 @@ async fn main() -> Result<()> {
     let v3_contract = IUniswapV3PoolState::new(v3_pool_addr, &provider);
     let v3_t0 = v3_contract.token0().block(block_id).call().await?._0;
     let v3_t1 = v3_contract.token1().block(block_id).call().await?._0;
-    let v3_fee = v3_contract.fee().block(block_id).call().await?._0.to::<u32>();
-    let v3_ts = v3_contract.tickSpacing().block(block_id).call().await?._0.as_i32();
+    let v3_fee = v3_contract
+        .fee()
+        .block(block_id)
+        .call()
+        .await?
+        ._0
+        .to::<u32>();
+    let v3_ts = v3_contract
+        .tickSpacing()
+        .block(block_id)
+        .call()
+        .await?
+        ._0
+        .as_i32();
     let v3_id = PoolId::new(
         BASE_CHAIN_ID,
         v3_pool_addr,
@@ -174,7 +186,13 @@ async fn main() -> Result<()> {
     let aero_contract = IAerodromeCLPoolState::new(aero_pool_addr, &provider);
     let aero_t0 = aero_contract.token0().block(block_id).call().await?._0;
     let aero_t1 = aero_contract.token1().block(block_id).call().await?._0;
-    let aero_ts = aero_contract.tickSpacing().block(block_id).call().await?._0.as_i32();
+    let aero_ts = aero_contract
+        .tickSpacing()
+        .block(block_id)
+        .call()
+        .await?
+        ._0
+        .as_i32();
     let aero_id = PoolId::new(
         BASE_CHAIN_ID,
         aero_pool_addr,
@@ -230,22 +248,22 @@ async fn main() -> Result<()> {
         block_id,
     )
     .await?;
-    let leg2_out = quote_leg_at_block(
-        &provider,
-        &candidate.leg2,
-        usdc,
-        weth,
-        leg1_out,
-        block_id,
-    )
-    .await?;
+    let leg2_out =
+        quote_leg_at_block(&provider, &candidate.leg2, usdc, weth, leg1_out, block_id).await?;
 
     // Estimate L1 fee for a representative 452-byte executeArbitrageMulti calldata at target_block
     let oracle_addr = Address::from_str(BASE_GAS_PRICE_ORACLE_ADDRESS)?;
     let oracle = IGasPriceOracleCost::new(oracle_addr, &provider);
     let sample_calldata = Bytes::from(vec![0xaa_u8; 452]);
-    let l1_est = u128::try_from(oracle.getL1Fee(sample_calldata).block(block_id).call().await?._0)
-        .context("L1 estimate overflows u128")?;
+    let l1_est = u128::try_from(
+        oracle
+            .getL1Fee(sample_calldata)
+            .block(block_id)
+            .call()
+            .await?
+            ._0,
+    )
+    .context("L1 estimate overflows u128")?;
 
     let eff_gas_price = base_fee.map(|bf| bf.saturating_add(cli.priority_fee_wei));
     let pre_exec_receipt = RawReceiptCostFields {

@@ -91,10 +91,24 @@ sol! {
 
 #[derive(Clone, Copy)]
 enum LegQuoter {
-    V2 { router: Address },
-    V3 { quoter: Address, router: Address, fee: u32 },
-    AeroV2 { router: Address, factory: Address, stable: bool },
-    AeroCl { quoter: Address, router: Address, tick_spacing: i32 },
+    V2 {
+        router: Address,
+    },
+    V3 {
+        quoter: Address,
+        router: Address,
+        fee: u32,
+    },
+    AeroV2 {
+        router: Address,
+        factory: Address,
+        stable: bool,
+    },
+    AeroCl {
+        quoter: Address,
+        router: Address,
+        tick_spacing: i32,
+    },
 }
 
 impl LegQuoter {
@@ -114,14 +128,22 @@ impl LegQuoter {
                 fee_or_tick_spacing: fee as i32,
                 stable: false,
             },
-            LegQuoter::AeroV2 { router, factory, stable } => SwapLegSpec {
+            LegQuoter::AeroV2 {
+                router,
+                factory,
+                stable,
+            } => SwapLegSpec {
                 kind: DexKind::AerodromeV2,
                 router,
                 factory,
                 fee_or_tick_spacing: 0,
                 stable,
             },
-            LegQuoter::AeroCl { router, tick_spacing, .. } => SwapLegSpec {
+            LegQuoter::AeroCl {
+                router,
+                tick_spacing,
+                ..
+            } => SwapLegSpec {
                 kind: DexKind::AerodromeCL,
                 router,
                 factory: Address::ZERO,
@@ -131,7 +153,12 @@ impl LegQuoter {
         }
     }
 
-    fn encode_quote(&self, token_in: Address, token_out: Address, amount_in: U256) -> (Address, Bytes) {
+    fn encode_quote(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+    ) -> (Address, Bytes) {
         match *self {
             LegQuoter::V2 { router } => {
                 let data = IUniswapV2Router::getAmountsOutCall {
@@ -154,7 +181,11 @@ impl LegQuoter {
                 .abi_encode();
                 (quoter, Bytes::from(data))
             }
-            LegQuoter::AeroV2 { router, factory, stable } => {
+            LegQuoter::AeroV2 {
+                router,
+                factory,
+                stable,
+            } => {
                 let data = IAeroRouter::getAmountsOutCall {
                     amountIn: amount_in,
                     routes: vec![IAeroRouter::Route {
@@ -167,7 +198,11 @@ impl LegQuoter {
                 .abi_encode();
                 (router, Bytes::from(data))
             }
-            LegQuoter::AeroCl { quoter, tick_spacing, .. } => {
+            LegQuoter::AeroCl {
+                quoter,
+                tick_spacing,
+                ..
+            } => {
                 let ts = I24::try_from(tick_spacing).unwrap_or_default();
                 let data = IAeroClQuoter::quoteExactInputSingleCall {
                     params: IAeroClQuoter::QuoteExactInputSingleParams {
@@ -186,18 +221,26 @@ impl LegQuoter {
 
     fn decode_amount_out(&self, data: &[u8]) -> Option<U256> {
         match *self {
-            LegQuoter::V2 { .. } => IUniswapV2Router::getAmountsOutCall::abi_decode_returns(data, false)
-                .ok()
-                .and_then(|r| r.amounts.get(1).copied()),
-            LegQuoter::V3 { .. } => IQuoterV2::quoteExactInputSingleCall::abi_decode_returns(data, false)
-                .ok()
-                .map(|r| r.amountOut),
-            LegQuoter::AeroV2 { .. } => IAeroRouter::getAmountsOutCall::abi_decode_returns(data, false)
-                .ok()
-                .and_then(|r| r.amounts.get(1).copied()),
-            LegQuoter::AeroCl { .. } => IAeroClQuoter::quoteExactInputSingleCall::abi_decode_returns(data, false)
-                .ok()
-                .map(|r| r.amountOut),
+            LegQuoter::V2 { .. } => {
+                IUniswapV2Router::getAmountsOutCall::abi_decode_returns(data, false)
+                    .ok()
+                    .and_then(|r| r.amounts.get(1).copied())
+            }
+            LegQuoter::V3 { .. } => {
+                IQuoterV2::quoteExactInputSingleCall::abi_decode_returns(data, false)
+                    .ok()
+                    .map(|r| r.amountOut)
+            }
+            LegQuoter::AeroV2 { .. } => {
+                IAeroRouter::getAmountsOutCall::abi_decode_returns(data, false)
+                    .ok()
+                    .and_then(|r| r.amounts.get(1).copied())
+            }
+            LegQuoter::AeroCl { .. } => {
+                IAeroClQuoter::quoteExactInputSingleCall::abi_decode_returns(data, false)
+                    .ok()
+                    .map(|r| r.amountOut)
+            }
         }
     }
 }
@@ -355,26 +398,35 @@ where
                     let redacted = redact_url_credentials(&raw);
                     let kind = classify_data_failure(&redacted);
                     let summary = truncate_error_summary(&redacted, 240);
-                    emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryRetryAttemptFailed {
-                        block_number: missed,
-                        attempt,
-                        failure_kind: kind,
-                        error_summary: summary,
-                    });
+                    emit_telemetry(
+                        telemetry,
+                        PipelineTelemetryEvent::RecoveryRetryAttemptFailed {
+                            block_number: missed,
+                            attempt,
+                            failure_kind: kind,
+                            error_summary: summary,
+                        },
+                    );
                     last_err = Some(raw);
                     if attempt <= MAX_RECOVERY_RETRIES {
-                        sleep(Duration::from_millis(RECOVERY_RETRY_DELAY_MS * attempt as u64)).await;
+                        sleep(Duration::from_millis(
+                            RECOVERY_RETRY_DELAY_MS * attempt as u64,
+                        ))
+                        .await;
                     }
                 }
             }
         }
         if succeeded {
-            emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryOutcome {
-                block_number: missed,
-                succeeded: true,
-                failure_kind: None,
-                error_summary: None,
-            });
+            emit_telemetry(
+                telemetry,
+                PipelineTelemetryEvent::RecoveryOutcome {
+                    block_number: missed,
+                    succeeded: true,
+                    failure_kind: None,
+                    error_summary: None,
+                },
+            );
         } else {
             let err_msg = last_err.unwrap_or_else(|| "unknown recovery error".to_string());
             let redacted = redact_url_credentials(&err_msg);
@@ -388,20 +440,26 @@ where
                 error = %summary,
                 "Historical block recovery exhausted retries"
             );
-            emit_telemetry(telemetry, PipelineTelemetryEvent::BlockDeliveryIssue {
-                kind: "RECOVERY_FAILED",
-                block_number: missed,
-                expected_block: missed,
-                first_missing_block: missed,
-                missing_count: 1,
-                unrecovered_count: 1,
-            });
-            emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryOutcome {
-                block_number: missed,
-                succeeded: false,
-                failure_kind: Some(failure_kind),
-                error_summary: Some(summary),
-            });
+            emit_telemetry(
+                telemetry,
+                PipelineTelemetryEvent::BlockDeliveryIssue {
+                    kind: "RECOVERY_FAILED",
+                    block_number: missed,
+                    expected_block: missed,
+                    first_missing_block: missed,
+                    missing_count: 1,
+                    unrecovered_count: 1,
+                },
+            );
+            emit_telemetry(
+                telemetry,
+                PipelineTelemetryEvent::RecoveryOutcome {
+                    block_number: missed,
+                    succeeded: false,
+                    failure_kind: Some(failure_kind),
+                    error_summary: Some(summary),
+                },
+            );
         }
         outcomes.push((missed, succeeded));
     }
@@ -606,7 +664,10 @@ where
     let mut completed = 0_u64;
     for blk in resume_from..=range_end {
         if *shutdown_rx.borrow() {
-            warn!(block = blk, "Shutdown requested during resumable acquisition range");
+            warn!(
+                block = blk,
+                "Shutdown requested during resumable acquisition range"
+            );
             break;
         }
         match scan_fn(blk).await {
@@ -632,12 +693,15 @@ where
                     error = %summary,
                     "Resumable acquisition block scan failed"
                 );
-                emit_telemetry(telemetry, PipelineTelemetryEvent::BlockScanFailed {
-                    block_number: blk,
-                    is_recovery: false,
-                    failure_kind,
-                    error_summary: Some(summary),
-                });
+                emit_telemetry(
+                    telemetry,
+                    PipelineTelemetryEvent::BlockScanFailed {
+                        block_number: blk,
+                        is_recovery: false,
+                        failure_kind,
+                        error_summary: Some(summary),
+                    },
+                );
             }
         }
     }
@@ -679,7 +743,8 @@ where
                 (rs, next)
             }
             None => {
-                let (rs, _) = store.initialize_live_baseline(chain_id, dataset_kind, current_head)?;
+                let (rs, _) =
+                    store.initialize_live_baseline(chain_id, dataset_kind, current_head)?;
                 (rs, current_head)
             }
         }
@@ -707,7 +772,10 @@ where
     let mut failed_blocks = Vec::new();
     for blk in resume_from..=current_head {
         if *shutdown_rx.borrow() {
-            warn!(block = blk, "Shutdown requested during live-stream backfill");
+            warn!(
+                block = blk,
+                "Shutdown requested during live-stream backfill"
+            );
             break;
         }
         match scan_fn(blk).await {
@@ -734,12 +802,15 @@ where
                     "Live-stream backfill block scan failed"
                 );
                 failed_blocks.push(blk);
-                emit_telemetry(telemetry, PipelineTelemetryEvent::BlockScanFailed {
-                    block_number: blk,
-                    is_recovery: false,
-                    failure_kind,
-                    error_summary: Some(summary),
-                });
+                emit_telemetry(
+                    telemetry,
+                    PipelineTelemetryEvent::BlockScanFailed {
+                        block_number: blk,
+                        is_recovery: false,
+                        failure_kind,
+                        error_summary: Some(summary),
+                    },
+                );
             }
         }
     }
@@ -804,14 +875,17 @@ async fn reconcile_startup_handoff(
             let first_missing_block = ev
                 .block_number
                 .saturating_sub(missed_blocks.len() as u64 + unrecovered_count);
-            emit_telemetry(telemetry, PipelineTelemetryEvent::BlockDeliveryIssue {
-                kind: "BLOCK_GAP",
-                block_number: ev.block_number,
-                expected_block: first_missing_block,
-                first_missing_block,
-                missing_count: missed_blocks.len() as u64 + unrecovered_count,
-                unrecovered_count,
-            });
+            emit_telemetry(
+                telemetry,
+                PipelineTelemetryEvent::BlockDeliveryIssue {
+                    kind: "BLOCK_GAP",
+                    block_number: ev.block_number,
+                    expected_block: first_missing_block,
+                    first_missing_block,
+                    missing_count: missed_blocks.len() as u64 + unrecovered_count,
+                    unrecovered_count,
+                },
+            );
             for &missed in &missed_blocks {
                 let _ = rec_coord
                     .enqueue_lossless(missed, rec_tx, shutdown_rx, telemetry)
@@ -916,8 +990,14 @@ pub async fn run_monitor(
             )
             .await
             {
-                Ok(_) => warn!("Monitor WebSocket stream ended; reconnecting in {}ms", cfg.poll_interval_ms),
-                Err(e) => warn!("Monitor WebSocket disconnected ({e:#}); reconnecting in {}ms", cfg.poll_interval_ms),
+                Ok(_) => warn!(
+                    "Monitor WebSocket stream ended; reconnecting in {}ms",
+                    cfg.poll_interval_ms
+                ),
+                Err(e) => warn!(
+                    "Monitor WebSocket disconnected ({e:#}); reconnecting in {}ms",
+                    cfg.poll_interval_ms
+                ),
             }
             if *shutdown_rx.borrow() {
                 return Ok(());
@@ -928,7 +1008,10 @@ pub async fn run_monitor(
                 consecutive_short_disconnects = 0;
             }
             if consecutive_short_disconnects >= 3 {
-                warn!("WebSocket unstable on public RPC; falling back to HTTP polling ({})", cfg.rpc_url);
+                warn!(
+                    "WebSocket unstable on public RPC; falling back to HTTP polling ({})",
+                    cfg.rpc_url
+                );
                 break;
             }
             sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
@@ -957,7 +1040,21 @@ pub async fn run_monitor(
         }
         poll_count += 1;
         let started = Instant::now();
-        match scan_watchlist(&provider, 0, None, None, false, ScanMode::LatestState, &cfg, &watchlist, &tx, telemetry.as_ref(), &rpc_scheduler).await {
+        match scan_watchlist(
+            &provider,
+            0,
+            None,
+            None,
+            false,
+            ScanMode::LatestState,
+            &cfg,
+            &watchlist,
+            &tx,
+            telemetry.as_ref(),
+            &rpc_scheduler,
+        )
+        .await
+        {
             Ok((blk, best_spread_bps, best_label)) => {
                 if blk > 0 {
                     let _ = latest_block_tx.send(blk);
@@ -1035,14 +1132,17 @@ async fn run_ws_monitor(
             } else {
                 dropped_ref.fetch_add(1, Ordering::Relaxed);
                 if let Some(t) = &telem_clone {
-                    emit_telemetry(Some(t), PipelineTelemetryEvent::BlockDeliveryIssue {
-                        kind: "QUEUE_OVERFLOW_DROPPED",
-                        block_number: header.number,
-                        expected_block: header.number,
-                        first_missing_block: header.number,
-                        missing_count: 1,
-                        unrecovered_count: 0,
-                    });
+                    emit_telemetry(
+                        Some(t),
+                        PipelineTelemetryEvent::BlockDeliveryIssue {
+                            kind: "QUEUE_OVERFLOW_DROPPED",
+                            block_number: header.number,
+                            expected_block: header.number,
+                            first_missing_block: header.number,
+                            missing_count: 1,
+                            unrecovered_count: 0,
+                        },
+                    );
                 }
             }
         }
@@ -1662,12 +1762,15 @@ async fn handle_exact_block_scan_outcome(
                 failure_kind = failure_kind.as_str(),
                 "Monitor exact-block scan error: {summary}"
             );
-            emit_telemetry(telemetry, PipelineTelemetryEvent::BlockScanFailed {
-                block_number,
-                is_recovery: false,
-                failure_kind,
-                error_summary: Some(summary),
-            });
+            emit_telemetry(
+                telemetry,
+                PipelineTelemetryEvent::BlockScanFailed {
+                    block_number,
+                    is_recovery: false,
+                    failure_kind,
+                    error_summary: Some(summary),
+                },
+            );
             let _ = rec_coord
                 .enqueue_lossless(block_number, rec_tx, shutdown_rx, telemetry)
                 .await?;
@@ -1716,13 +1819,16 @@ impl RecoveryCoordinator {
                 let queued = st.pending.len();
                 let in_flight = st.in_flight.len();
                 drop(st);
-                emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
-                    enqueued_block: Some(blk),
-                    dropped_block: None,
-                    queued,
-                    in_flight,
-                    backlog_total: queued + in_flight,
-                });
+                emit_telemetry(
+                    telemetry,
+                    PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                        enqueued_block: Some(blk),
+                        dropped_block: None,
+                        queued,
+                        in_flight,
+                        backlog_total: queued + in_flight,
+                    },
+                );
                 RecoveryEnqueueStatus::Enqueued
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -1740,13 +1846,16 @@ impl RecoveryCoordinator {
                 let queued = st.pending.len();
                 let in_flight = st.in_flight.len();
                 drop(st);
-                emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
-                    enqueued_block: None,
-                    dropped_block: Some(blk),
-                    queued,
-                    in_flight,
-                    backlog_total: queued + in_flight,
-                });
+                emit_telemetry(
+                    telemetry,
+                    PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                        enqueued_block: None,
+                        dropped_block: Some(blk),
+                        queued,
+                        in_flight,
+                        backlog_total: queued + in_flight,
+                    },
+                );
                 RecoveryEnqueueStatus::ChannelClosed
             }
         }
@@ -1806,26 +1915,32 @@ impl RecoveryCoordinator {
             let queued = st.pending.len();
             let in_flight = st.in_flight.len();
             drop(st);
-            emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
-                enqueued_block: None,
-                dropped_block: None,
-                queued,
-                in_flight,
-                backlog_total: queued + in_flight,
-            });
+            emit_telemetry(
+                telemetry,
+                PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                    enqueued_block: None,
+                    dropped_block: None,
+                    queued,
+                    in_flight,
+                    backlog_total: queued + in_flight,
+                },
+            );
             return false;
         }
         st.in_flight.insert(blk);
         let queued = st.pending.len();
         let in_flight = st.in_flight.len();
         drop(st);
-        emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
-            enqueued_block: None,
-            dropped_block: None,
-            queued,
-            in_flight,
-            backlog_total: queued + in_flight,
-        });
+        emit_telemetry(
+            telemetry,
+            PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                enqueued_block: None,
+                dropped_block: None,
+                queued,
+                in_flight,
+                backlog_total: queued + in_flight,
+            },
+        );
         true
     }
 
@@ -1838,13 +1953,16 @@ impl RecoveryCoordinator {
         let queued = st.pending.len();
         let in_flight = st.in_flight.len();
         drop(st);
-        emit_telemetry(telemetry, PipelineTelemetryEvent::RecoveryBacklogUpdated {
-            enqueued_block: None,
-            dropped_block: None,
-            queued,
-            in_flight,
-            backlog_total: queued + in_flight,
-        });
+        emit_telemetry(
+            telemetry,
+            PipelineTelemetryEvent::RecoveryBacklogUpdated {
+                enqueued_block: None,
+                dropped_block: None,
+                queued,
+                in_flight,
+                backlog_total: queued + in_flight,
+            },
+        );
     }
 
     async fn mark_realtime_scanned(&self, blk: u64) {
@@ -1901,11 +2019,7 @@ struct GlobalRpcScheduler {
 }
 
 impl GlobalRpcScheduler {
-    fn new(
-        max_concurrent: usize,
-        pace_ms: u64,
-        counters: Option<Arc<TelemetryCounters>>,
-    ) -> Self {
+    fn new(max_concurrent: usize, pace_ms: u64, counters: Option<Arc<TelemetryCounters>>) -> Self {
         let max_c = max_concurrent.max(1);
         let max_rec_concurrent = if max_c >= 2 { 1 } else { 1 };
         Self {
@@ -1934,7 +2048,8 @@ impl GlobalRpcScheduler {
                     || self.rec_in_flight.load(Ordering::Acquire) >= self.max_rec_concurrent
                 {
                     let sem_started = Instant::now();
-                    let _ = tokio::time::timeout(Duration::from_millis(25), self.notify.notified()).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(25), self.notify.notified())
+                        .await;
                     total_sem_wait_us =
                         total_sem_wait_us.saturating_add(sem_started.elapsed().as_micros() as u64);
                 }
@@ -2089,7 +2204,8 @@ where
                     Some(bid) => call.block(bid).call().await.map(|r| r.returnData),
                     None => call.call().await.map(|r| r.returnData),
                 };
-                total_rpc_us = total_rpc_us.saturating_add(rpc_started.elapsed().as_micros() as u64);
+                total_rpc_us =
+                    total_rpc_us.saturating_add(rpc_started.elapsed().as_micros() as u64);
                 drop(permit);
 
                 match call_res {
@@ -2111,7 +2227,8 @@ where
                             let backoff_ms = pace_ms.max(100).saturating_mul(attempt as u64);
                             let sleep_started = Instant::now();
                             sleep(Duration::from_millis(backoff_ms)).await;
-                            total_sleep_us = total_sleep_us.saturating_add(sleep_started.elapsed().as_micros() as u64);
+                            total_sleep_us = total_sleep_us
+                                .saturating_add(sleep_started.elapsed().as_micros() as u64);
                             continue;
                         }
                         break Err(e);
@@ -2147,7 +2264,9 @@ where
     let mut batch_failure_kinds: Vec<DataFailureKind> = Vec::new();
     let mut batch_sample_error: Option<String> = None;
     let mut first_err = None;
-    for (res, rpc_us, sleep_us, sem_wait_us, req_cnt, ivs, errs, r429s, ret, f_kinds, s_err) in chunk_results {
+    for (res, rpc_us, sleep_us, sem_wait_us, req_cnt, ivs, errs, r429s, ret, f_kinds, s_err) in
+        chunk_results
+    {
         total_rpc_us = total_rpc_us.max(rpc_us);
         total_sleep_us = total_sleep_us.saturating_add(sleep_us);
         total_sem_wait_us = total_sem_wait_us.saturating_add(sem_wait_us);
@@ -2174,13 +2293,16 @@ where
         }
     }
     if batch_rpc_errors > 0 || batch_429s > 0 || batch_retries > 0 {
-        emit_telemetry(telemetry, PipelineTelemetryEvent::RpcBatchResult {
-            rpc_errors: batch_rpc_errors,
-            rate_limit_429s: batch_429s,
-            retries: batch_retries,
-            failure_kinds: batch_failure_kinds,
-            sample_error: batch_sample_error,
-        });
+        emit_telemetry(
+            telemetry,
+            PipelineTelemetryEvent::RpcBatchResult {
+                rpc_errors: batch_rpc_errors,
+                rate_limit_429s: batch_429s,
+                retries: batch_retries,
+                failure_kinds: batch_failure_kinds,
+                sample_error: batch_sample_error,
+            },
+        );
     }
     if let Some(e) = first_err {
         return Err(e.into());
@@ -2206,7 +2328,8 @@ where
     T: Transport + Clone,
     P: Provider<T>,
 {
-    let scheduler = GlobalRpcScheduler::new(cfg.multicall_max_concurrent, cfg.multicall_pace_ms, None);
+    let scheduler =
+        GlobalRpcScheduler::new(cfg.multicall_max_concurrent, cfg.multicall_pace_ms, None);
     scan_watchlist_inner(
         provider,
         block_number,
@@ -2261,13 +2384,16 @@ where
         let send_res = tx.send(signal).await;
         let send_wait_us = send_started.elapsed().as_micros() as u64;
         let send_failed = send_res.is_err();
-        emit_telemetry(telemetry, PipelineTelemetryEvent::SignalQueued {
-            queue_depth: depth,
-            queue_capacity: cap,
-            backpressure,
-            send_wait_us,
-            send_failed,
-        });
+        emit_telemetry(
+            telemetry,
+            PipelineTelemetryEvent::SignalQueued {
+                queue_depth: depth,
+                queue_capacity: cap,
+                backpressure,
+                send_wait_us,
+                send_failed,
+            },
+        );
         if send_failed {
             break;
         }
@@ -2275,17 +2401,17 @@ where
     Ok((blk, best_bps, best_label))
 }
 
-fn deduplicate_leg1_calls(
-    routes: &[CandidateRoute],
-) -> (Vec<(Address, Bytes, usize)>, Vec<usize>) {
+fn deduplicate_leg1_calls(routes: &[CandidateRoute]) -> (Vec<(Address, Bytes, usize)>, Vec<usize>) {
     let mut unique_calls: Vec<(Address, Bytes, usize)> = Vec::new();
     let mut call_map: HashMap<(Address, Bytes), usize> = HashMap::new();
     let mut route_to_unique_idx = Vec::with_capacity(routes.len());
 
     for (route_idx, rt) in routes.iter().enumerate() {
-        let (target, call_data) =
-            rt.leg1
-                .encode_quote(rt.pair.base_token, rt.pair.quote_token, U256::from(rt.loan_wei));
+        let (target, call_data) = rt.leg1.encode_quote(
+            rt.pair.base_token,
+            rt.pair.quote_token,
+            U256::from(rt.loan_wei),
+        );
         let key = (target, call_data);
         let u_idx = if let Some(&existing) = call_map.get(&key) {
             existing
@@ -2302,15 +2428,27 @@ fn deduplicate_leg1_calls(
 }
 
 fn build_candidate_routes(cfg: &SystemConfig, watchlist: &[WatchedPair]) -> Vec<CandidateRoute> {
-    let v3_quoter = cfg.uniswap_v3_quoter.as_deref().and_then(|s| Address::from_str(s).ok());
+    let v3_quoter = cfg
+        .uniswap_v3_quoter
+        .as_deref()
+        .and_then(|s| Address::from_str(s).ok());
     let v3_router = cfg
         .uniswap_v3_router
         .as_deref()
         .and_then(|s| Address::from_str(s).ok())
         .or(v3_quoter);
-    let aero_router = cfg.aerodrome_router.as_deref().and_then(|s| Address::from_str(s).ok());
-    let aero_factory = cfg.aerodrome_factory.as_deref().and_then(|s| Address::from_str(s).ok());
-    let aero_cl_quoter = cfg.aero_cl_quoter.as_deref().and_then(|s| Address::from_str(s).ok());
+    let aero_router = cfg
+        .aerodrome_router
+        .as_deref()
+        .and_then(|s| Address::from_str(s).ok());
+    let aero_factory = cfg
+        .aerodrome_factory
+        .as_deref()
+        .and_then(|s| Address::from_str(s).ok());
+    let aero_cl_quoter = cfg
+        .aero_cl_quoter
+        .as_deref()
+        .and_then(|s| Address::from_str(s).ok());
     let aero_cl_router = cfg
         .aero_cl_router
         .as_deref()
@@ -2322,10 +2460,20 @@ fn build_candidate_routes(cfg: &SystemConfig, watchlist: &[WatchedPair]) -> Vec<
         for &loan_wei in &cfg.loan_sizes_wei {
             let mut v2_legs: Vec<(LegQuoter, &'static str)> = Vec::new();
             if !pair.router_a.is_zero() {
-                v2_legs.push((LegQuoter::V2 { router: pair.router_a }, "V2A"));
+                v2_legs.push((
+                    LegQuoter::V2 {
+                        router: pair.router_a,
+                    },
+                    "V2A",
+                ));
             }
             if !pair.router_b.is_zero() {
-                v2_legs.push((LegQuoter::V2 { router: pair.router_b }, "V2B"));
+                v2_legs.push((
+                    LegQuoter::V2 {
+                        router: pair.router_b,
+                    },
+                    "V2B",
+                ));
             }
             if v2_legs.len() == 2 {
                 let (v2a, _) = v2_legs[0];
@@ -2350,7 +2498,11 @@ fn build_candidate_routes(cfg: &SystemConfig, watchlist: &[WatchedPair]) -> Vec<
 
             if let (Some(q), Some(r)) = (v3_quoter, v3_router) {
                 for fee in [100_u32, 500_u32, 3000_u32] {
-                    let v3 = LegQuoter::V3 { quoter: q, router: r, fee };
+                    let v3 = LegQuoter::V3 {
+                        quoter: q,
+                        router: r,
+                        fee,
+                    };
                     for &(v2, v2_name) in &v2_legs {
                         routes.push(CandidateRoute {
                             pair: pair.clone(),
@@ -2372,7 +2524,11 @@ fn build_candidate_routes(cfg: &SystemConfig, watchlist: &[WatchedPair]) -> Vec<
 
                     if let (Some(ar), Some(af)) = (aero_router, aero_factory) {
                         for stable in [false, true] {
-                            let aero = LegQuoter::AeroV2 { router: ar, factory: af, stable };
+                            let aero = LegQuoter::AeroV2 {
+                                router: ar,
+                                factory: af,
+                                stable,
+                            };
                             routes.push(CandidateRoute {
                                 pair: pair.clone(),
                                 leg1: aero,
@@ -2394,7 +2550,11 @@ fn build_candidate_routes(cfg: &SystemConfig, watchlist: &[WatchedPair]) -> Vec<
 
                     if let (Some(clq), Some(clr)) = (aero_cl_quoter, aero_cl_router) {
                         for ts in [1_i32, 50_i32, 100_i32, 200_i32] {
-                            let acl = LegQuoter::AeroCl { quoter: clq, router: clr, tick_spacing: ts };
+                            let acl = LegQuoter::AeroCl {
+                                quoter: clq,
+                                router: clr,
+                                tick_spacing: ts,
+                            };
                             routes.push(CandidateRoute {
                                 pair: pair.clone(),
                                 leg1: acl,
@@ -2434,7 +2594,9 @@ fn deduplicate_leg2_calls(
         let Some(mid_out) = decoded_unique_leg1.get(u_idx).copied().flatten() else {
             continue;
         };
-        let (target, call_data) = rt.leg2.encode_quote(rt.pair.quote_token, rt.pair.base_token, mid_out);
+        let (target, call_data) =
+            rt.leg2
+                .encode_quote(rt.pair.quote_token, rt.pair.base_token, mid_out);
         let key = (target, call_data);
         let l2_u_idx = if let Some(&existing) = call_map.get(&key) {
             existing
@@ -2475,7 +2637,9 @@ where
     let (ws_rx_to_consume_us, consume_to_scan_start_us, ws_received_at) = match ws_timing {
         Some((ws_rx, rx_to_consume, consumed_at)) => (
             Some(rx_to_consume),
-            scan_started.saturating_duration_since(consumed_at).as_micros() as u64,
+            scan_started
+                .saturating_duration_since(consumed_at)
+                .as_micros() as u64,
             Some(ws_rx),
         ),
         None => (None, 0, None),
@@ -2564,33 +2728,36 @@ where
     let cpu_leg1_us = cpu_leg1_started.elapsed().as_micros() as u64;
 
     if leg2_calls.is_empty() {
-        emit_telemetry(telemetry, PipelineTelemetryEvent::BlockScanned {
-            block_number,
-            pairs: watchlist.len(),
-            is_recovery,
-            scan_mode,
-            ws_rx_to_consume_us,
-            consume_to_scan_start_us,
-            rpc_quote_us: leg1_stats.rpc_quote_us,
-            rate_limit_sleep_us: leg1_stats.rate_limit_sleep_us,
-            semaphore_wait_us: leg1_stats.semaphore_wait_us,
-            leg1_batch_wall_us: leg1_stats.batch_wall_us,
-            leg2_batch_wall_us: 0,
-            total_scan_wall_us: scan_started.elapsed().as_micros() as u64,
-            rpc_request_count: leg1_stats.rpc_request_count,
-            rpc_request_start_interval_us: leg1_stats.start_intervals_us,
-            route_compute_us: cpu_leg1_us,
-            prefilter_us: 0,
-            leg1_calls_total,
-            leg1_calls_ok,
-            leg2_calls_raw: 0,
-            leg2_calls_total: 0,
-            leg2_calls_ok: 0,
-            usable_routes: 0,
-            raw_candidates: 0,
-            prefiltered_candidates: 0,
-            best_spread_bps: 0.0,
-        });
+        emit_telemetry(
+            telemetry,
+            PipelineTelemetryEvent::BlockScanned {
+                block_number,
+                pairs: watchlist.len(),
+                is_recovery,
+                scan_mode,
+                ws_rx_to_consume_us,
+                consume_to_scan_start_us,
+                rpc_quote_us: leg1_stats.rpc_quote_us,
+                rate_limit_sleep_us: leg1_stats.rate_limit_sleep_us,
+                semaphore_wait_us: leg1_stats.semaphore_wait_us,
+                leg1_batch_wall_us: leg1_stats.batch_wall_us,
+                leg2_batch_wall_us: 0,
+                total_scan_wall_us: scan_started.elapsed().as_micros() as u64,
+                rpc_request_count: leg1_stats.rpc_request_count,
+                rpc_request_start_interval_us: leg1_stats.start_intervals_us,
+                route_compute_us: cpu_leg1_us,
+                prefilter_us: 0,
+                leg1_calls_total,
+                leg1_calls_ok,
+                leg2_calls_raw: 0,
+                leg2_calls_total: 0,
+                leg2_calls_ok: 0,
+                usable_routes: 0,
+                raw_candidates: 0,
+                prefiltered_candidates: 0,
+                best_spread_bps: 0.0,
+            },
+        );
         return Ok((block_number, 0.0, String::from("none"), Vec::new()));
     }
 
@@ -2606,10 +2773,18 @@ where
     )
     .await?;
     let leg2_res = leg2_stats.results;
-    let rpc_quote_us = leg1_stats.rpc_quote_us.saturating_add(leg2_stats.rpc_quote_us);
-    let rate_limit_sleep_us = leg1_stats.rate_limit_sleep_us.saturating_add(leg2_stats.rate_limit_sleep_us);
-    let semaphore_wait_us = leg1_stats.semaphore_wait_us.saturating_add(leg2_stats.semaphore_wait_us);
-    let rpc_request_count = leg1_stats.rpc_request_count.saturating_add(leg2_stats.rpc_request_count);
+    let rpc_quote_us = leg1_stats
+        .rpc_quote_us
+        .saturating_add(leg2_stats.rpc_quote_us);
+    let rate_limit_sleep_us = leg1_stats
+        .rate_limit_sleep_us
+        .saturating_add(leg2_stats.rate_limit_sleep_us);
+    let semaphore_wait_us = leg1_stats
+        .semaphore_wait_us
+        .saturating_add(leg2_stats.semaphore_wait_us);
+    let rpc_request_count = leg1_stats
+        .rpc_request_count
+        .saturating_add(leg2_stats.rpc_request_count);
     let mut rpc_request_start_interval_us = leg1_stats.start_intervals_us;
     rpc_request_start_interval_us.extend(leg2_stats.start_intervals_us);
 
@@ -2626,7 +2801,8 @@ where
     }
     for (u_idx, res) in leg2_res.iter().enumerate() {
         let out_opt = if res.success {
-            leg2_rep_route[u_idx].and_then(|r_idx| routes[r_idx].leg2.decode_amount_out(&res.returnData))
+            leg2_rep_route[u_idx]
+                .and_then(|r_idx| routes[r_idx].leg2.decode_amount_out(&res.returnData))
         } else {
             None
         };
@@ -2684,12 +2860,17 @@ where
             }
         }
     }
-    let route_compute_us = cpu_leg1_us.saturating_add(cpu_leg2_started.elapsed().as_micros() as u64);
+    let route_compute_us =
+        cpu_leg1_us.saturating_add(cpu_leg2_started.elapsed().as_micros() as u64);
 
     let prefilter_started = Instant::now();
     let raw_candidates = best_per_pair.len();
     let mut signals = Vec::with_capacity(raw_candidates);
-    let eth_rate_opt = if cfg.eth_inr_rate > 0.0 { Some(cfg.eth_inr_rate) } else { None };
+    let eth_rate_opt = if cfg.eth_inr_rate > 0.0 {
+        Some(cfg.eth_inr_rate)
+    } else {
+        None
+    };
     for (_, (_, mut sig)) in best_per_pair {
         let single_pre_started = Instant::now();
         let dec = evaluate_cheap_prefilter(
@@ -2710,21 +2891,24 @@ where
                 .map(|ws_rx| ready_at.saturating_duration_since(ws_rx).as_micros() as u64);
             signals.push(sig);
         } else {
-            emit_telemetry(telemetry, PipelineTelemetryEvent::SignalFilteredOut {
-                block_number,
-                symbol: sig.pair.symbol,
-                direction_label: sig.direction_label,
-                base_token: sig.pair.base_token,
-                quote_token: sig.pair.quote_token,
-                leg1: sig.leg1,
-                leg2: sig.leg2,
-                loan_wei: sig.candidate_loan_wei,
-                expected_final_wei: sig.expected_final_wei,
-                reason: dec.reason,
-                gross_wei: dec.gross_wei,
-                min_cost_floor_wei: dec.min_cost_floor_wei,
-                prefilter_us: single_pre_us,
-            });
+            emit_telemetry(
+                telemetry,
+                PipelineTelemetryEvent::SignalFilteredOut {
+                    block_number,
+                    symbol: sig.pair.symbol,
+                    direction_label: sig.direction_label,
+                    base_token: sig.pair.base_token,
+                    quote_token: sig.pair.quote_token,
+                    leg1: sig.leg1,
+                    leg2: sig.leg2,
+                    loan_wei: sig.candidate_loan_wei,
+                    expected_final_wei: sig.expected_final_wei,
+                    reason: dec.reason,
+                    gross_wei: dec.gross_wei,
+                    min_cost_floor_wei: dec.min_cost_floor_wei,
+                    prefilter_us: single_pre_us,
+                },
+            );
         }
     }
     let total_prefilter_us = prefilter_started.elapsed().as_micros() as u64;
@@ -2734,40 +2918,38 @@ where
     } else {
         0.0
     };
-    emit_telemetry(telemetry, PipelineTelemetryEvent::BlockScanned {
-        block_number,
-        pairs: watchlist.len(),
-        is_recovery,
-        scan_mode,
-        ws_rx_to_consume_us,
-        consume_to_scan_start_us,
-        rpc_quote_us,
-        rate_limit_sleep_us,
-        semaphore_wait_us,
-        leg1_batch_wall_us: leg1_stats.batch_wall_us,
-        leg2_batch_wall_us: leg2_stats.batch_wall_us,
-        total_scan_wall_us: scan_started.elapsed().as_micros() as u64,
-        rpc_request_count,
-        rpc_request_start_interval_us,
-        route_compute_us,
-        prefilter_us: total_prefilter_us,
-        leg1_calls_total,
-        leg1_calls_ok,
-        leg2_calls_raw,
-        leg2_calls_total,
-        leg2_calls_ok,
-        usable_routes,
-        raw_candidates,
-        prefiltered_candidates: signals.len(),
-        best_spread_bps: final_spread,
-    });
+    emit_telemetry(
+        telemetry,
+        PipelineTelemetryEvent::BlockScanned {
+            block_number,
+            pairs: watchlist.len(),
+            is_recovery,
+            scan_mode,
+            ws_rx_to_consume_us,
+            consume_to_scan_start_us,
+            rpc_quote_us,
+            rate_limit_sleep_us,
+            semaphore_wait_us,
+            leg1_batch_wall_us: leg1_stats.batch_wall_us,
+            leg2_batch_wall_us: leg2_stats.batch_wall_us,
+            total_scan_wall_us: scan_started.elapsed().as_micros() as u64,
+            rpc_request_count,
+            rpc_request_start_interval_us,
+            route_compute_us,
+            prefilter_us: total_prefilter_us,
+            leg1_calls_total,
+            leg1_calls_ok,
+            leg2_calls_raw,
+            leg2_calls_total,
+            leg2_calls_ok,
+            usable_routes,
+            raw_candidates,
+            prefiltered_candidates: signals.len(),
+            best_spread_bps: final_spread,
+        },
+    );
 
-    Ok((
-        block_number,
-        final_spread,
-        best_label,
-        signals,
-    ))
+    Ok((block_number, final_spread, best_label, signals))
 }
 
 #[cfg(test)]
@@ -2780,19 +2962,31 @@ mod tests {
         let r = Address::repeat_byte(0x22);
         let f = Address::repeat_byte(0x33);
 
-        let v3 = LegQuoter::V3 { quoter: q, router: r, fee: 500 };
+        let v3 = LegQuoter::V3 {
+            quoter: q,
+            router: r,
+            fee: 500,
+        };
         let spec_v3 = v3.to_spec();
         assert_eq!(spec_v3.kind, DexKind::UniswapV3);
         assert_eq!(spec_v3.router, r);
         assert_eq!(spec_v3.fee_or_tick_spacing, 500);
 
-        let aero = LegQuoter::AeroV2 { router: r, factory: f, stable: true };
+        let aero = LegQuoter::AeroV2 {
+            router: r,
+            factory: f,
+            stable: true,
+        };
         let spec_aero = aero.to_spec();
         assert_eq!(spec_aero.kind, DexKind::AerodromeV2);
         assert_eq!(spec_aero.factory, f);
         assert!(spec_aero.stable);
 
-        let acl = LegQuoter::AeroCl { quoter: q, router: r, tick_spacing: 100 };
+        let acl = LegQuoter::AeroCl {
+            quoter: q,
+            router: r,
+            tick_spacing: 100,
+        };
         let spec_acl = acl.to_spec();
         assert_eq!(spec_acl.kind, DexKind::AerodromeCL);
         assert_eq!(spec_acl.fee_or_tick_spacing, 100);
@@ -2816,7 +3010,9 @@ mod tests {
             Some(U256::from(123_456_u64))
         );
 
-        let v2_leg = LegQuoter::V2 { router: Address::ZERO };
+        let v2_leg = LegQuoter::V2 {
+            router: Address::ZERO,
+        };
         let encoded_v2 = IUniswapV2Router::getAmountsOutCall::abi_encode_returns(&(vec![
             U256::from(100_u64),
             U256::from(999_u64),
@@ -2830,7 +3026,14 @@ mod tests {
     #[test]
     fn test_cheap_prefilter_boundaries_and_missing_optional_inputs() {
         // 1. Zero or negative gross spread -> rejected with ZERO_OR_NEGATIVE_GROSS
-        let d0 = evaluate_cheap_prefilter(1_000_000, 1_000_000, 0.5, Some(200_000.0), 100_000, 1_000_000);
+        let d0 = evaluate_cheap_prefilter(
+            1_000_000,
+            1_000_000,
+            0.5,
+            Some(200_000.0),
+            100_000,
+            1_000_000,
+        );
         assert!(!d0.passed);
         assert_eq!(d0.reason, "ZERO_OR_NEGATIVE_GROSS");
 
@@ -2878,7 +3081,10 @@ mod tests {
         assert_eq!(tracker.on_header(100), BlockDeliveryAction::ProcessRealtime);
         assert_eq!(tracker.on_header(101), BlockDeliveryAction::ProcessRealtime);
         assert_eq!(tracker.on_header(101), BlockDeliveryAction::IgnoreDuplicate);
-        assert_eq!(tracker.on_header(99), BlockDeliveryAction::ProcessOutOfOrder);
+        assert_eq!(
+            tracker.on_header(99),
+            BlockDeliveryAction::ProcessOutOfOrder
+        );
 
         // Small gap (101 -> 104): recovers 102, 103 with 0 unrecovered
         assert_eq!(
@@ -2908,7 +3114,10 @@ mod tests {
         assert_eq!(tracker.last_seen_block, Some(110));
 
         // Out-of-order header must NEVER move last_seen_block backwards
-        assert_eq!(tracker.on_header(105), BlockDeliveryAction::ProcessOutOfOrder);
+        assert_eq!(
+            tracker.on_header(105),
+            BlockDeliveryAction::ProcessOutOfOrder
+        );
         assert_eq!(tracker.last_seen_block, Some(110));
         assert_eq!(tracker.out_of_order, 2);
     }
@@ -2935,7 +3144,9 @@ mod tests {
         assert_eq!(fail_tracker.unrecovered_blocks_total, 1);
         assert_eq!(fail_tracker.failed_recovery_blocks.len(), 1);
         assert_eq!(fail_tracker.failed_recovery_blocks[0].block_number, 500);
-        assert!(fail_tracker.failed_recovery_blocks[0].error.contains("RPC timeout"));
+        assert!(fail_tracker.failed_recovery_blocks[0]
+            .error
+            .contains("RPC timeout"));
 
         let mut saw_recovery_failed = false;
         let mut retry_events = 0_u32;
@@ -3005,10 +3216,29 @@ mod tests {
     fn test_coalesce_to_latest_header_drains_stale_headers() {
         let (tx, mut rx) = mpsc::channel::<BlockHeaderEvent>(8);
         let t0 = Instant::now();
-        let first = BlockHeaderEvent { block_number: 100, provider_timestamp_secs: None, ws_received_at: t0 };
-        tx.try_send(BlockHeaderEvent { block_number: 101, provider_timestamp_secs: None, ws_received_at: t0 }).unwrap();
-        tx.try_send(BlockHeaderEvent { block_number: 102, provider_timestamp_secs: None, ws_received_at: t0 }).unwrap();
-        tx.try_send(BlockHeaderEvent { block_number: 103, provider_timestamp_secs: None, ws_received_at: t0 }).unwrap();
+        let first = BlockHeaderEvent {
+            block_number: 100,
+            provider_timestamp_secs: None,
+            ws_received_at: t0,
+        };
+        tx.try_send(BlockHeaderEvent {
+            block_number: 101,
+            provider_timestamp_secs: None,
+            ws_received_at: t0,
+        })
+        .unwrap();
+        tx.try_send(BlockHeaderEvent {
+            block_number: 102,
+            provider_timestamp_secs: None,
+            ws_received_at: t0,
+        })
+        .unwrap();
+        tx.try_send(BlockHeaderEvent {
+            block_number: 103,
+            provider_timestamp_secs: None,
+            ws_received_at: t0,
+        })
+        .unwrap();
 
         let (latest, skipped) = coalesce_to_latest_header(first, &mut rx);
         assert_eq!(latest.block_number, 103);
@@ -3026,10 +3256,26 @@ mod tests {
         };
         let q = Address::repeat_byte(0x05);
         let r = Address::repeat_byte(0x06);
-        let leg1_acl_1 = LegQuoter::AeroCl { quoter: q, router: r, tick_spacing: 1 };
-        let leg1_acl_50 = LegQuoter::AeroCl { quoter: q, router: r, tick_spacing: 50 };
-        let leg2_v3_100 = LegQuoter::V3 { quoter: q, router: r, fee: 100 };
-        let leg2_v3_500 = LegQuoter::V3 { quoter: q, router: r, fee: 500 };
+        let leg1_acl_1 = LegQuoter::AeroCl {
+            quoter: q,
+            router: r,
+            tick_spacing: 1,
+        };
+        let leg1_acl_50 = LegQuoter::AeroCl {
+            quoter: q,
+            router: r,
+            tick_spacing: 50,
+        };
+        let leg2_v3_100 = LegQuoter::V3 {
+            quoter: q,
+            router: r,
+            fee: 100,
+        };
+        let leg2_v3_500 = LegQuoter::V3 {
+            quoter: q,
+            router: r,
+            fee: 500,
+        };
 
         // 4 routes: first two share identical Leg 1 (AeroCL ts=1, loan=1e18),
         // third has different tick_spacing (50), fourth has different loan (2e18).
@@ -3072,7 +3318,11 @@ mod tests {
         assert_eq!(unique_calls.len(), 3);
         assert_eq!(mapping, vec![0, 0, 1, 2]);
         for (idx, rt) in routes.iter().enumerate() {
-            let expected = rt.leg1.encode_quote(rt.pair.base_token, rt.pair.quote_token, U256::from(rt.loan_wei));
+            let expected = rt.leg1.encode_quote(
+                rt.pair.base_token,
+                rt.pair.quote_token,
+                U256::from(rt.loan_wei),
+            );
             let actual = &unique_calls[mapping[idx]];
             assert_eq!((actual.0, actual.1.clone()), expected);
         }
@@ -3195,7 +3445,11 @@ mod tests {
         assert_eq!(counters.rt_rpc_starts.load(Ordering::Relaxed), 2);
         assert_eq!(counters.rec_rpc_starts.load(Ordering::Relaxed), 3);
         for &iv_us in ivs.iter() {
-            assert!(iv_us >= 30_000, "expected global actual start spacing >= 30ms, got {}us", iv_us);
+            assert!(
+                iv_us >= 30_000,
+                "expected global actual start spacing >= 30ms, got {}us",
+                iv_us
+            );
         }
     }
 
@@ -3470,7 +3724,12 @@ mod tests {
             let st = cp.shutdown_and_drain().unwrap();
             assert_eq!(st.last_contiguous_block, Some(105));
             let store = DataCompletenessStore::new(&db).unwrap();
-            assert_eq!(store.next_resume_block(8453, "resumable_test", 100, 105).unwrap(), None);
+            assert_eq!(
+                store
+                    .next_resume_block(8453, "resumable_test", 100, 105)
+                    .unwrap(),
+                None
+            );
         }
 
         let _ = std::fs::remove_file(&db);
@@ -3516,11 +3775,19 @@ mod tests {
         assert_eq!(st.last_contiguous_block, Some(101));
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        assert_eq!(store.next_resume_block(8453, "err_test", 100, 105).unwrap(), Some(102));
+        assert_eq!(
+            store.next_resume_block(8453, "err_test", 100, 105).unwrap(),
+            Some(102)
+        );
 
         let mut failed_events = Vec::new();
         while let Ok(ev) = telem_rx.try_recv() {
-            if let PipelineTelemetryEvent::BlockScanFailed { block_number, failure_kind, .. } = ev {
+            if let PipelineTelemetryEvent::BlockScanFailed {
+                block_number,
+                failure_kind,
+                ..
+            } = ev
+            {
                 failed_events.push((block_number, failure_kind));
             }
         }
@@ -3558,15 +3825,22 @@ mod tests {
         assert_eq!(out_ok, vec![(700, true)]);
 
         // Block 701 exhausts retries with pruned state error -> classified as StatePruned
-        let out_fail = recover_missed_blocks_with(&mut tracker, &[701], Some(&sink), |_blk, _bid| async {
-            Err(anyhow::anyhow!("distance to target block exceeds maximum"))
-        })
-        .await;
+        let out_fail =
+            recover_missed_blocks_with(&mut tracker, &[701], Some(&sink), |_blk, _bid| async {
+                Err(anyhow::anyhow!("distance to target block exceeds maximum"))
+            })
+            .await;
         assert_eq!(out_fail, vec![(701, false)]);
 
         let mut outcomes = Vec::new();
         while let Ok(ev) = telem_rx.try_recv() {
-            if let PipelineTelemetryEvent::RecoveryOutcome { block_number, succeeded, failure_kind, .. } = ev {
+            if let PipelineTelemetryEvent::RecoveryOutcome {
+                block_number,
+                succeeded,
+                failure_kind,
+                ..
+            } = ev
+            {
                 outcomes.push((block_number, succeeded, failure_kind));
             }
         }
@@ -3614,10 +3888,22 @@ mod tests {
 
             // Simulate live block 1001 & 1002 completed directly via handle
             cp_handle
-                .enqueue_block_completed(8453, "live_ws_stream", res.stream_start, OPEN_ENDED_RANGE_END, 1001)
+                .enqueue_block_completed(
+                    8453,
+                    "live_ws_stream",
+                    res.stream_start,
+                    OPEN_ENDED_RANGE_END,
+                    1001,
+                )
                 .unwrap();
             cp_handle
-                .enqueue_block_completed(8453, "live_ws_stream", res.stream_start, OPEN_ENDED_RANGE_END, 1002)
+                .enqueue_block_completed(
+                    8453,
+                    "live_ws_stream",
+                    res.stream_start,
+                    OPEN_ENDED_RANGE_END,
+                    1002,
+                )
                 .unwrap();
             drop(cp_handle);
             let st = cp.shutdown_and_drain().unwrap();
@@ -3655,7 +3941,9 @@ mod tests {
 
             let store = DataCompletenessStore::new(&db).unwrap();
             assert_eq!(
-                store.latest_live_stream_checkpoint(8453, "live_ws_stream").unwrap(),
+                store
+                    .latest_live_stream_checkpoint(8453, "live_ws_stream")
+                    .unwrap(),
                 Some((1000, OPEN_ENDED_RANGE_END, Some(1005)))
             );
         }
@@ -3675,10 +3963,13 @@ mod tests {
         let counters = Arc::new(TelemetryCounters::default());
         let sink: TelemetrySink = (telem_tx, Arc::clone(&counters));
         for i in 0..5 {
-            emit_telemetry(Some(&sink), PipelineTelemetryEvent::HeadersCoalesced {
-                skipped_count: 1,
-                latest_block_number: 500 + i,
-            });
+            emit_telemetry(
+                Some(&sink),
+                PipelineTelemetryEvent::HeadersCoalesced {
+                    skipped_count: 1,
+                    latest_block_number: 500 + i,
+                },
+            );
         }
         assert!(counters.dropped.load(Ordering::Relaxed) >= 4);
 
@@ -3706,7 +3997,10 @@ mod tests {
         assert_eq!(st.last_contiguous_block, Some(509));
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        assert_eq!(store.next_resume_block(8453, "sat_test", 500, 509).unwrap(), None);
+        assert_eq!(
+            store.next_resume_block(8453, "sat_test", 500, 509).unwrap(),
+            None
+        );
 
         let _ = std::fs::remove_file(&db);
     }
@@ -3752,7 +4046,12 @@ mod tests {
 
         // Block 600 must NOT be marked durably complete
         let store = DataCompletenessStore::new(&db).unwrap();
-        assert_eq!(store.next_resume_block(8453, "fail_test", 600, 605).unwrap(), Some(600));
+        assert_eq!(
+            store
+                .next_resume_block(8453, "fail_test", 600, 605)
+                .unwrap(),
+            Some(600)
+        );
 
         let _ = std::fs::remove_file(&db);
     }
@@ -3783,10 +4082,20 @@ mod tests {
         let mut final_outcomes = Vec::new();
         while let Ok(ev) = telem_rx.try_recv() {
             match ev {
-                PipelineTelemetryEvent::RecoveryRetryAttemptFailed { block_number, attempt, failure_kind, .. } => {
+                PipelineTelemetryEvent::RecoveryRetryAttemptFailed {
+                    block_number,
+                    attempt,
+                    failure_kind,
+                    ..
+                } => {
                     retry_kinds.push((block_number, attempt, failure_kind));
                 }
-                PipelineTelemetryEvent::RecoveryOutcome { block_number, succeeded, failure_kind, .. } => {
+                PipelineTelemetryEvent::RecoveryOutcome {
+                    block_number,
+                    succeeded,
+                    failure_kind,
+                    ..
+                } => {
                     final_outcomes.push((block_number, succeeded, failure_kind));
                 }
                 _ => {}
@@ -3967,7 +4276,9 @@ mod tests {
         // Part 1: Failed backfill block (1002) is scheduled via rec_coord, recovered, and advances cursor to 1005
         {
             let store = DataCompletenessStore::new(&db).unwrap();
-            store.initialize_live_baseline(8453, "bf_retry_ok", 1000).unwrap();
+            store
+                .initialize_live_baseline(8453, "bf_retry_ok", 1000)
+                .unwrap();
             drop(store);
 
             let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
@@ -3998,9 +4309,17 @@ mod tests {
             let mut delivery = BlockDeliveryTracker::default();
             let rec_coord = RecoveryCoordinator::new(100);
             let (rec_tx, mut rec_rx) = mpsc::channel(16);
-            let _ = reconcile_startup_handoff(&bf, &mut delivery, &rec_coord, &rec_tx, vec![], &mut sh_rx, None)
-                .await
-                .unwrap();
+            let _ = reconcile_startup_handoff(
+                &bf,
+                &mut delivery,
+                &rec_coord,
+                &rec_tx,
+                vec![],
+                &mut sh_rx,
+                None,
+            )
+            .await
+            .unwrap();
             let missed = rec_rx.try_recv().unwrap();
             assert_eq!(missed, 1002);
             // Duplicate enqueue for 1002 must be prevented
@@ -4008,7 +4327,11 @@ mod tests {
 
             let mut rec_tracker = BlockDeliveryTracker::default();
             assert!(rec_coord.try_start_work(missed, None).await);
-            let out = recover_missed_blocks_with(&mut rec_tracker, &[missed], None, |_b, _id| async { Ok(()) }).await;
+            let out =
+                recover_missed_blocks_with(&mut rec_tracker, &[missed], None, |_b, _id| async {
+                    Ok(())
+                })
+                .await;
             assert_eq!(out, vec![(1002, true)]);
             enqueue_checkpoint_lossless(
                 &cp_handle,
@@ -4030,7 +4353,9 @@ mod tests {
         // Part 2: Exhausted retries on failed backfill block (2002) keep contiguous cursor blocked at 2001
         {
             let store = DataCompletenessStore::new(&db).unwrap();
-            store.initialize_live_baseline(8453, "bf_retry_fail", 2000).unwrap();
+            store
+                .initialize_live_baseline(8453, "bf_retry_fail", 2000)
+                .unwrap();
             drop(store);
 
             let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
@@ -4060,16 +4385,25 @@ mod tests {
             let mut delivery = BlockDeliveryTracker::default();
             let rec_coord = RecoveryCoordinator::new(100);
             let (rec_tx, mut rec_rx) = mpsc::channel(16);
-            let _ = reconcile_startup_handoff(&bf, &mut delivery, &rec_coord, &rec_tx, vec![], &mut sh_rx, None)
-                .await
-                .unwrap();
+            let _ = reconcile_startup_handoff(
+                &bf,
+                &mut delivery,
+                &rec_coord,
+                &rec_tx,
+                vec![],
+                &mut sh_rx,
+                None,
+            )
+            .await
+            .unwrap();
             let missed = rec_rx.try_recv().unwrap();
             let mut rec_tracker = BlockDeliveryTracker::default();
             assert!(rec_coord.try_start_work(missed, None).await);
-            let out = recover_missed_blocks_with(&mut rec_tracker, &[missed], None, |_b, _id| async {
-                Err(anyhow::anyhow!("missing trie node"))
-            })
-            .await;
+            let out =
+                recover_missed_blocks_with(&mut rec_tracker, &[missed], None, |_b, _id| async {
+                    Err(anyhow::anyhow!("missing trie node"))
+                })
+                .await;
             assert_eq!(out, vec![(2002, false)]);
             rec_coord.finish_work(missed, false, None).await;
 
@@ -4134,7 +4468,9 @@ mod tests {
         // Run 1: baseline=3000, head=3005, block 3003 fails -> 3004 & 3005 succeed, contiguous cursor stops at 3002
         {
             let store = DataCompletenessStore::new(&db).unwrap();
-            store.initialize_live_baseline(8453, "partial_bf", 3000).unwrap();
+            store
+                .initialize_live_baseline(8453, "partial_bf", 3000)
+                .unwrap();
             drop(store);
 
             let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
@@ -4312,7 +4648,9 @@ mod tests {
         };
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        store.initialize_live_baseline(8453, "handoff_rt_fail", 1005).unwrap();
+        store
+            .initialize_live_baseline(8453, "handoff_rt_fail", 1005)
+            .unwrap();
         drop(store);
 
         let cp = CheckpointPersistenceWorker::spawn(&db, 16).unwrap();
@@ -4346,11 +4684,22 @@ mod tests {
         assert_eq!(rec_rx.try_recv().unwrap(), 1006);
         let mut tracker = BlockDeliveryTracker::default();
         assert!(rec_coord.try_start_work(1006, None).await);
-        let out_1006 = recover_missed_blocks_with(&mut tracker, &[1006], Some(&sink), |_b, _id| async { Ok(()) }).await;
+        let out_1006 =
+            recover_missed_blocks_with(&mut tracker, &[1006], Some(&sink), |_b, _id| async {
+                Ok(())
+            })
+            .await;
         assert_eq!(out_1006, vec![(1006, true)]);
-        enqueue_checkpoint_lossless(&cp_handle, 8453, "handoff_rt_fail", 1005, OPEN_ENDED_RANGE_END, 1006)
-            .await
-            .unwrap();
+        enqueue_checkpoint_lossless(
+            &cp_handle,
+            8453,
+            "handoff_rt_fail",
+            1005,
+            OPEN_ENDED_RANGE_END,
+            1006,
+        )
+        .await
+        .unwrap();
         rec_coord.finish_work(1006, true, None).await;
 
         // 2. Startup-handoff / realtime block 1007 fails and exhausts retries -> cursor blocked at 1006
@@ -4370,10 +4719,11 @@ mod tests {
         .unwrap();
         assert_eq!(rec_rx.try_recv().unwrap(), 1007);
         assert!(rec_coord.try_start_work(1007, None).await);
-        let out_1007 = recover_missed_blocks_with(&mut tracker, &[1007], Some(&sink), |_b, _id| async {
-            Err(anyhow::anyhow!("429 Too Many Requests"))
-        })
-        .await;
+        let out_1007 =
+            recover_missed_blocks_with(&mut tracker, &[1007], Some(&sink), |_b, _id| async {
+                Err(anyhow::anyhow!("429 Too Many Requests"))
+            })
+            .await;
         assert_eq!(out_1007, vec![(1007, false)]);
         rec_coord.finish_work(1007, false, None).await;
 
@@ -4408,11 +4758,22 @@ mod tests {
         .unwrap();
         assert_eq!(rec_rx.try_recv().unwrap(), 1008);
         assert!(rec_coord.try_start_work(1008, None).await);
-        let out_1008 = recover_missed_blocks_with(&mut tracker, &[1008], Some(&sink), |_b, _id| async { Ok(()) }).await;
+        let out_1008 =
+            recover_missed_blocks_with(&mut tracker, &[1008], Some(&sink), |_b, _id| async {
+                Ok(())
+            })
+            .await;
         assert_eq!(out_1008, vec![(1008, true)]);
-        enqueue_checkpoint_lossless(&cp_handle, 8453, "handoff_rt_fail", 1005, OPEN_ENDED_RANGE_END, 1008)
-            .await
-            .unwrap();
+        enqueue_checkpoint_lossless(
+            &cp_handle,
+            8453,
+            "handoff_rt_fail",
+            1005,
+            OPEN_ENDED_RANGE_END,
+            1008,
+        )
+        .await
+        .unwrap();
         rec_coord.finish_work(1008, true, None).await;
 
         drop(cp_handle);
@@ -4422,7 +4783,12 @@ mod tests {
 
         let mut scan_failed_kinds = Vec::new();
         while let Ok(ev) = telem_rx.try_recv() {
-            if let PipelineTelemetryEvent::BlockScanFailed { block_number, failure_kind, .. } = ev {
+            if let PipelineTelemetryEvent::BlockScanFailed {
+                block_number,
+                failure_kind,
+                ..
+            } = ev
+            {
                 scan_failed_kinds.push((block_number, failure_kind));
             }
         }
@@ -4446,7 +4812,9 @@ mod tests {
         let _ = std::fs::remove_file(&db);
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        store.initialize_live_baseline(8453, "dup_shutdown", 2000).unwrap();
+        store
+            .initialize_live_baseline(8453, "dup_shutdown", 2000)
+            .unwrap();
         drop(store);
 
         let cp = CheckpointPersistenceWorker::spawn(&db, 8).unwrap();
@@ -4460,8 +4828,14 @@ mod tests {
         let (_sh_tx, mut sh_rx) = watch::channel(false);
 
         // Duplicate scheduling for 2001 only enqueues once
-        assert!(rec_coord.enqueue_lossless(2001, &rec_tx, &mut sh_rx, None).await.unwrap());
-        assert!(!rec_coord.enqueue_lossless(2001, &rec_tx, &mut sh_rx, None).await.unwrap());
+        assert!(rec_coord
+            .enqueue_lossless(2001, &rec_tx, &mut sh_rx, None)
+            .await
+            .unwrap());
+        assert!(!rec_coord
+            .enqueue_lossless(2001, &rec_tx, &mut sh_rx, None)
+            .await
+            .unwrap());
         assert_eq!(rec_rx.try_recv().unwrap(), 2001);
         assert!(rec_rx.try_recv().is_err());
 
@@ -4487,14 +4861,23 @@ mod tests {
         let _ = std::fs::remove_file(&db);
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        store.initialize_live_baseline(8453, "startup_nodeadlock", 1000).unwrap();
+        store
+            .initialize_live_baseline(8453, "startup_nodeadlock", 1000)
+            .unwrap();
         drop(store);
 
         let cp = CheckpointPersistenceWorker::spawn(&db, 4).unwrap();
         let cp_handle = cp.handle().unwrap();
-        enqueue_checkpoint_lossless(&cp_handle, 8453, "startup_nodeadlock", 1000, OPEN_ENDED_RANGE_END, 1000)
-            .await
-            .unwrap();
+        enqueue_checkpoint_lossless(
+            &cp_handle,
+            8453,
+            "startup_nodeadlock",
+            1000,
+            OPEN_ENDED_RANGE_END,
+            1000,
+        )
+        .await
+        .unwrap();
 
         let rec_coord = Arc::new(RecoveryCoordinator::new(200));
         let (rec_tx, mut rec_rx) = mpsc::channel(1); // capacity 1 << 16 failed/missing blocks
@@ -4583,14 +4966,18 @@ mod tests {
         let (sh_tx, mut sh_rx) = watch::channel(false);
 
         // Fill capacity=1 channel with block 100
-        assert!(rec_coord.enqueue_lossless(100, &rec_tx, &mut sh_rx, None).await.unwrap());
+        assert!(rec_coord
+            .enqueue_lossless(100, &rec_tx, &mut sh_rx, None)
+            .await
+            .unwrap());
 
         let coord_c = Arc::clone(&rec_coord);
         let tx_c = rec_tx.clone();
         let mut sh_c = sh_rx.clone();
-        let producer = tokio::spawn(async move {
-            coord_c.enqueue_lossless(101, &tx_c, &mut sh_c, None).await
-        });
+        let producer =
+            tokio::spawn(
+                async move { coord_c.enqueue_lossless(101, &tx_c, &mut sh_c, None).await },
+            );
 
         tokio::time::sleep(Duration::from_millis(15)).await;
         sh_tx.send(true).unwrap();
@@ -4614,7 +5001,9 @@ mod tests {
         let _ = std::fs::remove_file(&db);
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        store.initialize_live_baseline(8453, "rec_cp_fail", 2000).unwrap();
+        store
+            .initialize_live_baseline(8453, "rec_cp_fail", 2000)
+            .unwrap();
         drop(store);
 
         let cp = CheckpointPersistenceWorker::spawn(&db, 8).unwrap();
@@ -4639,7 +5028,10 @@ mod tests {
         let rec_coord = RecoveryCoordinator::new(100);
         let (rec_tx, _rec_rx) = mpsc::channel(8);
         let (_sh_tx, mut sh_rx) = watch::channel(false);
-        assert!(rec_coord.enqueue_lossless(2001, &rec_tx, &mut sh_rx, None).await.unwrap());
+        assert!(rec_coord
+            .enqueue_lossless(2001, &rec_tx, &mut sh_rx, None)
+            .await
+            .unwrap());
 
         let mut rec_delivery = BlockDeliveryTracker::default();
         let err = process_recovery_block(
@@ -4670,7 +5062,9 @@ mod tests {
 
         let store = DataCompletenessStore::new(&db).unwrap();
         assert_eq!(
-            store.latest_live_stream_checkpoint(8453, "rec_cp_fail").unwrap(),
+            store
+                .latest_live_stream_checkpoint(8453, "rec_cp_fail")
+                .unwrap(),
             Some((2000, OPEN_ENDED_RANGE_END, Some(2000)))
         );
 
@@ -4683,7 +5077,10 @@ mod tests {
         let rec_coord = Arc::new(RecoveryCoordinator::new(100));
         let (rec_tx, _rec_rx) = mpsc::channel(8);
         let (sh_tx, mut sh_rx) = watch::channel(false);
-        assert!(rec_coord.enqueue_lossless(3002, &rec_tx, &mut sh_rx, None).await.unwrap());
+        assert!(rec_coord
+            .enqueue_lossless(3002, &rec_tx, &mut sh_rx, None)
+            .await
+            .unwrap());
 
         let coord_c = Arc::clone(&rec_coord);
         let mut sh_c = sh_rx.clone();
@@ -4741,12 +5138,24 @@ mod tests {
 
         // Duplicate pending/in-flight/scanned deduplication on open bounded channel
         let (tx2, mut rx2) = mpsc::channel(2);
-        assert!(rec_coord.enqueue_lossless(4002, &tx2, &mut sh_rx, None).await.unwrap());
-        assert!(!rec_coord.enqueue_lossless(4002, &tx2, &mut sh_rx, None).await.unwrap());
+        assert!(rec_coord
+            .enqueue_lossless(4002, &tx2, &mut sh_rx, None)
+            .await
+            .unwrap());
+        assert!(!rec_coord
+            .enqueue_lossless(4002, &tx2, &mut sh_rx, None)
+            .await
+            .unwrap());
         assert!(rec_coord.try_start_work(4002, None).await);
-        assert!(!rec_coord.enqueue_lossless(4002, &tx2, &mut sh_rx, None).await.unwrap());
+        assert!(!rec_coord
+            .enqueue_lossless(4002, &tx2, &mut sh_rx, None)
+            .await
+            .unwrap());
         rec_coord.finish_work(4002, true, None).await;
-        assert!(!rec_coord.enqueue_lossless(4002, &tx2, &mut sh_rx, None).await.unwrap());
+        assert!(!rec_coord
+            .enqueue_lossless(4002, &tx2, &mut sh_rx, None)
+            .await
+            .unwrap());
         assert_eq!(rx2.try_recv().unwrap(), 4002);
         assert!(rx2.try_recv().is_err());
     }
@@ -4815,14 +5224,23 @@ mod tests {
         let _ = std::fs::remove_file(&db);
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        store.initialize_live_baseline(8453, "orch_backlog", 1000).unwrap();
+        store
+            .initialize_live_baseline(8453, "orch_backlog", 1000)
+            .unwrap();
         drop(store);
 
         let cp = CheckpointPersistenceWorker::spawn(&db, 8).unwrap();
         let cp_handle = cp.handle().unwrap();
-        enqueue_checkpoint_lossless_confirmed(&cp_handle, 8453, "orch_backlog", 1000, OPEN_ENDED_RANGE_END, 1000)
-            .await
-            .unwrap();
+        enqueue_checkpoint_lossless_confirmed(
+            &cp_handle,
+            8453,
+            "orch_backlog",
+            1000,
+            OPEN_ENDED_RANGE_END,
+            1000,
+        )
+        .await
+        .unwrap();
 
         let cfg = test_monitor_cfg(&db, "orch_backlog");
         let (latest_tx, _latest_rx) = watch::channel(0_u64);
@@ -4954,7 +5372,9 @@ mod tests {
         let _ = std::fs::remove_file(&db);
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        store.initialize_live_baseline(8453, "orch_bf_fail", 1000).unwrap();
+        store
+            .initialize_live_baseline(8453, "orch_bf_fail", 1000)
+            .unwrap();
         drop(store);
 
         let cp = CheckpointPersistenceWorker::spawn(&db, 4).unwrap();
@@ -4965,7 +5385,13 @@ mod tests {
             store.drop_completed_blocks_table_for_test().unwrap();
         }
         // Trigger a failed write so try_enqueue_block_completed fails fast during backfill
-        let _ = cp_handle.enqueue_block_completed(8453, "orch_bf_fail", 1000, OPEN_ENDED_RANGE_END, 1000);
+        let _ = cp_handle.enqueue_block_completed(
+            8453,
+            "orch_bf_fail",
+            1000,
+            OPEN_ENDED_RANGE_END,
+            1000,
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let cfg = test_monitor_cfg(&db, "orch_bf_fail");
@@ -5021,7 +5447,9 @@ mod tests {
         let _ = std::fs::remove_file(&db);
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        store.initialize_live_baseline(8453, "orch_rec_fail", 1000).unwrap();
+        store
+            .initialize_live_baseline(8453, "orch_rec_fail", 1000)
+            .unwrap();
         drop(store);
 
         let cp = CheckpointPersistenceWorker::spawn(&db, 4).unwrap();
@@ -5086,7 +5514,9 @@ mod tests {
         let _ = std::fs::remove_file(&db);
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        store.initialize_live_baseline(8453, "orch_wkr_fail", 1000).unwrap();
+        store
+            .initialize_live_baseline(8453, "orch_wkr_fail", 1000)
+            .unwrap();
         drop(store);
 
         let cp = CheckpointPersistenceWorker::spawn(&db, 8).unwrap();
@@ -5158,7 +5588,9 @@ mod tests {
         let _ = std::fs::remove_file(&db);
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        store.initialize_live_baseline(8453, "orch_norm_sd", 1000).unwrap();
+        store
+            .initialize_live_baseline(8453, "orch_norm_sd", 1000)
+            .unwrap();
         drop(store);
 
         let cp = CheckpointPersistenceWorker::spawn(&db, 8).unwrap();
@@ -5256,7 +5688,9 @@ mod tests {
         let _ = std::fs::remove_file(&db);
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        store.initialize_live_baseline(8453, "rec_panic_startup", 1000).unwrap();
+        store
+            .initialize_live_baseline(8453, "rec_panic_startup", 1000)
+            .unwrap();
         drop(store);
 
         let cp = CheckpointPersistenceWorker::spawn(&db, 8).unwrap();
@@ -5337,7 +5771,9 @@ mod tests {
         let _ = std::fs::remove_file(&db);
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        store.initialize_live_baseline(8453, "rec_panic_norm", 1000).unwrap();
+        store
+            .initialize_live_baseline(8453, "rec_panic_norm", 1000)
+            .unwrap();
         drop(store);
 
         let cp = CheckpointPersistenceWorker::spawn(&db, 8).unwrap();

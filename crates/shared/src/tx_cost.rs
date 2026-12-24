@@ -133,7 +133,10 @@ impl TransactionCostBreakdown {
 
 pub fn parse_hex_u128(val: Option<&Value>) -> Option<u128> {
     let s = val?.as_str()?.trim();
-    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let hex = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     if hex.is_empty() {
         return None;
     }
@@ -142,7 +145,10 @@ pub fn parse_hex_u128(val: Option<&Value>) -> Option<u128> {
 
 pub fn parse_hex_u64(val: Option<&Value>) -> Option<u64> {
     let s = val?.as_str()?.trim();
-    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let hex = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     if hex.is_empty() {
         return None;
     }
@@ -423,7 +429,8 @@ where
                                 }
                             }
                         } else {
-                            oracle_error = Some("eth_getTransactionByHash missing input".to_string());
+                            oracle_error =
+                                Some("eth_getTransactionByHash missing input".to_string());
                         }
                     }
                     Ok(_) => {
@@ -634,7 +641,9 @@ mod tests {
         assert_eq!(breakdown.total_actual_only_wei, None);
     }
 
-    async fn spawn_mock_rpc<F>(handler: F) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>)
+    async fn spawn_mock_rpc<F>(
+        handler: F,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>)
     where
         F: Fn(&str, &Value) -> Value + Send + Sync + 'static,
     {
@@ -738,9 +747,10 @@ mod tests {
 
         let provider = alloy::providers::ProviderBuilder::new().on_http(url.parse().unwrap());
         let oracle: Address = BASE_GAS_PRICE_ORACLE_ADDRESS.parse().unwrap();
-        let res = reconstruct_tx_cost_from_rpc(&provider, 8453, B256::repeat_byte(0x01), Some(oracle))
-            .await
-            .unwrap();
+        let res =
+            reconstruct_tx_cost_from_rpc(&provider, 8453, B256::repeat_byte(0x01), Some(oracle))
+                .await
+                .unwrap();
 
         assert_eq!(res.completeness, CostCompleteness::ActualComplete);
         assert_eq!(res.total_actual_only_wei, Some(21_000 * 1_000 + 500));
@@ -774,11 +784,15 @@ mod tests {
 
         let provider = alloy::providers::ProviderBuilder::new().on_http(url.parse().unwrap());
         let oracle: Address = BASE_GAS_PRICE_ORACLE_ADDRESS.parse().unwrap();
-        let res = reconstruct_tx_cost_from_rpc(&provider, 8453, B256::repeat_byte(0x02), Some(oracle))
-            .await
-            .unwrap();
+        let res =
+            reconstruct_tx_cost_from_rpc(&provider, 8453, B256::repeat_byte(0x02), Some(oracle))
+                .await
+                .unwrap();
 
-        assert!(matches!(res.completeness, CostCompleteness::EstimateAssisted { .. }));
+        assert!(matches!(
+            res.completeness,
+            CostCompleteness::EstimateAssisted { .. }
+        ));
         assert_eq!(
             res.l1_data_fee,
             ReconstructedAmount::Estimated {
@@ -810,12 +824,16 @@ mod tests {
 
         let provider = alloy::providers::ProviderBuilder::new().on_http(url.parse().unwrap());
         let oracle: Address = BASE_GAS_PRICE_ORACLE_ADDRESS.parse().unwrap();
-        let res = reconstruct_tx_cost_from_rpc(&provider, 8453, B256::repeat_byte(0x03), Some(oracle))
-            .await
-            .unwrap();
+        let res =
+            reconstruct_tx_cost_from_rpc(&provider, 8453, B256::repeat_byte(0x03), Some(oracle))
+                .await
+                .unwrap();
 
         assert!(res.l1_data_fee.is_unknown());
-        assert!(matches!(res.completeness, CostCompleteness::Incomplete { .. }));
+        assert!(matches!(
+            res.completeness,
+            CostCompleteness::Incomplete { .. }
+        ));
         assert_eq!(res.total_actual_only_wei, None);
         assert_eq!(res.total_with_estimates_wei, None);
     }

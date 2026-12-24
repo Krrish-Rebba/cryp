@@ -180,12 +180,20 @@ pub struct FailureBreakdown {
 impl FailureBreakdown {
     pub fn record(&mut self, kind: DataFailureKind) {
         match kind {
-            DataFailureKind::ArchiveUnavailable => self.archive_unavailable = self.archive_unavailable.saturating_add(1),
+            DataFailureKind::ArchiveUnavailable => {
+                self.archive_unavailable = self.archive_unavailable.saturating_add(1)
+            }
             DataFailureKind::StatePruned => self.state_pruned = self.state_pruned.saturating_add(1),
             DataFailureKind::RateLimited => self.rate_limited = self.rate_limited.saturating_add(1),
-            DataFailureKind::TransportError => self.transport_errors = self.transport_errors.saturating_add(1),
-            DataFailureKind::ProviderUnsupported => self.provider_unsupported = self.provider_unsupported.saturating_add(1),
-            DataFailureKind::UnknownRpcError => self.unknown_errors = self.unknown_errors.saturating_add(1),
+            DataFailureKind::TransportError => {
+                self.transport_errors = self.transport_errors.saturating_add(1)
+            }
+            DataFailureKind::ProviderUnsupported => {
+                self.provider_unsupported = self.provider_unsupported.saturating_add(1)
+            }
+            DataFailureKind::UnknownRpcError => {
+                self.unknown_errors = self.unknown_errors.saturating_add(1)
+            }
         }
     }
 
@@ -492,7 +500,11 @@ impl DataCompletenessStore {
                 if status == CheckpointStatus::Complete {
                     return Ok(None);
                 }
-                match row_last_block_to_next(row_opt_u64(row_last_block_i64(&self.conn, ch, dataset_kind, rs, re)?), range_start, range_end) {
+                match row_last_block_to_next(
+                    row_opt_u64(row_last_block_i64(&self.conn, ch, dataset_kind, rs, re)?),
+                    range_start,
+                    range_end,
+                ) {
                     Ok(v) => Ok(v),
                     Err(e) => Err(e),
                 }
@@ -526,8 +538,9 @@ impl DataCompletenessStore {
             None => Ok(None),
             Some((rs, last_opt, raw_status)) => {
                 let _ = CheckpointStatus::parse(&raw_status)?;
-                let range_start = u64::try_from(rs)
-                    .map_err(|_| anyhow!("Corrupt negative range_start={rs} in acquisition_checkpoints"))?;
+                let range_start = u64::try_from(rs).map_err(|_| {
+                    anyhow!("Corrupt negative range_start={rs} in acquisition_checkpoints")
+                })?;
                 let last_blk = last_opt
                     .map(|v| {
                         u64::try_from(v).map_err(|_| {
@@ -616,7 +629,9 @@ impl DataCompletenessStore {
         } else {
             CheckpointStatus::InProgress
         };
-        let last_i64 = contiguous_last.map(|v| to_i64(v, "last_completed_block")).transpose()?;
+        let last_i64 = contiguous_last
+            .map(|v| to_i64(v, "last_completed_block"))
+            .transpose()?;
         tx.execute(
             "INSERT INTO acquisition_checkpoints (chain_id, dataset_kind, range_start, range_end, last_completed_block, status, updated_at_utc)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -666,15 +681,18 @@ impl DataCompletenessStore {
     }
 
     pub fn report_count(&self) -> Result<u64> {
-        let cnt: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM completeness_reports", [], |r| r.get(0))?;
+        let cnt: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM completeness_reports", [], |r| {
+                    r.get(0)
+                })?;
         Ok(cnt as u64)
     }
 
     #[doc(hidden)]
     pub fn drop_completed_blocks_table_for_test(&self) -> Result<()> {
-        self.conn.execute_batch("DROP TABLE checkpoint_completed_blocks;")?;
+        self.conn
+            .execute_batch("DROP TABLE checkpoint_completed_blocks;")?;
         Ok(())
     }
 }
@@ -699,7 +717,11 @@ fn row_opt_u64(v: Option<i64>) -> Option<u64> {
     v.map(|x| x as u64)
 }
 
-fn row_last_block_to_next(last: Option<u64>, range_start: u64, range_end: u64) -> Result<Option<u64>> {
+fn row_last_block_to_next(
+    last: Option<u64>,
+    range_start: u64,
+    range_end: u64,
+) -> Result<Option<u64>> {
     match last {
         None => Ok(Some(range_start)),
         Some(b) => {
@@ -799,7 +821,9 @@ impl CheckpointPersistenceHandle {
     ) -> Result<Option<Arc<AtomicU8>>> {
         let prior_errs = self.write_errors.load(Ordering::Relaxed);
         if prior_errs > 0 {
-            bail!("Checkpoint persistence worker recorded {prior_errs} prior SQLite write failure(s)");
+            bail!(
+                "Checkpoint persistence worker recorded {prior_errs} prior SQLite write failure(s)"
+            );
         }
         if self.worker_exited.load(Ordering::Acquire) {
             bail!("CheckpointPersistenceWorker terminated unexpectedly");
@@ -845,7 +869,9 @@ impl CheckpointPersistenceHandle {
     ) -> Result<()> {
         let prior_errs = self.write_errors.load(Ordering::Relaxed);
         if prior_errs > 0 {
-            bail!("Checkpoint persistence worker recorded {prior_errs} prior SQLite write failure(s)");
+            bail!(
+                "Checkpoint persistence worker recorded {prior_errs} prior SQLite write failure(s)"
+            );
         }
         if self.worker_exited.load(Ordering::Acquire) {
             bail!("CheckpointPersistenceWorker terminated unexpectedly");
@@ -1144,11 +1170,21 @@ mod tests {
     fn test_coverage_confidence_delayed_gate_and_overflow_bounds() {
         // Full u64 range must fail with overflow error rather than panicking/wrapping
         let empty = BTreeSet::new();
-        assert!(BlockCoverageMetrics::from_observed_sets(8453, 0, u64::MAX, &empty, &empty, &empty).is_err());
+        assert!(BlockCoverageMetrics::from_observed_sets(
+            8453,
+            0,
+            u64::MAX,
+            &empty,
+            &empty,
+            &empty
+        )
+        .is_err());
 
         // Leading & trailing missing blocks in requested range 100..=109 when only 102..=107 observed
         let partial_obs: BTreeSet<u64> = (102..=107).collect();
-        let cov_lead_trail = BlockCoverageMetrics::from_observed_sets(8453, 100, 109, &partial_obs, &empty, &empty).unwrap();
+        let cov_lead_trail =
+            BlockCoverageMetrics::from_observed_sets(8453, 100, 109, &partial_obs, &empty, &empty)
+                .unwrap();
         assert_eq!(cov_lead_trail.expected_blocks, 10);
         assert_eq!(cov_lead_trail.observed_blocks, 6);
         assert_eq!(cov_lead_trail.missing_blocks, 4);
@@ -1156,7 +1192,9 @@ mod tests {
         // Delayed blocks > 0 MUST prevent COMPLETE even if observed == expected
         let observed: BTreeSet<u64> = (100..=109).collect();
         let delayed: BTreeSet<u64> = BTreeSet::from([104]);
-        let cov_delayed = BlockCoverageMetrics::from_observed_sets(8453, 100, 109, &observed, &delayed, &empty).unwrap();
+        let cov_delayed =
+            BlockCoverageMetrics::from_observed_sets(8453, 100, 109, &observed, &delayed, &empty)
+                .unwrap();
         let r_delayed = ChainCompletenessReport::evaluate(
             "base_swaps",
             cov_delayed,
@@ -1167,7 +1205,9 @@ mod tests {
         assert_eq!(r_delayed.confidence, DataConfidence::Medium);
 
         // Clean 100% timely coverage -> COMPLETE + HIGH
-        let cov_full = BlockCoverageMetrics::from_observed_sets(8453, 100, 109, &observed, &empty, &empty).unwrap();
+        let cov_full =
+            BlockCoverageMetrics::from_observed_sets(8453, 100, 109, &observed, &empty, &empty)
+                .unwrap();
         let r_complete = ChainCompletenessReport::evaluate(
             "base_swaps",
             cov_full.clone(),
@@ -1198,25 +1238,52 @@ mod tests {
 
         {
             let store = DataCompletenessStore::new(db.to_str().unwrap()).unwrap();
-            assert_eq!(store.next_resume_block(8453, "swaps", 100, 105).unwrap(), Some(100));
+            assert_eq!(
+                store.next_resume_block(8453, "swaps", 100, 105).unwrap(),
+                Some(100)
+            );
 
             // Out-of-order block 104 completes before 100..=103:
             // next_resume_block MUST remain 100 (cannot skip 100..=103!)
-            assert_eq!(store.mark_block_completed(8453, "swaps", 100, 105, 104).unwrap(), None);
-            assert_eq!(store.next_resume_block(8453, "swaps", 100, 105).unwrap(), Some(100));
+            assert_eq!(
+                store
+                    .mark_block_completed(8453, "swaps", 100, 105, 104)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                store.next_resume_block(8453, "swaps", 100, 105).unwrap(),
+                Some(100)
+            );
 
             // Complete 100..=103 -> contiguous progress advances through 104, resume becomes 105!
-            store.mark_block_completed(8453, "swaps", 100, 105, 100).unwrap();
-            store.mark_block_completed(8453, "swaps", 100, 105, 101).unwrap();
-            store.mark_block_completed(8453, "swaps", 100, 105, 102).unwrap();
-            let cont = store.mark_block_completed(8453, "swaps", 100, 105, 103).unwrap();
+            store
+                .mark_block_completed(8453, "swaps", 100, 105, 100)
+                .unwrap();
+            store
+                .mark_block_completed(8453, "swaps", 100, 105, 101)
+                .unwrap();
+            store
+                .mark_block_completed(8453, "swaps", 100, 105, 102)
+                .unwrap();
+            let cont = store
+                .mark_block_completed(8453, "swaps", 100, 105, 103)
+                .unwrap();
             assert_eq!(cont, Some(104));
-            assert_eq!(store.next_resume_block(8453, "swaps", 100, 105).unwrap(), Some(105));
+            assert_eq!(
+                store.next_resume_block(8453, "swaps", 100, 105).unwrap(),
+                Some(105)
+            );
 
             // Complete 105 -> COMPLETE -> resume returns None
-            let done = store.mark_block_completed(8453, "swaps", 100, 105, 105).unwrap();
+            let done = store
+                .mark_block_completed(8453, "swaps", 100, 105, 105)
+                .unwrap();
             assert_eq!(done, Some(105));
-            assert_eq!(store.next_resume_block(8453, "swaps", 100, 105).unwrap(), None);
+            assert_eq!(
+                store.next_resume_block(8453, "swaps", 100, 105).unwrap(),
+                None
+            );
 
             // Corrupt status or dropped table MUST propagate Err (not silently return Some(100))
             store
@@ -1228,7 +1295,10 @@ mod tests {
                 .unwrap();
             assert!(store.next_resume_block(8453, "swaps", 100, 105).is_err());
 
-            store.conn.execute_batch("DROP TABLE acquisition_checkpoints;").unwrap();
+            store
+                .conn
+                .execute_batch("DROP TABLE acquisition_checkpoints;")
+                .unwrap();
             assert!(store.next_resume_block(8453, "swaps", 100, 105).is_err());
         }
 
@@ -1256,19 +1326,33 @@ mod tests {
             assert_eq!(stats.last_contiguous_block, Some(219));
 
             let store = DataCompletenessStore::new(&db).unwrap();
-            assert_eq!(store.next_resume_block(8453, "live_stream", 200, 219).unwrap(), None);
+            assert_eq!(
+                store
+                    .next_resume_block(8453, "live_stream", 200, 219)
+                    .unwrap(),
+                None
+            );
         }
 
         // 2. Crash before uncommitted/unpersisted blocks -> resume stops at last durable block
         {
             let worker = CheckpointPersistenceWorker::spawn(&db, 4).unwrap();
-            worker.enqueue_block_completed(8453, "crash_sim", 300, 305, 300).unwrap();
-            worker.enqueue_block_completed(8453, "crash_sim", 300, 305, 301).unwrap();
+            worker
+                .enqueue_block_completed(8453, "crash_sim", 300, 305, 300)
+                .unwrap();
+            worker
+                .enqueue_block_completed(8453, "crash_sim", 300, 305, 301)
+                .unwrap();
             let stats = worker.shutdown_and_drain().unwrap();
             assert_eq!(stats.last_contiguous_block, Some(301));
             // 302..=305 were never committed before simulated crash
             let store = DataCompletenessStore::new(&db).unwrap();
-            assert_eq!(store.next_resume_block(8453, "crash_sim", 300, 305).unwrap(), Some(302));
+            assert_eq!(
+                store
+                    .next_resume_block(8453, "crash_sim", 300, 305)
+                    .unwrap(),
+                Some(302)
+            );
         }
 
         // 3. Database write failure -> shutdown_and_drain propagates Err with write_errors > 0
@@ -1276,9 +1360,12 @@ mod tests {
             let worker = CheckpointPersistenceWorker::spawn(&db, 4).unwrap();
             {
                 let conn = Connection::open(&db).unwrap();
-                conn.execute_batch("DROP TABLE checkpoint_completed_blocks;").unwrap();
+                conn.execute_batch("DROP TABLE checkpoint_completed_blocks;")
+                    .unwrap();
             }
-            worker.enqueue_block_completed(8453, "err_sim", 400, 405, 400).unwrap();
+            worker
+                .enqueue_block_completed(8453, "err_sim", 400, 405, 400)
+                .unwrap();
             let err = worker.shutdown_and_drain().unwrap_err();
             assert!(err.to_string().contains("write error"));
         }
@@ -1289,15 +1376,21 @@ mod tests {
     #[test]
     fn test_real_checkpoint_worker_panic_after_dequeue_unblocks_ack_and_preserves_cursor() {
         let mut p = std::env::temp_dir();
-        p.push(format!("cryp_real_cp_panic_shared_{}.db", std::process::id()));
+        p.push(format!(
+            "cryp_real_cp_panic_shared_{}.db",
+            std::process::id()
+        ));
         let db = p.to_string_lossy().to_string();
         let _ = std::fs::remove_file(&db);
 
         let store = DataCompletenessStore::new(&db).unwrap();
-        store.initialize_live_baseline(8453, "real_cp_panic", 100).unwrap();
+        store
+            .initialize_live_baseline(8453, "real_cp_panic", 100)
+            .unwrap();
         drop(store);
 
-        let cp = CheckpointPersistenceWorker::spawn_with_panic_on_block_for_test(&db, 4, 101).unwrap();
+        let cp =
+            CheckpointPersistenceWorker::spawn_with_panic_on_block_for_test(&db, 4, 101).unwrap();
         let cp_handle = cp.handle().unwrap();
 
         // Block 100 commits cleanly and ack transitions to 1
@@ -1313,7 +1406,10 @@ mod tests {
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while ack_100.load(Ordering::Acquire) == 0 {
-            assert!(std::time::Instant::now() < deadline, "block 100 ack timed out");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "block 100 ack timed out"
+            );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(ack_100.load(Ordering::Acquire), 1);
@@ -1376,7 +1472,9 @@ mod tests {
         // Block 101 must NOT be durably checkpointed
         let store = DataCompletenessStore::new(&db).unwrap();
         assert_eq!(
-            store.latest_live_stream_checkpoint(8453, "real_cp_panic").unwrap(),
+            store
+                .latest_live_stream_checkpoint(8453, "real_cp_panic")
+                .unwrap(),
             Some((100, OPEN_ENDED_RANGE_END, Some(100)))
         );
 

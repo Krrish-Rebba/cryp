@@ -197,7 +197,11 @@ fn parse_receipt_l1_fee_wei(receipt_json: &serde_json::Value) -> Option<u128> {
     u128::from_str_radix(trimmed, 16).ok()
 }
 
-fn classify_swap_structure(v2_swaps: u64, v3_swaps: u64, distinct_pool_count: usize) -> &'static str {
+fn classify_swap_structure(
+    v2_swaps: u64,
+    v3_swaps: u64,
+    distinct_pool_count: usize,
+) -> &'static str {
     let total = v2_swaps + v3_swaps;
     if total == 0 {
         "NO_SWAP_EVENTS"
@@ -237,8 +241,8 @@ fn compute_completeness_status(
     registry_attempted_lookups: u64,
     registry_failed_lookups: u64,
 ) -> &'static str {
-    let registry_ok = !use_registry_scope
-        || (registry_attempted_lookups > 0 && registry_failed_lookups == 0);
+    let registry_ok =
+        !use_registry_scope || (registry_attempted_lookups > 0 && registry_failed_lookups == 0);
     if failed_log_ranges.is_empty()
         && failed_receipt_lookups == 0
         && missing_blocks == 0
@@ -591,9 +595,7 @@ where
 }
 
 fn parse_arg_str(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].clone())
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
 fn parse_arg_u64(args: &[String], flag: &str) -> Option<u64> {
@@ -719,13 +721,22 @@ fn init_db(db_path: &str) -> Result<Connection> {
                     ("distinct_pool_count", "INTEGER NOT NULL DEFAULT 0"),
                     ("distinct_pool_addresses", "TEXT NOT NULL DEFAULT ''"),
                     ("actual_l1_fee_wei", "TEXT NOT NULL DEFAULT 'UNAVAILABLE'"),
-                    ("estimated_l1_data_fee_wei", "TEXT NOT NULL DEFAULT 'UNAVAILABLE'"),
+                    (
+                        "estimated_l1_data_fee_wei",
+                        "TEXT NOT NULL DEFAULT 'UNAVAILABLE'",
+                    ),
                     ("l1_fee_method", "TEXT NOT NULL DEFAULT 'UNAVAILABLE'"),
-                    ("total_estimated_fee_wei", "TEXT NOT NULL DEFAULT 'UNAVAILABLE'"),
+                    (
+                        "total_estimated_fee_wei",
+                        "TEXT NOT NULL DEFAULT 'UNAVAILABLE'",
+                    ),
                 ];
                 for (col, def) in adds {
                     if !table_has_column(&tx, "mev_transactions", col)? {
-                        tx.execute(&format!("ALTER TABLE mev_transactions ADD COLUMN {col} {def}"), [])?;
+                        tx.execute(
+                            &format!("ALTER TABLE mev_transactions ADD COLUMN {col} {def}"),
+                            [],
+                        )?;
                     }
                 }
                 tx.execute(
@@ -831,18 +842,33 @@ fn init_db(db_path: &str) -> Result<Connection> {
                 ("incomplete_fee_txs", "INTEGER NOT NULL DEFAULT 0"),
                 ("l1_oracle_errors", "INTEGER NOT NULL DEFAULT 0"),
                 ("aave_pruned_fallback_count", "INTEGER NOT NULL DEFAULT 0"),
-                ("aave_lookup_failed_latest_count", "INTEGER NOT NULL DEFAULT 0"),
+                (
+                    "aave_lookup_failed_latest_count",
+                    "INTEGER NOT NULL DEFAULT 0",
+                ),
                 ("aave_param_unavailable_count", "INTEGER NOT NULL DEFAULT 0"),
-                ("aave_param_completeness", "TEXT NOT NULL DEFAULT 'NO_LIQUIDATIONS_OBSERVED'"),
-                ("swap_scope", "TEXT NOT NULL DEFAULT 'ALL_POOLS_UNCONSTRAINED'"),
-                ("registry_completeness_status", "TEXT NOT NULL DEFAULT 'NOT_APPLICABLE'"),
+                (
+                    "aave_param_completeness",
+                    "TEXT NOT NULL DEFAULT 'NO_LIQUIDATIONS_OBSERVED'",
+                ),
+                (
+                    "swap_scope",
+                    "TEXT NOT NULL DEFAULT 'ALL_POOLS_UNCONSTRAINED'",
+                ),
+                (
+                    "registry_completeness_status",
+                    "TEXT NOT NULL DEFAULT 'NOT_APPLICABLE'",
+                ),
                 ("registry_attempted_lookups", "INTEGER NOT NULL DEFAULT 0"),
                 ("registry_succeeded_lookups", "INTEGER NOT NULL DEFAULT 0"),
                 ("registry_failed_lookups", "INTEGER NOT NULL DEFAULT 0"),
             ];
             for (col, def) in adds {
                 if !table_has_column(&tx, "collection_runs", col)? {
-                    tx.execute(&format!("ALTER TABLE collection_runs ADD COLUMN {col} {def}"), [])?;
+                    tx.execute(
+                        &format!("ALTER TABLE collection_runs ADD COLUMN {col} {def}"),
+                        [],
+                    )?;
                 }
             }
             if table_has_column(&tx, "collection_runs", "incomplete_ranges")? {
@@ -936,7 +962,8 @@ fn classify_outcome(
     if has_liquidation {
         return OutcomeClassification::LiquidationEventsObserved;
     }
-    let nonzero: Vec<(&Address, &I256)> = token_deltas.iter().filter(|(_, v)| !v.is_zero()).collect();
+    let nonzero: Vec<(&Address, &I256)> =
+        token_deltas.iter().filter(|(_, v)| !v.is_zero()).collect();
     if nonzero.len() == 1 && *nonzero[0].1 > I256::ZERO {
         return OutcomeClassification::PositiveSingleTokenDeltaOnly;
     }
@@ -1037,7 +1064,10 @@ async fn main() -> Result<()> {
     let url = rpc_url.parse().context("Invalid RPC URL")?;
     let provider = ProviderBuilder::new().on_http(url);
 
-    let head = provider.get_block_number().await.context("Failed to fetch head block")?;
+    let head = provider
+        .get_block_number()
+        .await
+        .context("Failed to fetch head block")?;
     let to_block = parse_arg_u64(&args, "--to-block").unwrap_or(head);
     let from_block = parse_arg_u64(&args, "--from-block")
         .unwrap_or_else(|| to_block.saturating_sub(blocks_window.saturating_sub(1)));
@@ -1064,10 +1094,14 @@ async fn main() -> Result<()> {
 
     let mut registry_state = RegistryDiscoveryState::default();
     let swap_scope_label = if use_registry_scope {
-        let v2_factory = IUniswapV2Factory::new(Address::from_str(BASE_UNISWAP_V2_FACTORY)?, &provider);
-        let v3_factory = IUniswapV3Factory::new(Address::from_str(BASE_UNISWAP_V3_FACTORY)?, &provider);
-        let aero_v2_factory = IAerodromeV2Factory::new(Address::from_str(BASE_AERODROME_V2_FACTORY)?, &provider);
-        let aero_cl_factory = IAerodromeCLFactory::new(Address::from_str(BASE_AERODROME_CL_FACTORY)?, &provider);
+        let v2_factory =
+            IUniswapV2Factory::new(Address::from_str(BASE_UNISWAP_V2_FACTORY)?, &provider);
+        let v3_factory =
+            IUniswapV3Factory::new(Address::from_str(BASE_UNISWAP_V3_FACTORY)?, &provider);
+        let aero_v2_factory =
+            IAerodromeV2Factory::new(Address::from_str(BASE_AERODROME_V2_FACTORY)?, &provider);
+        let aero_cl_factory =
+            IAerodromeCLFactory::new(Address::from_str(BASE_AERODROME_CL_FACTORY)?, &provider);
 
         for anchor_s in BASE_REGISTRY_ANCHORS {
             let anchor = Address::from_str(anchor_s)?;
@@ -1076,10 +1110,11 @@ async fn main() -> Result<()> {
                 if anchor == tok {
                     continue;
                 }
-                let v2_res = retry_rpc_call(|| async { v2_factory.getPair(anchor, tok).call().await })
-                    .await
-                    .map(|p| p.pair)
-                    .map_err(|e| e.to_string());
+                let v2_res =
+                    retry_rpc_call(|| async { v2_factory.getPair(anchor, tok).call().await })
+                        .await
+                        .map(|p| p.pair)
+                        .map_err(|e| e.to_string());
                 registry_state.record_result("Uniswap V2", anchor, tok, "none", v2_res);
 
                 for stable in [false, true] {
@@ -1099,7 +1134,8 @@ async fn main() -> Result<()> {
                 }
 
                 for fee in [100_u32, 500_u32, 3000_u32, 10000_u32] {
-                    let fee_u24: alloy::primitives::Uint<24, 1> = alloy::primitives::Uint::from(fee);
+                    let fee_u24: alloy::primitives::Uint<24, 1> =
+                        alloy::primitives::Uint::from(fee);
                     let v3_res = retry_rpc_call(|| async {
                         v3_factory.getPool(anchor, tok, fee_u24).call().await
                     })
@@ -1116,7 +1152,8 @@ async fn main() -> Result<()> {
                 }
 
                 for ts in [1_i32, 50_i32, 100_i32, 200_i32, 2000_i32] {
-                    let ts_i24: alloy::primitives::Signed<24, 1> = ts.try_into().expect("valid int24");
+                    let ts_i24: alloy::primitives::Signed<24, 1> =
+                        ts.try_into().expect("valid int24");
                     let aero_cl_res = retry_rpc_call(|| async {
                         aero_cl_factory.getPool(anchor, tok, ts_i24).call().await
                     })
@@ -1133,7 +1170,10 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        format!("VALIDATED_POOL_REGISTRY:{}_POOLS", registry_state.pools.len())
+        format!(
+            "VALIDATED_POOL_REGISTRY:{}_POOLS",
+            registry_state.pools.len()
+        )
     } else {
         "ALL_POOLS_UNCONSTRAINED".to_string()
     };
@@ -1189,7 +1229,13 @@ async fn main() -> Result<()> {
             )?;
             let rows = stmt.query_map(
                 params![from_block as i64, to_block as i64, &swap_scope_label],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                    ))
+                },
             )?;
             for r in rows.flatten() {
                 completed_chunks.insert(r);
@@ -1214,7 +1260,9 @@ async fn main() -> Result<()> {
             let mut stmt = conn.prepare(
                 "SELECT tx_hash FROM mev_transactions WHERE block_number >= ?1 AND block_number <= ?2",
             )?;
-            let rows = stmt.query_map(params![from_block as i64, to_block as i64], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![from_block as i64, to_block as i64], |r| {
+                r.get::<_, String>(0)
+            })?;
             for h_str in rows.flatten() {
                 if let Ok(h) = B256::from_str(&h_str) {
                     already_saved_txs.insert(h);
@@ -1417,12 +1465,14 @@ async fn main() -> Result<()> {
             resumed_skipped += 1;
             continue;
         }
-        let Ok(Some(receipt)) = retry_rpc_call(|| provider.get_transaction_receipt(tx_hash)).await else {
+        let Ok(Some(receipt)) = retry_rpc_call(|| provider.get_transaction_receipt(tx_hash)).await
+        else {
             failed_receipt_lookups += 1;
             skipped_txs += 1;
             continue;
         };
-        let Ok(Some(tx_obj)) = retry_rpc_call(|| provider.get_transaction_by_hash(tx_hash)).await else {
+        let Ok(Some(tx_obj)) = retry_rpc_call(|| provider.get_transaction_by_hash(tx_hash)).await
+        else {
             failed_receipt_lookups += 1;
             skipped_txs += 1;
             continue;
@@ -1467,7 +1517,8 @@ async fn main() -> Result<()> {
         // Check actual OP-Stack receipt `l1Fee` field via raw JSON-RPC receipt first.
         // Only call GasPriceOracle.getL1Fee() when receipt `l1Fee` is unavailable.
         let actual_l1_fee_opt = match retry_rpc_call(|| {
-            provider.raw_request::<_, serde_json::Value>("eth_getTransactionReceipt".into(), (tx_hash,))
+            provider
+                .raw_request::<_, serde_json::Value>("eth_getTransactionReceipt".into(), (tx_hash,))
         })
         .await
         {
@@ -1518,7 +1569,10 @@ async fn main() -> Result<()> {
         if success {
             if let Some(prio_wei) = fee_metrics.priority_fee_wei {
                 let prio_gwei = (prio_wei as f64) / 1e9_f64;
-                fee_stats_by_cat.entry(category.clone()).or_default().record(prio_gwei);
+                fee_stats_by_cat
+                    .entry(category.clone())
+                    .or_default()
+                    .record(prio_gwei);
                 fee_stats_combined.record(prio_gwei);
             }
         }
@@ -1584,7 +1638,9 @@ async fn main() -> Result<()> {
             .join(";");
 
         let classification = classify_outcome(success, &deltas, liquidations > 0);
-        *classification_counts.entry(classification.as_str()).or_insert(0) += 1;
+        *classification_counts
+            .entry(classification.as_str())
+            .or_insert(0) += 1;
 
         let events_str = format!(
             "V2Swap:{v2_swaps},V3Swap:{v3_swaps},FlashLoan:{flashloans},Liq:{liquidations}"
@@ -1828,7 +1884,9 @@ async fn main() -> Result<()> {
     println!("Completeness Status  : {completeness}");
     println!("Aave Param Status    : {aave_param_completeness} (historical_verified={aave_hist_verified}, lookup_failed_latest={aave_lookup_failed_latest}, confirmed_pruned_latest={aave_pruned_fallback}, unavailable={aave_param_unavailable})");
     if resume_run && resumed_skipped > 0 {
-        println!("Resumed Existing Txs : {resumed_skipped} (already persisted in SQLite from prior run)");
+        println!(
+            "Resumed Existing Txs : {resumed_skipped} (already persisted in SQLite from prior run)"
+        );
     }
     if completeness == "INCOMPLETE" {
         println!("WARNING              : Partial observations only — conclusions suppressed due to RPC/block errors.");
@@ -1843,7 +1901,10 @@ async fn main() -> Result<()> {
     for (cat, stats) in &fee_stats_by_cat {
         println!("{}", stats.summary_line(cat));
     }
-    println!("{}", fee_stats_combined.summary_line("ALL_CANDIDATES_COMBINED"));
+    println!(
+        "{}",
+        fee_stats_combined.summary_line("ALL_CANDIDATES_COMBINED")
+    );
     println!("Outputs written      : {out_db}, {out_csv}");
 
     Ok(())
@@ -1891,7 +1952,8 @@ mod tests {
             ],
             v2_ev.encode_data().into(),
         );
-        let decoded_v2 = IUniswapV2Pair::Swap::decode_raw_log(v2_raw.topics(), &v2_raw.data, true).unwrap();
+        let decoded_v2 =
+            IUniswapV2Pair::Swap::decode_raw_log(v2_raw.topics(), &v2_raw.data, true).unwrap();
         assert_eq!(decoded_v2.amount0In, U256::from(1000_u64));
         assert_eq!(decoded_v2.amount1Out, U256::from(2500_u64));
 
@@ -1912,7 +1974,8 @@ mod tests {
             ],
             v3_ev.encode_data().into(),
         );
-        let decoded_v3 = IUniswapV3Pool::Swap::decode_raw_log(v3_raw.topics(), &v3_raw.data, true).unwrap();
+        let decoded_v3 =
+            IUniswapV3Pool::Swap::decode_raw_log(v3_raw.topics(), &v3_raw.data, true).unwrap();
         assert_eq!(decoded_v3.amount0, I256::try_from(500_i64).unwrap());
         assert_eq!(decoded_v3.amount1, I256::try_from(-1200_i64).unwrap());
     }
@@ -1943,8 +2006,22 @@ mod tests {
         entities.insert(contract);
 
         let mut deltas = HashMap::new();
-        accumulate_transfer_deltas(&mut deltas, &entities, weth, contract, pool, U256::from(100_u64));
-        accumulate_transfer_deltas(&mut deltas, &entities, weth, pool, contract, U256::from(102_u64));
+        accumulate_transfer_deltas(
+            &mut deltas,
+            &entities,
+            weth,
+            contract,
+            pool,
+            U256::from(100_u64),
+        );
+        accumulate_transfer_deltas(
+            &mut deltas,
+            &entities,
+            weth,
+            pool,
+            contract,
+            U256::from(102_u64),
+        );
 
         let label = classify_outcome(true, &deltas, false);
         assert_eq!(label, OutcomeClassification::PositiveSingleTokenDeltaOnly);
@@ -2010,7 +2087,9 @@ mod tests {
         // Run migration and verify all data + new columns + user_version == 2
         {
             let conn = init_db(db.to_str().unwrap()).unwrap();
-            let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            let ver: i32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(ver, CURRENT_SCHEMA_VERSION);
 
             let (cat, outcome, l2_fee): (String, String, String) = conn
@@ -2054,26 +2133,65 @@ mod tests {
 
     #[test]
     fn test_completeness_status_fails_closed_and_category_stats_stay_separate() {
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, false, 0, 0), "COMPLETE");
+        assert_eq!(
+            compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, false, 0, 0),
+            "COMPLETE"
+        );
         // Every completeness input tested independently
-        assert_eq!(compute_completeness_status(&["Swap:1-100".into()], 0, 0, 0, 0, 0, 0, false, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 1, 0, 0, 0, 0, 0, false, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 1, 0, 0, 0, 0, false, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 0, 0, 0, false, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 1, 0, 0, false, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 1, 0, false, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 1, false, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, true, 0, 0), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, true, 1, 1), "INCOMPLETE");
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, true, 1, 0), "COMPLETE");
+        assert_eq!(
+            compute_completeness_status(&["Swap:1-100".into()], 0, 0, 0, 0, 0, 0, false, 0, 0),
+            "INCOMPLETE"
+        );
+        assert_eq!(
+            compute_completeness_status(&[], 1, 0, 0, 0, 0, 0, false, 0, 0),
+            "INCOMPLETE"
+        );
+        assert_eq!(
+            compute_completeness_status(&[], 0, 1, 0, 0, 0, 0, false, 0, 0),
+            "INCOMPLETE"
+        );
+        assert_eq!(
+            compute_completeness_status(&[], 0, 0, 1, 0, 0, 0, false, 0, 0),
+            "INCOMPLETE"
+        );
+        assert_eq!(
+            compute_completeness_status(&[], 0, 0, 0, 1, 0, 0, false, 0, 0),
+            "INCOMPLETE"
+        );
+        assert_eq!(
+            compute_completeness_status(&[], 0, 0, 0, 0, 1, 0, false, 0, 0),
+            "INCOMPLETE"
+        );
+        assert_eq!(
+            compute_completeness_status(&[], 0, 0, 0, 0, 0, 1, false, 0, 0),
+            "INCOMPLETE"
+        );
+        assert_eq!(
+            compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, true, 0, 0),
+            "INCOMPLETE"
+        );
+        assert_eq!(
+            compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, true, 1, 1),
+            "INCOMPLETE"
+        );
+        assert_eq!(
+            compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, true, 1, 0),
+            "COMPLETE"
+        );
 
         // Missing required receipt block/index fields must be rejected
         assert_eq!(extract_required_receipt_coords(None, Some(1)), None);
         assert_eq!(extract_required_receipt_coords(Some(100), None), None);
         assert_eq!(extract_required_receipt_coords(None, None), None);
-        assert_eq!(extract_required_receipt_coords(Some(100), Some(2)), Some((100, 2)));
+        assert_eq!(
+            extract_required_receipt_coords(Some(100), Some(2)),
+            Some((100, 2))
+        );
 
-        assert_eq!(classify_swap_structure(2, 0, 1), "MULTIPLE_SWAP_EVENTS_SAME_POOL");
+        assert_eq!(
+            classify_swap_structure(2, 0, 1),
+            "MULTIPLE_SWAP_EVENTS_SAME_POOL"
+        );
         assert_eq!(classify_swap_structure(1, 1, 2), "MULTIPLE_DISTINCT_POOLS");
 
         let mut multi_swap = CategoryFeeStats::default();
@@ -2160,7 +2278,9 @@ mod tests {
 
         {
             let conn = init_db(db.to_str().unwrap()).unwrap();
-            let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            let ver: i32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(ver, CURRENT_SCHEMA_VERSION);
 
             let (cat, swap_struct, actual_l1, est_l1, method, total_fee): (
@@ -2202,9 +2322,15 @@ mod tests {
         // Repeat migration must be idempotent and preserve exact row counts
         {
             let conn = init_db(db.to_str().unwrap()).unwrap();
-            let run_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM collection_runs", [], |r| r.get(0)).unwrap();
-            let tx_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM mev_transactions", [], |r| r.get(0)).unwrap();
-            let liq_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM aave_liquidations", [], |r| r.get(0)).unwrap();
+            let run_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM collection_runs", [], |r| r.get(0))
+                .unwrap();
+            let tx_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM mev_transactions", [], |r| r.get(0))
+                .unwrap();
+            let liq_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM aave_liquidations", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(run_cnt, 1);
             assert_eq!(tx_cnt, 1);
             assert_eq!(liq_cnt, 1);
@@ -2258,7 +2384,9 @@ mod tests {
         }
 
         let conn = init_db(db.to_str().unwrap()).unwrap();
-        let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(ver, CURRENT_SCHEMA_VERSION);
         assert!(table_has_column(&conn, "collection_runs", "l1_oracle_errors").unwrap());
         assert!(table_has_column(&conn, "collection_runs", "incomplete_fee_txs").unwrap());
@@ -2276,10 +2404,23 @@ mod tests {
         let existing = dir.join("cryp_qa_existing_evidence.csv");
         std::fs::write(&existing, "tx_hash\n").unwrap();
 
-        let err = resolve_csv_output_path(Some(existing.to_str().unwrap()), false, "1700000000", 100, 200);
+        let err = resolve_csv_output_path(
+            Some(existing.to_str().unwrap()),
+            false,
+            "1700000000",
+            100,
+            200,
+        );
         assert!(err.is_err());
 
-        let ok = resolve_csv_output_path(Some(existing.to_str().unwrap()), true, "1700000000", 100, 200).unwrap();
+        let ok = resolve_csv_output_path(
+            Some(existing.to_str().unwrap()),
+            true,
+            "1700000000",
+            100,
+            200,
+        )
+        .unwrap();
         assert_eq!(ok, existing.to_str().unwrap());
 
         let _ = std::fs::remove_file(&existing);
@@ -2322,7 +2463,10 @@ mod tests {
         assert_eq!(r1.estimated_l1_data_fee_wei, None);
         assert!(!r1.l1_oracle_error);
         assert!(!r1.l1_fee_incomplete);
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, false, 0, 0), "COMPLETE");
+        assert_eq!(
+            compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, false, 0, 0),
+            "COMPLETE"
+        );
 
         // 2. Actual fee absent, estimate succeeds -> complete and explicitly labelled estimated
         let r2 = resolve_l1_fee_accounting(None, Some(Ok(9_999)));
@@ -2331,7 +2475,10 @@ mod tests {
         assert_eq!(r2.estimated_l1_data_fee_wei, Some(9_999));
         assert!(!r2.l1_oracle_error);
         assert!(!r2.l1_fee_incomplete);
-        assert_eq!(compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, false, 0, 0), "COMPLETE");
+        assert_eq!(
+            compute_completeness_status(&[], 0, 0, 0, 0, 0, 0, false, 0, 0),
+            "COMPLETE"
+        );
 
         // 3. Both unavailable -> fee evidence is incomplete
         let r3 = resolve_l1_fee_accounting(None, None);
@@ -2339,14 +2486,20 @@ mod tests {
         assert_eq!(r3.l1_for_total, None);
         assert!(!r3.l1_oracle_error);
         assert!(r3.l1_fee_incomplete);
-        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 0, 0, 0, false, 0, 0), "INCOMPLETE");
+        assert_eq!(
+            compute_completeness_status(&[], 0, 0, 1, 0, 0, 0, false, 0, 0),
+            "INCOMPLETE"
+        );
 
         // 4. Actual fee absent, oracle call fails -> oracle error + incomplete fee -> INCOMPLETE
         let r4 = resolve_l1_fee_accounting(None, Some(Err(())));
         assert_eq!(r4.l1_fee_method, "UNAVAILABLE");
         assert!(r4.l1_oracle_error);
         assert!(r4.l1_fee_incomplete);
-        assert_eq!(compute_completeness_status(&[], 0, 0, 1, 1, 0, 0, false, 0, 0), "INCOMPLETE");
+        assert_eq!(
+            compute_completeness_status(&[], 0, 0, 1, 1, 0, 0, false, 0, 0),
+            "INCOMPLETE"
+        );
     }
 
     #[test]
@@ -2367,7 +2520,10 @@ mod tests {
         assert_eq!(h.historical_liquidation_bonus_bps, Some(10500));
         assert_eq!(h.latest_fallback_bonus_bps, None);
         assert_eq!(h.reserve_params_block, Some(71_000_000));
-        assert_eq!(compute_aave_param_completeness(1, 0, 0, 0), "HISTORICALLY_COMPLETE");
+        assert_eq!(
+            compute_aave_param_completeness(1, 0, 0, 0),
+            "HISTORICALLY_COMPLETE"
+        );
 
         // 2. Historical lookup failure (unknown cause) + latest success -> HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE
         let f = resolve_aave_reserve_params(
@@ -2375,7 +2531,10 @@ mod tests {
             Err(HistoricalLookupFailure::UnknownCause),
             Some(Ok(10500)),
         );
-        assert_eq!(f.reserve_params_status, "HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE");
+        assert_eq!(
+            f.reserve_params_status,
+            "HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE"
+        );
         assert_eq!(f.historical_liquidation_bonus_bps, None);
         assert_eq!(f.latest_fallback_bonus_bps, Some(10500));
         assert_eq!(f.reserve_params_block, None);
@@ -2510,7 +2669,9 @@ mod tests {
         // Migrate to v5: pre-v5 PRUNED_LATEST_ONLY must be reclassified neutrally
         {
             let conn = init_db(db.to_str().unwrap()).unwrap();
-            let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            let ver: i32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(ver, CURRENT_SCHEMA_VERSION);
 
             let status: String = conn
@@ -2531,7 +2692,10 @@ mod tests {
                 .unwrap();
             assert_eq!(pruned_cnt, 0);
             assert_eq!(failed_cnt, 2);
-            assert_eq!(param_comp, "PARTIAL_HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE");
+            assert_eq!(
+                param_comp,
+                "PARTIAL_HISTORICAL_LOOKUP_FAILED_LATEST_AVAILABLE"
+            );
 
             // A genuine v5-confirmed PRUNED_LATEST_ONLY row inserted afterward must remain untouched on re-init
             conn.execute(
@@ -2565,10 +2729,16 @@ mod tests {
 
     #[test]
     fn test_retryable_rpc_error_and_checkpoint_tables() {
-        assert!(is_retryable_rpc_error("HTTP error 429: request limit reached"));
-        assert!(is_retryable_rpc_error("You reached Public endpoint rate limit"));
+        assert!(is_retryable_rpc_error(
+            "HTTP error 429: request limit reached"
+        ));
+        assert!(is_retryable_rpc_error(
+            "You reached Public endpoint rate limit"
+        ));
         assert!(is_retryable_rpc_error("request timed out"));
-        assert!(!is_retryable_rpc_error("error code -32701: Please specify an address in your request"));
+        assert!(!is_retryable_rpc_error(
+            "error code -32701: Please specify an address in your request"
+        ));
         assert!(!is_retryable_rpc_error("missing trie node 0x123"));
 
         let dir = std::env::temp_dir();
@@ -2612,7 +2782,13 @@ mod tests {
         clean.record_result("Uniswap V2", usdc, weth, "none", Ok(pool_1)); // duplicate nonzero
         clean.record_result("Aerodrome V2", weth, usdc, "stable=true", Ok(Address::ZERO)); // valid no-pool
         clean.record_result("Uniswap V3", weth, usdc, "fee=500", Ok(Address::ZERO));
-        clean.record_result("Aerodrome Slipstream CL", weth, usdc, "tickSpacing=100", Ok(Address::ZERO));
+        clean.record_result(
+            "Aerodrome Slipstream CL",
+            weth,
+            usdc,
+            "tickSpacing=100",
+            Ok(Address::ZERO),
+        );
 
         assert_eq!(clean.total_attempted(), 5);
         assert_eq!(clean.total_succeeded(), 5);
@@ -2658,7 +2834,9 @@ mod tests {
 
         let conn = init_db(db.to_str().unwrap()).unwrap();
         assert!(table_exists(&conn, "registry_discovery_failures"));
-        assert!(table_has_column(&conn, "collection_runs", "registry_completeness_status").unwrap());
+        assert!(
+            table_has_column(&conn, "collection_runs", "registry_completeness_status").unwrap()
+        );
         assert!(table_has_column(&conn, "collection_runs", "registry_failed_lookups").unwrap());
 
         persist_registry_failures(&conn, "1700000100", 1000, 1499, &failed.failures).unwrap();

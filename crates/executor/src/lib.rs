@@ -57,7 +57,12 @@ pub async fn run_executor(
     if cfg.dry_run || cfg.research_mode {
         while let Some(trade) = rx.recv().await {
             let latest_blk = *latest_block_rx.borrow();
-            if latest_blk > trade.signal.block_number.saturating_add(cfg.max_signal_age_blocks) {
+            if latest_blk
+                > trade
+                    .signal
+                    .block_number
+                    .saturating_add(cfg.max_signal_age_blocks)
+            {
                 warn!(
                     signal_block = trade.signal.block_number,
                     latest_block = latest_blk,
@@ -79,8 +84,7 @@ pub async fn run_executor(
             if trade.gas_price_wei > max_gas_wei {
                 warn!(
                     gas_price_wei = trade.gas_price_wei,
-                    max_gas_wei,
-                    "Gas price exceeds MAX_GAS_GWEI cap; skipping trade"
+                    max_gas_wei, "Gas price exceeds MAX_GAS_GWEI cap; skipping trade"
                 );
                 continue;
             }
@@ -118,13 +122,19 @@ pub async fn run_executor(
         .wallet(wallet)
         .on_http(url);
 
-    let executor_addr = Address::from_str(&cfg.contract_address).context("Invalid CONTRACT_ADDRESS")?;
+    let executor_addr =
+        Address::from_str(&cfg.contract_address).context("Invalid CONTRACT_ADDRESS")?;
     let executor = IFlashArbExecutor::new(executor_addr, &provider);
     let mut cached_nonce: Option<u64> = None;
 
     while let Some(trade) = rx.recv().await {
         let latest_blk = *latest_block_rx.borrow();
-        if latest_blk > trade.signal.block_number.saturating_add(cfg.max_signal_age_blocks) {
+        if latest_blk
+            > trade
+                .signal
+                .block_number
+                .saturating_add(cfg.max_signal_age_blocks)
+        {
             warn!(
                 signal_block = trade.signal.block_number,
                 latest_block = latest_blk,
@@ -148,8 +158,7 @@ pub async fn run_executor(
         if trade.gas_price_wei > max_gas_wei {
             warn!(
                 gas_price_wei = trade.gas_price_wei,
-                max_gas_wei,
-                "Gas price exceeds MAX_GAS_GWEI cap; skipping trade"
+                max_gas_wei, "Gas price exceeds MAX_GAS_GWEI cap; skipping trade"
             );
             continue;
         }
@@ -205,22 +214,30 @@ pub async fn run_executor(
                         let blk = receipt.block_number.unwrap_or(trade.signal.block_number);
                         let gas_used = receipt.gas_used as u128;
                         let eff_price = receipt.effective_gas_price;
-                        let realized_gas_wei = gas_used.saturating_mul(eff_price).saturating_add(trade.l1_data_fee_wei);
+                        let realized_gas_wei = gas_used
+                            .saturating_mul(eff_price)
+                            .saturating_add(trade.l1_data_fee_wei);
 
                         // Parse realized netProfit & feePaid from ArbitrageExecuted event if present.
                         // Note: Solidity's netProfit is already post-fee (assetReceived - amount - feePaid),
                         // so we reconstruct pre-fee output_wei before evaluating canonical profitability
                         // to ensure flash_loan_fee is counted exactly once.
                         let mut final_amount_wei = trade.signal.expected_final_wei;
-                        let mut flash_fee_paid_wei =
-                            (trade.signal.candidate_loan_wei.saturating_mul(cfg.flash_loan_fee_bps)) / 10_000;
+                        let mut flash_fee_paid_wei = (trade
+                            .signal
+                            .candidate_loan_wei
+                            .saturating_mul(cfg.flash_loan_fee_bps))
+                            / 10_000;
                         for log in receipt.inner.logs() {
-                            if let Ok(ev) = IFlashArbExecutorEvents::ArbitrageExecuted::decode_log(&log.inner, true) {
-                                let post_fee_profit_wei: u128 = ev
-                                    .netProfit
-                                    .try_into()
-                                    .unwrap_or(final_amount_wei.saturating_sub(trade.signal.candidate_loan_wei));
-                                flash_fee_paid_wei = ev.feePaid.try_into().unwrap_or(flash_fee_paid_wei);
+                            if let Ok(ev) = IFlashArbExecutorEvents::ArbitrageExecuted::decode_log(
+                                &log.inner, true,
+                            ) {
+                                let post_fee_profit_wei: u128 = ev.netProfit.try_into().unwrap_or(
+                                    final_amount_wei
+                                        .saturating_sub(trade.signal.candidate_loan_wei),
+                                );
+                                flash_fee_paid_wei =
+                                    ev.feePaid.try_into().unwrap_or(flash_fee_paid_wei);
                                 final_amount_wei = reconstruct_pre_fee_output_wei(
                                     trade.signal.candidate_loan_wei,
                                     post_fee_profit_wei,

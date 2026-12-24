@@ -1,17 +1,19 @@
 use alloy::eips::BlockId;
-use alloy::primitives::{Address, Bytes};
+use alloy::primitives::{Address, Bytes, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::rpc::types::Filter;
+use alloy::sol;
 use anyhow::{bail, Context, Result};
 use shared::config::redact_url_credentials;
 use shared::historical_replay::{
-    replay_historical_dataset, HistoricalReplayDataset, InitialPoolSnapshot, RecordedBlockData,
-    RecordedPairQuote, ReplayCostAssumptions, ReplayRouteSpec,
+    replay_historical_dataset, FinancingConfig, FinancingFeeEvidence, HistoricalReplayDataset,
+    InitialPoolSnapshot, QuoteProvenanceSource, RecordedBlockData, RecordedPairQuote,
+    ReplayCostAssumptions, ReplayRouteSpec,
 };
 use shared::opportunity_verifier::{quote_leg_at_block, VerificationPolicy, VerifiedSwapLeg};
 use shared::pool_state::{
-    decode_pool_log, fetch_pool_state_at_block, IAerodromeCLPoolState, IUniswapV3PoolState,
-    PoolId, PoolLogEvent, PoolProtocol,
+    decode_pool_log, fetch_pool_state_at_block, IAerodromeCLPoolState, IUniswapV3PoolState, PoolId,
+    PoolLogEvent, PoolProtocol,
 };
 use shared::tx_cost::{CostSource, IGasPriceOracleCost, BASE_GAS_PRICE_ORACLE_ADDRESS};
 use std::collections::HashMap;
@@ -20,6 +22,7 @@ use tracing::info;
 
 const BASE_CHAIN_ID: u64 = 8453;
 const DEFAULT_RPC_URL: &str = "https://base-rpc.publicnode.com";
+const BALANCER_V2_VAULT: &str = "0xBA12222222228d8Ba445958a75a0704d566BF2C8";
 const WETH_BASE: &str = "0x4200000000000000000000000000000000000006";
 const USDC_BASE: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const UNI_V3_POOL_WETH_USDC: &str = "0xd0b53d9277642d899df5c87a3966a349a798f224";
@@ -28,6 +31,18 @@ const UNI_V3_FACTORY: &str = "0x33128a8fc17869897dce68ed026d694621f6fdfd";
 const AERO_CL_POOL_WETH_USDC: &str = "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59";
 const AERO_CL_QUOTER: &str = "0x254cF9E1E6e233aa1AC962CB9B05b2cfeAaE15b0";
 const AERO_CL_FACTORY: &str = "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a";
+
+sol! {
+    #[sol(rpc)]
+    interface IBalancerVaultFeeCheck {
+        function getProtocolFeesCollector() external view returns (address);
+    }
+
+    #[sol(rpc)]
+    interface IProtocolFeesCollectorCheck {
+        function getFlashLoanFeePercentage() external view returns (uint256);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliArgs {
@@ -68,11 +83,21 @@ where
             }
             "--from-block" => {
                 i += 1;
-                from_block = Some(items.get(i).context("--from-block requires a value")?.parse()?);
+                from_block = Some(
+                    items
+                        .get(i)
+                        .context("--from-block requires a value")?
+                        .parse()?,
+                );
             }
             "--to-block" => {
                 i += 1;
-                to_block = Some(items.get(i).context("--to-block requires a value")?.parse()?);
+                to_block = Some(
+                    items
+                        .get(i)
+                        .context("--to-block requires a value")?
+                        .parse()?,
+                );
             }
             "--blocks" => {
                 i += 1;
@@ -80,19 +105,33 @@ where
             }
             "--pace-ms" => {
                 i += 1;
-                pace_ms = items.get(i).context("--pace-ms requires a value")?.parse()?;
+                pace_ms = items
+                    .get(i)
+                    .context("--pace-ms requires a value")?
+                    .parse()?;
             }
             "--loan-wei" => {
                 i += 1;
-                loan_wei = items.get(i).context("--loan-wei requires a value")?.parse()?;
+                loan_wei = items
+                    .get(i)
+                    .context("--loan-wei requires a value")?
+                    .parse()?;
             }
             "--dataset" | "--out" => {
                 i += 1;
-                dataset_path = items.get(i).context("--dataset/--out requires a path")?.clone();
+                dataset_path = items
+                    .get(i)
+                    .context("--dataset/--out requires a path")?
+                    .clone();
             }
             "--report-out" => {
                 i += 1;
-                report_out = Some(items.get(i).context("--report-out requires a path")?.clone());
+                report_out = Some(
+                    items
+                        .get(i)
+                        .context("--report-out requires a path")?
+                        .clone(),
+                );
             }
             other => bail!("Unknown argument '{other}'"),
         }
@@ -112,7 +151,7 @@ where
     })
 }
 
-fn default_routes() -> Result<Vec<ReplayRouteSpec>> {
+fn default_routes(financing: FinancingConfig) -> Result<Vec<ReplayRouteSpec>> {
     let weth = Address::from_str(WETH_BASE)?;
     let usdc = Address::from_str(USDC_BASE)?;
     let v3_leg = VerifiedSwapLeg {
@@ -138,7 +177,7 @@ fn default_routes() -> Result<Vec<ReplayRouteSpec>> {
             intermediate_token: usdc,
             leg1: v3_leg.clone(),
             leg2: aero_leg.clone(),
-            flash_loan_fee_bps: 0,
+            financing: financing.clone(),
         },
         ReplayRouteSpec {
             symbol: "WETH/USDC (AeroCL->V3)".to_string(),
@@ -146,12 +185,78 @@ fn default_routes() -> Result<Vec<ReplayRouteSpec>> {
             intermediate_token: usdc,
             leg1: aero_leg,
             leg2: v3_leg,
-            flash_loan_fee_bps: 0,
+            financing,
         },
     ])
 }
 
-async fn record_dataset(cli: &CliArgs, routes: &[ReplayRouteSpec]) -> Result<HistoricalReplayDataset> {
+async fn resolve_balancer_financing_at_block<P, T>(
+    provider: &P,
+    block_number: u64,
+    valid_to_block: Option<u64>,
+) -> FinancingConfig
+where
+    P: Provider<T>,
+    T: alloy::transports::Transport + Clone,
+{
+    let block_id = BlockId::number(block_number);
+    let vault_addr = Address::from_str(BALANCER_V2_VAULT).expect("valid vault");
+    let vault = IBalancerVaultFeeCheck::new(vault_addr, provider);
+    let collector_addr = match vault
+        .getProtocolFeesCollector()
+        .block(block_id)
+        .call()
+        .await
+    {
+        Ok(res) => res._0,
+        Err(e) => {
+            return FinancingConfig {
+                lender: "BalancerV2".to_string(),
+                valid_from_block: Some(block_number),
+                valid_to_block,
+                fee_evidence: FinancingFeeEvidence::Unknown {
+                    reason: format!("getProtocolFeesCollector failed: {e}"),
+                },
+            };
+        }
+    };
+    let collector = IProtocolFeesCollectorCheck::new(collector_addr, provider);
+    match collector
+        .getFlashLoanFeePercentage()
+        .block(block_id)
+        .call()
+        .await
+    {
+        Ok(res) => {
+            // 1 bps = 1e14 in 1e18 fixed point; round up conservatively if fractional bps
+            let wad = res._0;
+            let unit = U256::from(100_000_000_000_000_u128);
+            let bps_u256 = (wad + unit - U256::from(1)) / unit;
+            let fee_bps = u128::try_from(bps_u256).unwrap_or(u128::MAX);
+            FinancingConfig {
+                lender: "BalancerV2".to_string(),
+                valid_from_block: Some(block_number),
+                valid_to_block,
+                fee_evidence: FinancingFeeEvidence::VerifiedOnChain {
+                    fee_bps,
+                    verified_at_block: block_number,
+                    source: "BalancerV2 ProtocolFeesCollector.getFlashLoanFeePercentage()"
+                        .to_string(),
+                },
+            }
+        }
+        Err(e) => FinancingConfig {
+            lender: "BalancerV2".to_string(),
+            valid_from_block: Some(block_number),
+            valid_to_block,
+            fee_evidence: FinancingFeeEvidence::Unknown {
+                reason: format!("getFlashLoanFeePercentage failed: {e}"),
+            },
+        },
+    }
+}
+
+async fn record_dataset(cli: &CliArgs) -> Result<HistoricalReplayDataset> {
     let url = cli.rpc_url.parse().context("Invalid --rpc-url")?;
     let provider = ProviderBuilder::new().on_http(url);
     let chain_id = provider.get_chain_id().await?;
@@ -161,7 +266,9 @@ async fn record_dataset(cli: &CliArgs, routes: &[ReplayRouteSpec]) -> Result<His
 
     let latest = provider.get_block_number().await?;
     let to_block = cli.to_block.unwrap_or(latest);
-    let from_block = cli.from_block.unwrap_or_else(|| to_block.saturating_sub(cli.blocks));
+    let from_block = cli
+        .from_block
+        .unwrap_or_else(|| to_block.saturating_sub(cli.blocks));
     if from_block >= to_block {
         bail!("from_block ({from_block}) must be < to_block ({to_block})");
     }
@@ -172,6 +279,10 @@ async fn record_dataset(cli: &CliArgs, routes: &[ReplayRouteSpec]) -> Result<His
         to_block,
         "Recording read-only historical replay dataset"
     );
+
+    let financing =
+        resolve_balancer_financing_at_block(&provider, from_block, Some(to_block)).await;
+    let routes = default_routes(financing.clone())?;
 
     let base_blk = provider
         .get_block_by_number(from_block.into(), false.into())
@@ -203,7 +314,15 @@ async fn record_dataset(cli: &CliArgs, routes: &[ReplayRouteSpec]) -> Result<His
         None,
         None,
         None,
-        Some(aero_c.tickSpacing().block(base_bid).call().await?._0.as_i32()),
+        Some(
+            aero_c
+                .tickSpacing()
+                .block(base_bid)
+                .call()
+                .await?
+                ._0
+                .as_i32(),
+        ),
     )?;
 
     let initial_pools = vec![
@@ -236,7 +355,10 @@ async fn record_dataset(cli: &CliArgs, routes: &[ReplayRouteSpec]) -> Result<His
             .with_context(|| format!("Block {b} not found"))?;
         let bid = BlockId::number(b);
 
-        let filter = Filter::new().address(addrs.clone()).from_block(b).to_block(b);
+        let filter = Filter::new()
+            .address(addrs.clone())
+            .from_block(b)
+            .to_block(b);
         let raw_logs = provider.get_logs(&filter).await?;
         let mut events: Vec<PoolLogEvent> = Vec::new();
         for log in &raw_logs {
@@ -257,7 +379,7 @@ async fn record_dataset(cli: &CliArgs, routes: &[ReplayRouteSpec]) -> Result<His
         )?;
 
         let mut recorded_quotes = Vec::new();
-        for route in routes {
+        for route in &routes {
             let l1_out = quote_leg_at_block(
                 &provider,
                 &route.leg1,
@@ -277,18 +399,28 @@ async fn record_dataset(cli: &CliArgs, routes: &[ReplayRouteSpec]) -> Result<His
             )
             .await?;
             recorded_quotes.push(RecordedPairQuote {
+                chain_id: BASE_CHAIN_ID,
+                block_number: b,
+                block_hash: blk.header.hash,
                 pool: route.leg1.pool,
+                protocol: route.leg1.protocol,
                 token_in: route.borrow_token,
                 token_out: route.intermediate_token,
                 amount_in_wei: cli.loan_wei,
                 amount_out_wei: l1_out,
+                source: QuoteProvenanceSource::ExactBlockRpcQuoter,
             });
             recorded_quotes.push(RecordedPairQuote {
+                chain_id: BASE_CHAIN_ID,
+                block_number: b,
+                block_hash: blk.header.hash,
                 pool: route.leg2.pool,
+                protocol: route.leg2.protocol,
                 token_in: route.intermediate_token,
                 token_out: route.borrow_token,
                 amount_in_wei: l1_out,
                 amount_out_wei: l2_out,
+                source: QuoteProvenanceSource::ExactBlockRpcQuoter,
             });
         }
 
@@ -308,6 +440,7 @@ async fn record_dataset(cli: &CliArgs, routes: &[ReplayRouteSpec]) -> Result<His
         chain_id: BASE_CHAIN_ID,
         baseline_block: from_block,
         baseline_block_hash: base_blk.header.hash,
+        financing,
         initial_pools,
         blocks,
     })
@@ -324,10 +457,9 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = parse_cli_args(std::env::args())?;
-    let routes = default_routes()?;
 
     if cli.record {
-        let dataset = record_dataset(&cli, &routes).await?;
+        let dataset = record_dataset(&cli).await?;
         let json = serde_json::to_string_pretty(&dataset)?;
         std::fs::write(&cli.dataset_path, json)?;
         info!(path = %cli.dataset_path, blocks = dataset.blocks.len(), "Saved recorded replay dataset");
@@ -337,6 +469,7 @@ async fn main() -> Result<()> {
     let raw = std::fs::read_to_string(&cli.dataset_path)
         .with_context(|| format!("Failed to read dataset '{}'", cli.dataset_path))?;
     let dataset: HistoricalReplayDataset = serde_json::from_str(&raw)?;
+    let routes = default_routes(dataset.financing.clone())?;
 
     let policy = VerificationPolicy {
         max_signal_age_blocks: 2,
@@ -347,6 +480,9 @@ async fn main() -> Result<()> {
     let cost_assumptions = ReplayCostAssumptions {
         assumed_gas_units: 320_000,
         assumed_priority_fee_wei: 10_000_000,
+        l1_calldata_scenario_note:
+            "Synthetic 452-byte 0xaa calldata L1 oracle estimate; excludes RLP envelope and actual execution calldata"
+                .to_string(),
     };
 
     let report = replay_historical_dataset(

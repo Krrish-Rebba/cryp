@@ -75,7 +75,9 @@ pub async fn discover_active_pairs(cfg: &SystemConfig) -> Result<Vec<WatchedPair
             token,
             router_a,
             router_b,
-            cfg.uniswap_v3_quoter.as_deref().and_then(|s| Address::from_str(s).ok()),
+            cfg.uniswap_v3_quoter
+                .as_deref()
+                .and_then(|s| Address::from_str(s).ok()),
             format!("CFG_{idx}"),
         )
         .await
@@ -104,12 +106,19 @@ pub async fn discover_active_pairs(cfg: &SystemConfig) -> Result<Vec<WatchedPair
                 if active.len() >= MAX_WATCHLIST_PAIRS {
                     break;
                 }
-                let Ok(pair_res) = scan_factory.allPairs(alloy::primitives::U256::from(idx)).call().await else {
+                let Ok(pair_res) = scan_factory
+                    .allPairs(alloy::primitives::U256::from(idx))
+                    .call()
+                    .await
+                else {
                     continue;
                 };
                 let pair_addr = pair_res.pair;
                 let pair_contract = IUniswapV2Pair::new(pair_addr, &provider);
-                let (Ok(t0), Ok(t1)) = (pair_contract.token0().call().await, pair_contract.token1().call().await) else {
+                let (Ok(t0), Ok(t1)) = (
+                    pair_contract.token0().call().await,
+                    pair_contract.token1().call().await,
+                ) else {
                     continue;
                 };
 
@@ -133,7 +142,9 @@ pub async fn discover_active_pairs(cfg: &SystemConfig) -> Result<Vec<WatchedPair
                     other,
                     router_a,
                     router_b,
-                    cfg.uniswap_v3_quoter.as_deref().and_then(|s| Address::from_str(s).ok()),
+                    cfg.uniswap_v3_quoter
+                        .as_deref()
+                        .and_then(|s| Address::from_str(s).ok()),
                     format!("LT_{idx}"),
                 )
                 .await
@@ -149,10 +160,18 @@ pub async fn discover_active_pairs(cfg: &SystemConfig) -> Result<Vec<WatchedPair
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn validate_cross_dex_pair<P: alloy::providers::Provider<alloy::transports::http::Http<alloy::transports::http::Client>>>(
+async fn validate_cross_dex_pair<
+    P: alloy::providers::Provider<alloy::transports::http::Http<alloy::transports::http::Client>>,
+>(
     provider: &P,
-    factory_a: &IUniswapV2Factory::IUniswapV2FactoryInstance<alloy::transports::http::Http<alloy::transports::http::Client>, &P>,
-    factory_b: &IUniswapV2Factory::IUniswapV2FactoryInstance<alloy::transports::http::Http<alloy::transports::http::Client>, &P>,
+    factory_a: &IUniswapV2Factory::IUniswapV2FactoryInstance<
+        alloy::transports::http::Http<alloy::transports::http::Client>,
+        &P,
+    >,
+    factory_b: &IUniswapV2Factory::IUniswapV2FactoryInstance<
+        alloy::transports::http::Http<alloy::transports::http::Client>,
+        &P,
+    >,
     weth: Address,
     token: Address,
     router_a: Address,
@@ -195,7 +214,9 @@ async fn validate_cross_dex_pair<P: alloy::providers::Provider<alloy::transports
     })
 }
 
-async fn passes_v3_liquidity_check<P: alloy::providers::Provider<alloy::transports::http::Http<alloy::transports::http::Client>>>(
+async fn passes_v3_liquidity_check<
+    P: alloy::providers::Provider<alloy::transports::http::Http<alloy::transports::http::Client>>,
+>(
     provider: &P,
     quoter_addr: Address,
     weth: Address,
@@ -232,7 +253,8 @@ async fn passes_v3_liquidity_check<P: alloy::providers::Provider<alloy::transpor
             .await
         {
             // Liquidity & price-impact check (note: QuoterV2 is arithmetic only; on-chain balanceOf delta guards fee-on-transfer)
-            let min_return = (probe * alloy::primitives::U256::from(95)) / alloy::primitives::U256::from(100);
+            let min_return =
+                (probe * alloy::primitives::U256::from(95)) / alloy::primitives::U256::from(100);
             if sell.amountOut >= min_return {
                 return true;
             }
@@ -241,7 +263,9 @@ async fn passes_v3_liquidity_check<P: alloy::providers::Provider<alloy::transpor
     false
 }
 
-async fn has_min_weth_liquidity<P: alloy::providers::Provider<alloy::transports::http::Http<alloy::transports::http::Client>>>(
+async fn has_min_weth_liquidity<
+    P: alloy::providers::Provider<alloy::transports::http::Http<alloy::transports::http::Client>>,
+>(
     provider: &P,
     pair_addr: Address,
     weth: Address,

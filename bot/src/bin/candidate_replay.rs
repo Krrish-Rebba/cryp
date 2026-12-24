@@ -177,10 +177,17 @@ fn validate_historical_oracle_round(
     block_timestamp: u64,
     usd_inr_rate: f64,
 ) -> Option<HistoricalOracleReading> {
-    if round_id == 0 || answer <= 0 || updated_at == 0 || !usd_inr_rate.is_finite() || usd_inr_rate <= 0.0 {
+    if round_id == 0
+        || answer <= 0
+        || updated_at == 0
+        || !usd_inr_rate.is_finite()
+        || usd_inr_rate <= 0.0
+    {
         return None;
     }
-    if block_timestamp < updated_at || block_timestamp.saturating_sub(updated_at) > ORACLE_MAX_STALENESS_SECS {
+    if block_timestamp < updated_at
+        || block_timestamp.saturating_sub(updated_at) > ORACLE_MAX_STALENESS_SECS
+    {
         return None;
     }
     let scale = 10_f64.powi(decimals as i32);
@@ -223,7 +230,12 @@ fn parse_candidates_from_log(content: &str) -> Vec<ParsedCandidate> {
         if let Some(idx) = line.find("FILTERED_CANDIDATE_JSON=") {
             let json_str = line[idx + "FILTERED_CANDIDATE_JSON=".len()..].trim();
             if let Ok(rec) = serde_json::from_str::<FilteredCandidateRecord>(json_str) {
-                if seen.insert((rec.block_number, rec.symbol.clone(), rec.direction_label.clone(), rec.loan_wei)) {
+                if seen.insert((
+                    rec.block_number,
+                    rec.symbol.clone(),
+                    rec.direction_label.clone(),
+                    rec.loan_wei,
+                )) {
                     out.push(ParsedCandidate {
                         block_number: rec.block_number,
                         symbol: rec.symbol,
@@ -252,7 +264,8 @@ fn parse_candidates_from_log(content: &str) -> Vec<ParsedCandidate> {
         let chunk = &content[abs_start..abs_start + end_rel];
         cursor = abs_start + end_rel + 1;
 
-        let Some(block_number) = extract_field(chunk, "block_number").and_then(|s| s.parse().ok()) else {
+        let Some(block_number) = extract_field(chunk, "block_number").and_then(|s| s.parse().ok())
+        else {
             continue;
         };
         let Some(symbol) = extract_field(chunk, "symbol").map(|s| s.to_string()) else {
@@ -273,7 +286,12 @@ fn parse_candidates_from_log(content: &str) -> Vec<ParsedCandidate> {
             continue;
         };
 
-        if seen.insert((block_number, symbol.clone(), direction_label.clone(), loan_wei)) {
+        if seen.insert((
+            block_number,
+            symbol.clone(),
+            direction_label.clone(),
+            loan_wei,
+        )) {
             out.push(ParsedCandidate {
                 block_number,
                 symbol,
@@ -326,7 +344,10 @@ fn build_replay_row(
     let (l2_gas_units, l2_gas_provenance) = if let Some(obs) = observed_gas_units {
         (Some(obs), InputProvenance::HistoricallyObserved)
     } else {
-        (Some(REPLAY_ESTIMATED_L2_GAS_UNITS), InputProvenance::Estimated)
+        (
+            Some(REPLAY_ESTIMATED_L2_GAS_UNITS),
+            InputProvenance::Estimated,
+        )
     };
     let l1_fee_provenance = if l1_fee_wei.is_some() && calldata_len.is_some() {
         InputProvenance::HistoricallyReconstructed
@@ -356,7 +377,8 @@ fn build_replay_row(
     };
 
     let eth_inr_opt = oracle.map(|o| o.eth_inr_rate);
-    let effective_gas_price = base_fee_wei.map(|bf| bf.saturating_add(observed_priority_fee_wei.unwrap_or(0)));
+    let effective_gas_price =
+        base_fee_wei.map(|bf| bf.saturating_add(observed_priority_fee_wei.unwrap_or(0)));
     let l2_gas_wei = match (l2_gas_units, effective_gas_price) {
         (Some(units), Some(gp)) => Some(units.saturating_mul(gp)),
         _ => None,
@@ -416,7 +438,11 @@ fn build_replay_row(
         } else {
             ReplayCompleteness::Estimated
         };
-        (Some(eval.tax_liability_inr), Some(eval.true_net_profit_inr), status)
+        (
+            Some(eval.tax_liability_inr),
+            Some(eval.true_net_profit_inr),
+            status,
+        )
     } else {
         (None, None, ReplayCompleteness::Incomplete)
     };
@@ -464,8 +490,8 @@ async fn main() -> Result<()> {
         .map(|w| w[1].clone())
         .context("Usage: candidate_replay --log <shadow_log_path>")?;
 
-    let raw_bytes = fs::read(&log_path)
-        .with_context(|| format!("Failed to read log file: {log_path}"))?;
+    let raw_bytes =
+        fs::read(&log_path).with_context(|| format!("Failed to read log file: {log_path}"))?;
     let content = if raw_bytes.starts_with(&[0xFF, 0xFE]) {
         let u16s: Vec<u16> = raw_bytes[2..]
             .chunks_exact(2)
@@ -477,7 +503,11 @@ async fn main() -> Result<()> {
     };
 
     let candidates = parse_candidates_from_log(&content);
-    println!("Parsed {} unique candidates from {}", candidates.len(), log_path);
+    println!(
+        "Parsed {} unique candidates from {}",
+        candidates.len(),
+        log_path
+    );
     if candidates.is_empty() {
         return Ok(());
     }
@@ -485,7 +515,8 @@ async fn main() -> Result<()> {
     let cfg = SystemConfig::from_env()?;
     let url = cfg.rpc_url.parse().context("Invalid RPC_URL")?;
     let provider = ProviderBuilder::new().on_http(url);
-    let oracle_addr = Address::from_str(&cfg.gas_price_oracle).context("Invalid GAS_PRICE_ORACLE")?;
+    let oracle_addr =
+        Address::from_str(&cfg.gas_price_oracle).context("Invalid GAS_PRICE_ORACLE")?;
     let gas_oracle = IGasPriceOracle::new(oracle_addr, &provider);
     let vault_addr = Address::from_str(&cfg.balancer_vault).context("Invalid BALANCER_VAULT")?;
     let vault = IBalancerVaultFee::new(vault_addr, &provider);
@@ -502,10 +533,16 @@ async fn main() -> Result<()> {
         let bid = BlockId::number(cand.block_number);
 
         let (base_fee_wei, block_ts) = match provider
-            .get_block_by_number(BlockNumberOrTag::Number(cand.block_number), BlockTransactionsKind::Hashes)
+            .get_block_by_number(
+                BlockNumberOrTag::Number(cand.block_number),
+                BlockTransactionsKind::Hashes,
+            )
             .await
         {
-            Ok(Some(blk)) => (blk.header.base_fee_per_gas.map(|v| v as u128), Some(blk.header.timestamp)),
+            Ok(Some(blk)) => (
+                blk.header.base_fee_per_gas.map(|v| v as u128),
+                Some(blk.header.timestamp),
+            ),
             _ => (None, None),
         };
 
@@ -548,9 +585,13 @@ async fn main() -> Result<()> {
 
         // Reconstruct exact simulator calldata (including deterministic _minOnChainProfit)
         let calldata_opt = match (hist_oracle.as_ref(), hist_flash_fee_pct) {
-            (Some(ora), Some(fee_pct)) => {
-                reconstruct_arbitrage_calldata(cand, fee_pct, cfg.min_net_profit_inr, ora.eth_inr_rate).ok()
-            }
+            (Some(ora), Some(fee_pct)) => reconstruct_arbitrage_calldata(
+                cand,
+                fee_pct,
+                cfg.min_net_profit_inr,
+                ora.eth_inr_rate,
+            )
+            .ok(),
             _ => None,
         };
 
@@ -565,7 +606,9 @@ async fn main() -> Result<()> {
         let row = build_replay_row(
             cand,
             calldata_opt.as_ref().map(|b| b.len()),
-            calldata_opt.as_ref().map(|b| b.iter().filter(|&&x| x != 0).count()),
+            calldata_opt
+                .as_ref()
+                .map(|b| b.iter().filter(|&&x| x != 0).count()),
             base_fee_wei,
             None, // unbroadcast candidate -> priority fee Unknown
             None, // unbroadcast candidate -> L2 gas Estimated (350k)
@@ -685,12 +728,14 @@ mod tests {
         let with_route = sample_cand(true);
         let eth_inr = 127_500.0;
         let min_net_inr = 1.0;
-        let cd = reconstruct_arbitrage_calldata(&with_route, U256::ZERO, min_net_inr, eth_inr).unwrap();
+        let cd =
+            reconstruct_arbitrage_calldata(&with_route, U256::ZERO, min_net_inr, eth_inr).unwrap();
 
         // Build identical calldata using the production transaction builder pattern
         let provider = ProviderBuilder::new().on_http("http://127.0.0.1:8545".parse().unwrap());
         let executor = IFlashArbExecutor::new(Address::repeat_byte(0xAA), &provider);
-        let min_profit = compute_min_onchain_profit(with_route.loan_wei, 0, min_net_inr, eth_inr).unwrap();
+        let min_profit =
+            compute_min_onchain_profit(with_route.loan_wei, 0, min_net_inr, eth_inr).unwrap();
         let prod_call = executor.executeArbitrageMulti(
             with_route.base_token.unwrap(),
             U256::from(with_route.loan_wei),
@@ -701,25 +746,47 @@ mod tests {
         );
         let prod_bytes = prod_call.calldata();
 
-        assert_eq!(cd.as_ref(), prod_bytes.as_ref(), "Replay calldata must match production builder byte-for-byte");
+        assert_eq!(
+            cd.as_ref(),
+            prod_bytes.as_ref(),
+            "Replay calldata must match production builder byte-for-byte"
+        );
         assert_eq!(cd.len(), 452);
-        assert_eq!(&cd[..4], &IFlashArbExecutor::executeArbitrageMultiCall::SELECTOR);
+        assert_eq!(
+            &cd[..4],
+            &IFlashArbExecutor::executeArbitrageMultiCall::SELECTOR
+        );
         let nonzero = cd.iter().filter(|&&b| b != 0).count();
-        assert!(nonzero > 60, "expected realistic nonzero-byte distribution, got {nonzero}");
+        assert!(
+            nonzero > 60,
+            "expected realistic nonzero-byte distribution, got {nonzero}"
+        );
 
         // Out-of-range int24 must fail explicitly instead of coercing to 0
         let mut invalid_i24 = with_route.clone();
         invalid_i24.leg1.as_mut().unwrap().fee_or_tick_spacing = 8_388_608;
-        assert!(reconstruct_arbitrage_calldata(&invalid_i24, U256::ZERO, min_net_inr, eth_inr).is_err());
+        assert!(
+            reconstruct_arbitrage_calldata(&invalid_i24, U256::ZERO, min_net_inr, eth_inr).is_err()
+        );
 
         let without_route = sample_cand(false);
-        assert!(reconstruct_arbitrage_calldata(&without_route, U256::ZERO, min_net_inr, eth_inr).is_err());
+        assert!(
+            reconstruct_arbitrage_calldata(&without_route, U256::ZERO, min_net_inr, eth_inr)
+                .is_err()
+        );
     }
 
     #[test]
     fn test_historical_oracle_round_selection_and_staleness() {
         // Fresh round -> valid rate, with explicit ETH/USD vs configured USD/INR separation
-        let ok = validate_historical_oracle_round(100, 1500_00_000_000, 8, 1_700_000_000, 1_700_000_500, 85.0);
+        let ok = validate_historical_oracle_round(
+            100,
+            1500_00_000_000,
+            8,
+            1_700_000_000,
+            1_700_000_500,
+            85.0,
+        );
         assert!(ok.is_some());
         let ok_r = ok.unwrap();
         assert!((ok_r.eth_usd - 1500.0).abs() < 1e-6);
@@ -728,12 +795,30 @@ mod tests {
         assert_eq!(ok_r.block_timestamp, 1_700_000_500);
 
         // Stale round (> 3600s) -> rejected
-        let stale = validate_historical_oracle_round(100, 1500_00_000_000, 8, 1_700_000_000, 1_700_004_000, 85.0);
+        let stale = validate_historical_oracle_round(
+            100,
+            1500_00_000_000,
+            8,
+            1_700_000_000,
+            1_700_004_000,
+            85.0,
+        );
         assert!(stale.is_none());
 
         // Zero/negative answer or round_id == 0 -> rejected
-        assert!(validate_historical_oracle_round(0, 1500_00_000_000, 8, 1_700_000_000, 1_700_000_100, 85.0).is_none());
-        assert!(validate_historical_oracle_round(100, 0, 8, 1_700_000_000, 1_700_000_100, 85.0).is_none());
+        assert!(validate_historical_oracle_round(
+            0,
+            1500_00_000_000,
+            8,
+            1_700_000_000,
+            1_700_000_100,
+            85.0
+        )
+        .is_none());
+        assert!(
+            validate_historical_oracle_round(100, 0, 8, 1_700_000_000, 1_700_000_100, 85.0)
+                .is_none()
+        );
     }
 
     #[test]
@@ -749,7 +834,8 @@ mod tests {
             usd_inr_configured: 85.0,
             eth_inr_rate: 127_500.0,
         };
-        let cd = reconstruct_arbitrage_calldata(&cand, U256::ZERO, 1.0, oracle.eth_inr_rate).unwrap();
+        let cd =
+            reconstruct_arbitrage_calldata(&cand, U256::ZERO, 1.0, oracle.eth_inr_rate).unwrap();
         let cd_len = cd.len();
         let cd_nz = cd.iter().filter(|&&b| b != 0).count();
 
@@ -769,10 +855,21 @@ mod tests {
         assert_eq!(est.completeness, ReplayCompleteness::Estimated);
         assert_eq!(est.l2_gas_provenance, InputProvenance::Estimated);
         assert_eq!(est.priority_fee_provenance, InputProvenance::Unknown);
-        assert_eq!(est.eth_usd_provenance, InputProvenance::HistoricallyObserved);
-        assert_eq!(est.usd_inr_provenance, InputProvenance::ConfiguredAssumption);
-        assert_eq!(est.inr_conversion_provenance, InputProvenance::PartiallyHistorical);
-        assert!(est.estimate_notes.contains(&"priority_fee=unknown_omitted_0_optimistic"));
+        assert_eq!(
+            est.eth_usd_provenance,
+            InputProvenance::HistoricallyObserved
+        );
+        assert_eq!(
+            est.usd_inr_provenance,
+            InputProvenance::ConfiguredAssumption
+        );
+        assert_eq!(
+            est.inr_conversion_provenance,
+            InputProvenance::PartiallyHistorical
+        );
+        assert!(est
+            .estimate_notes
+            .contains(&"priority_fee=unknown_omitted_0_optimistic"));
 
         // 2. Observed receipt gas + priority fee -> HistoricallyComplete
         let complete = build_replay_row(
@@ -787,7 +884,10 @@ mod tests {
             Some(U256::from(10_000_000_000_000_u128)), // 0.1 bps fractional fee
             1.0,
         );
-        assert_eq!(complete.completeness, ReplayCompleteness::HistoricallyComplete);
+        assert_eq!(
+            complete.completeness,
+            ReplayCompleteness::HistoricallyComplete
+        );
         assert!(complete.flash_loan_fee_inr.unwrap() > 0.0);
 
         // 3. Missing historical oracle or flash fee -> Incomplete (never silent zero)

@@ -202,9 +202,7 @@ mod tests {
         );
         // break_even = gas / 0.688 ~= 7.267 INR
         assert!((eval.break_even_gross_spread_inr - (eval.gas_cost_inr / 0.688)).abs() < 1e-6);
-        assert!(
-            (eval.target_gross_spread_inr - ((eval.gas_cost_inr + 85.0) / 0.688)).abs() < 1e-6
-        );
+        assert!((eval.target_gross_spread_inr - ((eval.gas_cost_inr + 85.0) / 0.688)).abs() < 1e-6);
     }
 
     #[test]

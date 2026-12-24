@@ -91,13 +91,18 @@ async fn main() -> Result<()> {
     let provider = ProviderBuilder::new().on_http(url);
 
     let multicall_addr = Address::from_str(&cfg.multicall3).context("Invalid MULTICALL3")?;
-    let oracle_addr = Address::from_str(&cfg.gas_price_oracle).context("Invalid GAS_PRICE_ORACLE")?;
-    let executor_addr = Address::from_str(&cfg.contract_address).context("Invalid CONTRACT_ADDRESS")?;
+    let oracle_addr =
+        Address::from_str(&cfg.gas_price_oracle).context("Invalid GAS_PRICE_ORACLE")?;
+    let executor_addr =
+        Address::from_str(&cfg.contract_address).context("Invalid CONTRACT_ADDRESS")?;
     let mc_probe = IMulticall3Probe::new(multicall_addr, &provider);
     let oracle = IGasPriceOracle::new(oracle_addr, &provider);
     let executor = IFlashArbExecutor::new(executor_addr, &provider);
 
-    let head = provider.get_block_number().await.context("Failed to fetch head block")?;
+    let head = provider
+        .get_block_number()
+        .await
+        .context("Failed to fetch head block")?;
     info!(head, days, samples, rpc = %cfg.rpc_url, "Probing historical archive depth...");
 
     // Probe archive state support (head, 1d, 7d, 30d)
@@ -109,13 +114,22 @@ async fn main() -> Result<()> {
         ("30d", 30 * BASE_BLOCKS_PER_DAY),
     ] {
         let target = head.saturating_sub(offset);
-        match mc_probe.getBlockNumber().block(BlockId::number(target)).call().await {
+        match mc_probe
+            .getBlockNumber()
+            .block(BlockId::number(target))
+            .call()
+            .await
+        {
             Ok(_) => {
                 info!(window = label, block = target, "Archive state OK");
                 max_depth_blocks = offset;
             }
             Err(e) => {
-                warn!(window = label, block = target, "Archive state pruned/unavailable: {e}");
+                warn!(
+                    window = label,
+                    block = target,
+                    "Archive state pruned/unavailable: {e}"
+                );
                 break;
             }
         }
@@ -180,7 +194,9 @@ async fn main() -> Result<()> {
                     if let Some(txs) = blk.transactions.as_transactions() {
                         for tx in txs {
                             let tip = tx.max_priority_fee_per_gas().unwrap_or_else(|| {
-                                tx.gas_price().unwrap_or(base_fee_wei).saturating_sub(base_fee_wei)
+                                tx.gas_price()
+                                    .unwrap_or(base_fee_wei)
+                                    .saturating_sub(base_fee_wei)
                             });
                             if tip > 0 {
                                 priority_fees_gwei.push((tip as f64) / 1e9_f64);
@@ -199,7 +215,12 @@ async fn main() -> Result<()> {
                         U256::ZERO,
                     );
                     let calldata: Bytes = call.calldata().clone();
-                    let Ok(l1_res) = oracle.getL1Fee(calldata).block(BlockId::number(b)).call().await else {
+                    let Ok(l1_res) = oracle
+                        .getL1Fee(calldata)
+                        .block(BlockId::number(b))
+                        .call()
+                        .await
+                    else {
                         continue;
                     };
                     let l1_fee_wei: u128 = l1_res._0.try_into().unwrap_or(0);
@@ -272,11 +293,12 @@ async fn main() -> Result<()> {
     let est_gross_inr = total_gross_inr * scale;
     let est_tax_inr = total_tax_inr * scale;
     let est_gas_inr = total_gas_inr * scale;
-    let est_expected_net_inr =
-        win_rate * (total_net_inr * scale) - (1.0 - win_rate) * est_gas_inr;
+    let est_expected_net_inr = win_rate * (total_net_inr * scale) - (1.0 - win_rate) * est_gas_inr;
 
     println!("\n=== BACKTEST SUMMARY ===");
-    println!("Window Replayed       : blocks {start_block}..{head} (step={step}, scale={scale:.0}x)");
+    println!(
+        "Window Replayed       : blocks {start_block}..{head} (step={step}, scale={scale:.0}x)"
+    );
     println!("Blocks OK / Failed    : {blocks_ok} / {blocks_err}");
     println!("Sampled Opps / Scaled : {opps_found} / {est_total_opps:.0} (assumed win_rate={win_rate:.2})");
     println!("Scaled Gross Gain INR : {est_gross_inr:.2}");
@@ -288,8 +310,15 @@ async fn main() -> Result<()> {
     println!("--- Win-Rate Sensitivity ---");
     for wr in [0.01_f64, 0.05, 0.20] {
         let ev_wr = wr * (total_net_inr * scale) - (1.0 - wr) * est_gas_inr;
-        let status = if ev_wr < infra_cost_inr { "STOP" } else { "POSITIVE" };
-        println!("  win_rate={:>4.0}%       : Expected Net = {ev_wr:>10.2} INR  [{status}]", wr * 100.0);
+        let status = if ev_wr < infra_cost_inr {
+            "STOP"
+        } else {
+            "POSITIVE"
+        };
+        println!(
+            "  win_rate={:>4.0}%       : Expected Net = {ev_wr:>10.2} INR  [{status}]",
+            wr * 100.0
+        );
     }
     if est_expected_net_inr < infra_cost_inr {
         println!("VERDICT (wr={win_rate:.2})   : STOP — Expected Net INR ({est_expected_net_inr:.2}) < Infra Cost ({infra_cost_inr:.2})");

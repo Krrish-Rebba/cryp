@@ -17,7 +17,11 @@ pub fn redact_url_credentials(raw: &str) -> String {
         if let Some(at_rel) = s[rest_start..].find('@') {
             let slash_rel = s[rest_start..].find('/').unwrap_or(usize::MAX);
             if at_rel < slash_rel {
-                s = format!("{}[REDACTED]@{}", &s[..rest_start], &s[rest_start + at_rel + 1..]);
+                s = format!(
+                    "{}[REDACTED]@{}",
+                    &s[..rest_start],
+                    &s[rest_start + at_rel + 1..]
+                );
             }
         }
     }
@@ -26,7 +30,10 @@ pub fn redact_url_credentials(raw: &str) -> String {
         if let Some(idx) = s.find(marker) {
             let key_start = idx + marker.len();
             if key_start < s.len() {
-                let tail = s[key_start..].find(['/', '?', '#']).map(|o| &s[key_start + o..]).unwrap_or("");
+                let tail = s[key_start..]
+                    .find(['/', '?', '#'])
+                    .map(|o| &s[key_start + o..])
+                    .unwrap_or("");
                 s = format!("{}{}[REDACTED]{}", &s[..idx], marker, tail);
             }
         }
@@ -89,7 +96,10 @@ impl fmt::Debug for SystemConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SystemConfig")
             .field("rpc_url", &redact_url_credentials(&self.rpc_url))
-            .field("ws_url", &self.ws_url.as_deref().map(redact_url_credentials))
+            .field(
+                "ws_url",
+                &self.ws_url.as_deref().map(redact_url_credentials),
+            )
             .field("private_key", &"[REDACTED]")
             .field("contract_address", &self.contract_address)
             .field("balancer_vault", &self.balancer_vault)
@@ -247,10 +257,7 @@ impl SystemConfig {
                 "BALANCER_VAULT",
                 "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
             ),
-            multicall3: get_or(
-                "MULTICALL3",
-                "0xcA11bde05977b3631167028862bE2a173976CA11",
-            ),
+            multicall3: get_or("MULTICALL3", "0xcA11bde05977b3631167028862bE2a173976CA11"),
             gas_price_oracle: get_or(
                 "GAS_PRICE_ORACLE",
                 "0x420000000000000000000000000000000000000F",
@@ -264,14 +271,8 @@ impl SystemConfig {
             enable_factory_scan,
             router_a: req("ROUTER_A")?,
             router_b: req("ROUTER_B")?,
-            factory_a: get_or(
-                "FACTORY_A",
-                "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6",
-            ),
-            factory_b: get_or(
-                "FACTORY_B",
-                "0xFDa619b6d20975be80A10332cD39b9a4b0FAa8BB",
-            ),
+            factory_a: get_or("FACTORY_A", "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6"),
+            factory_b: get_or("FACTORY_B", "0xFDa619b6d20975be80A10332cD39b9a4b0FAa8BB"),
             weth_address: req("WETH_ADDRESS")?,
             target_tokens,
             loan_sizes_wei,
@@ -384,7 +385,10 @@ impl SystemConfig {
             bail!("LOAN_SIZES_WEI must be non-empty and contain only > 0 values");
         }
         if self.flash_loan_fee_bps > 10_000 {
-            bail!("FLASH_LOAN_FEE_BPS={} exceeds 10,000 bps", self.flash_loan_fee_bps);
+            bail!(
+                "FLASH_LOAN_FEE_BPS={} exceeds 10,000 bps",
+                self.flash_loan_fee_bps
+            );
         }
         if self.dex_fee_bps > 10_000 {
             bail!("DEX_FEE_BPS={} exceeds 10,000 bps (100%)", self.dex_fee_bps);
@@ -412,7 +416,10 @@ impl SystemConfig {
         if !self.max_gas_gwei.is_finite() || self.max_gas_gwei <= 0.0 {
             bail!("MAX_GAS_GWEI must be finite and > 0");
         }
-        if !self.prior_win_rate.is_finite() || self.prior_win_rate <= 0.0 || self.prior_win_rate > 1.0 {
+        if !self.prior_win_rate.is_finite()
+            || self.prior_win_rate <= 0.0
+            || self.prior_win_rate > 1.0
+        {
             bail!("PRIOR_WIN_RATE must be in (0.0, 1.0]");
         }
         if self.max_signal_age_blocks == 0 {
@@ -509,9 +516,18 @@ mod tests {
 
         let cfg = sample_valid_cfg();
         let dbg = format!("{cfg:?}");
-        assert!(!dbg.contains(ANVIL_DEFAULT_KEY_0), "Debug output must never expose private_key");
-        assert!(!dbg.contains("secret_api_key_123"), "Debug output must redact rpc_url key");
-        assert!(!dbg.contains("secret_ws_key_456"), "Debug output must redact ws_url key");
+        assert!(
+            !dbg.contains(ANVIL_DEFAULT_KEY_0),
+            "Debug output must never expose private_key"
+        );
+        assert!(
+            !dbg.contains("secret_api_key_123"),
+            "Debug output must redact rpc_url key"
+        );
+        assert!(
+            !dbg.contains("secret_ws_key_456"),
+            "Debug output must redact ws_url key"
+        );
         assert!(dbg.contains("[REDACTED]"));
     }
 
@@ -580,16 +596,27 @@ mod tests {
     #[test]
     fn test_strict_boolean_parsing_and_loan_sizes() {
         for ok in ["true", "false", "TRUE", "False", " true ", " FALSE "] {
-            assert!(parse_strict_bool("DRY_RUN", ok).is_ok(), "expected Ok for {ok:?}");
+            assert!(
+                parse_strict_bool("DRY_RUN", ok).is_ok(),
+                "expected Ok for {ok:?}"
+            );
         }
         for bad in ["", "   ", "treu", "yes", "1", "0", "on", "nope"] {
-            assert!(parse_strict_bool("DRY_RUN", bad).is_err(), "expected Err for {bad:?}");
+            assert!(
+                parse_strict_bool("DRY_RUN", bad).is_err(),
+                "expected Err for {bad:?}"
+            );
         }
 
         // Valid multi-entry loan sizes
-        assert_eq!(parse_loan_sizes_wei("100, 200,300").unwrap(), vec![100, 200, 300]);
+        assert_eq!(
+            parse_loan_sizes_wei("100, 200,300").unwrap(),
+            vec![100, 200, 300]
+        );
         // Invalid middle entry -> error mentions index 1
-        let err_mid = parse_loan_sizes_wei("100,INVALID,200").unwrap_err().to_string();
+        let err_mid = parse_loan_sizes_wei("100,INVALID,200")
+            .unwrap_err()
+            .to_string();
         assert!(err_mid.contains("index 1"), "got: {err_mid}");
         // Empty entry, empty list, negative, overflow, zero
         assert!(parse_loan_sizes_wei("100,,200").is_err());
@@ -606,16 +633,26 @@ mod tests {
         let base_map = || -> HashMap<&'static str, &'static str> {
             HashMap::from([
                 ("RPC_URL", "https://mainnet.base.org"),
-                ("CONTRACT_ADDRESS", "0x1111111111111111111111111111111111111111"),
+                (
+                    "CONTRACT_ADDRESS",
+                    "0x1111111111111111111111111111111111111111",
+                ),
                 ("ROUTER_A", "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24"),
                 ("ROUTER_B", "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43"),
                 ("WETH_ADDRESS", "0x4200000000000000000000000000000000000006"),
                 ("TARGET_TOKEN", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
-                ("PRIVATE_KEY", "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                (
+                    "PRIVATE_KEY",
+                    "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                ),
             ])
         };
         let lookup_of = |m: HashMap<&'static str, &'static str>| {
-            move |k: &str| m.get(k).map(|v| (*v).to_string()).ok_or(env::VarError::NotPresent)
+            move |k: &str| {
+                m.get(k)
+                    .map(|v| (*v).to_string())
+                    .ok_or(env::VarError::NotPresent)
+            }
         };
 
         // 1. DRY_RUN=treu with valid key MUST fail startup (never silently enter live mode!)
@@ -636,7 +673,10 @@ mod tests {
 
         // 4. Malformed LOAN_SIZES_WEI MUST fail startup
         let mut m4 = base_map();
-        m4.insert("LOAN_SIZES_WEI", "1000000000000000,INVALID,2000000000000000");
+        m4.insert(
+            "LOAN_SIZES_WEI",
+            "1000000000000000,INVALID,2000000000000000",
+        );
         assert!(SystemConfig::from_env_with_lookup(lookup_of(m4)).is_err());
 
         // 4b. Malformed TARGET_TOKENS with empty entry MUST fail startup and report index
@@ -645,7 +685,9 @@ mod tests {
             "TARGET_TOKENS",
             "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913,,0x4200000000000000000000000000000000000006",
         );
-        let err_tok = SystemConfig::from_env_with_lookup(lookup_of(m4b)).unwrap_err().to_string();
+        let err_tok = SystemConfig::from_env_with_lookup(lookup_of(m4b))
+            .unwrap_err()
+            .to_string();
         assert!(err_tok.contains("index 1"), "got: {err_tok}");
 
         // 5. Valid dry_run/research config succeeds with defaults

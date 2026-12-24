@@ -1,6 +1,9 @@
 use alloy::eips::BlockId;
 use alloy::network::EthereumWallet;
-use alloy::primitives::{aliases::{I24, U24}, Address, Bytes, U160, U256};
+use alloy::primitives::{
+    aliases::{I24, U24},
+    Address, Bytes, U160, U256,
+};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
@@ -10,7 +13,8 @@ use shared::calldata::{compute_min_onchain_profit, try_to_sol_leg, IFlashArbExec
 use shared::config::SystemConfig;
 use shared::tax::{evaluate_inr_profitability, wei_to_eth};
 use shared::types::{
-    ArbitrageSignal, DexKind, PipelineTelemetryEvent, SimulatedTrade, SwapLegSpec, TelemetryCounters,
+    ArbitrageSignal, DexKind, PipelineTelemetryEvent, SimulatedTrade, SwapLegSpec,
+    TelemetryCounters,
 };
 use std::str::FromStr;
 use std::sync::Arc;
@@ -41,7 +45,11 @@ sol! {
     }
 }
 
-pub fn compute_expected_value_inr(p_success: f64, net_profit_inr: f64, failed_tx_gas_inr: f64) -> f64 {
+pub fn compute_expected_value_inr(
+    p_success: f64,
+    net_profit_inr: f64,
+    failed_tx_gas_inr: f64,
+) -> f64 {
     p_success * net_profit_inr - (1.0 - p_success) * failed_tx_gas_inr
 }
 
@@ -134,7 +142,11 @@ where
     match leg.kind {
         DexKind::UniswapV2 => {
             let r = IUniswapV2Router::new(leg.router, provider);
-            let out = r.getAmountsOut(amount_in, vec![token_in, token_out]).block(block_id).call().await?;
+            let out = r
+                .getAmountsOut(amount_in, vec![token_in, token_out])
+                .block(block_id)
+                .call()
+                .await?;
             Ok(*out.amounts.last().unwrap_or(&U256::ZERO))
         }
         DexKind::UniswapV3 => {
@@ -151,7 +163,11 @@ where
                 fee: U24::from(leg.fee_or_tick_spacing.max(0) as u32),
                 sqrtPriceLimitX96: U160::ZERO,
             };
-            let out = q.quoteExactInputSingle(params).block(block_id).call().await?;
+            let out = q
+                .quoteExactInputSingle(params)
+                .block(block_id)
+                .call()
+                .await?;
             Ok(out.amountOut)
         }
         DexKind::AerodromeV2 => {
@@ -162,7 +178,11 @@ where
                 stable: leg.stable,
                 factory: leg.factory,
             };
-            let out = r.getAmountsOut(amount_in, vec![route]).block(block_id).call().await?;
+            let out = r
+                .getAmountsOut(amount_in, vec![route])
+                .block(block_id)
+                .call()
+                .await?;
             Ok(*out.amounts.last().unwrap_or(&U256::ZERO))
         }
         DexKind::AerodromeCL => {
@@ -179,7 +199,11 @@ where
                 tickSpacing: I24::try_from(leg.fee_or_tick_spacing).unwrap_or(I24::ZERO),
                 sqrtPriceLimitX96: U160::ZERO,
             };
-            let out = q.quoteExactInputSingle(params).block(block_id).call().await?;
+            let out = q
+                .quoteExactInputSingle(params)
+                .block(block_id)
+                .call()
+                .await?;
             Ok(out.amountOut)
         }
     }
@@ -201,8 +225,10 @@ pub async fn run_simulator(
         .wallet(wallet)
         .on_http(url);
 
-    let executor_addr = Address::from_str(&cfg.contract_address).context("Invalid CONTRACT_ADDRESS")?;
-    let oracle_addr = Address::from_str(&cfg.gas_price_oracle).context("Invalid GAS_PRICE_ORACLE")?;
+    let executor_addr =
+        Address::from_str(&cfg.contract_address).context("Invalid CONTRACT_ADDRESS")?;
+    let oracle_addr =
+        Address::from_str(&cfg.gas_price_oracle).context("Invalid GAS_PRICE_ORACLE")?;
     let executor = IFlashArbExecutor::new(executor_addr, &provider);
     let oracle = IGasPriceOracle::new(oracle_addr, &provider);
     let chainlink_feed = cfg
@@ -219,7 +245,9 @@ pub async fn run_simulator(
 
     if !has_deployed_contract {
         if !cfg.dry_run {
-            anyhow::bail!("CONTRACT_ADDRESS {executor_addr} has no deployed bytecode for live execution");
+            anyhow::bail!(
+                "CONTRACT_ADDRESS {executor_addr} has no deployed bytecode for live execution"
+            );
         }
         warn!(
             contract = %executor_addr,
@@ -237,7 +265,11 @@ pub async fn run_simulator(
             .saturating_duration_since(signal.detected_at)
             .as_micros() as u64;
         let latest_blk = *latest_block_rx.borrow();
-        if latest_blk > signal.block_number.saturating_add(cfg.max_signal_age_blocks) {
+        if latest_blk
+            > signal
+                .block_number
+                .saturating_add(cfg.max_signal_age_blocks)
+        {
             let reval_started = Instant::now();
             let orig_block = signal.block_number;
             let orig_gross_wei = signal
@@ -282,13 +314,16 @@ pub async fn run_simulator(
                         symbol = %signal.pair.symbol,
                         "Fresh-state revalidation RPC failed: {e:#}"
                     );
-                    emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalRevalidationRejected {
-                        orig_block,
-                        fresh_block,
-                        symbol: signal.pair.symbol.clone(),
-                        reason: "REVALIDATION_RPC_ERROR",
-                        reval_us,
-                    });
+                    emit_telemetry(
+                        telemetry.as_ref(),
+                        PipelineTelemetryEvent::SignalRevalidationRejected {
+                            orig_block,
+                            fresh_block,
+                            symbol: signal.pair.symbol.clone(),
+                            reason: "REVALIDATION_RPC_ERROR",
+                            reval_us,
+                        },
+                    );
                     continue;
                 }
                 Ok(fresh_final_u256) => {
@@ -300,33 +335,42 @@ pub async fn run_simulator(
                             symbol = %signal.pair.symbol,
                             "Fresh-state revalidation rejected: opportunity disappeared"
                         );
-                        emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalRevalidationRejected {
-                            orig_block,
-                            fresh_block,
-                            symbol: signal.pair.symbol.clone(),
-                            reason: "OPPORTUNITY_DISAPPEARED",
-                            reval_us,
-                        });
+                        emit_telemetry(
+                            telemetry.as_ref(),
+                            PipelineTelemetryEvent::SignalRevalidationRejected {
+                                orig_block,
+                                fresh_block,
+                                symbol: signal.pair.symbol.clone(),
+                                reason: "OPPORTUNITY_DISAPPEARED",
+                                reval_us,
+                            },
+                        );
                         continue;
                     }
                     let now_latest = *latest_block_rx.borrow();
                     if now_latest > fresh_block.saturating_add(cfg.max_signal_age_blocks) {
-                        emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalStale {
-                            block_number: fresh_block,
-                            latest_block: now_latest,
-                            reason: "STALE_AFTER_REVALIDATION",
-                        });
+                        emit_telemetry(
+                            telemetry.as_ref(),
+                            PipelineTelemetryEvent::SignalStale {
+                                block_number: fresh_block,
+                                latest_block: now_latest,
+                                reason: "STALE_AFTER_REVALIDATION",
+                            },
+                        );
                         continue;
                     }
                     let fresh_gross_wei = fresh_final_wei - signal.candidate_loan_wei;
-                    emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalRevalidated {
-                        orig_block,
-                        fresh_block,
-                        symbol: signal.pair.symbol.clone(),
-                        orig_gross_wei,
-                        fresh_gross_wei,
-                        reval_us,
-                    });
+                    emit_telemetry(
+                        telemetry.as_ref(),
+                        PipelineTelemetryEvent::SignalRevalidated {
+                            orig_block,
+                            fresh_block,
+                            symbol: signal.pair.symbol.clone(),
+                            orig_gross_wei,
+                            fresh_gross_wei,
+                            reval_us,
+                        },
+                    );
                     signal.block_number = fresh_block;
                     signal.expected_final_wei = fresh_final_wei;
                 }
@@ -343,11 +387,14 @@ pub async fn run_simulator(
                 }
                 Err(e) => {
                     warn!("Simulator failed to fetch gas price: {e}");
-                    emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimFailed {
-                        block_number: signal.block_number,
-                        symbol: signal.pair.symbol.clone(),
-                        reason: "GAS_PRICE_RPC_ERROR",
-                    });
+                    emit_telemetry(
+                        telemetry.as_ref(),
+                        PipelineTelemetryEvent::SignalSimFailed {
+                            block_number: signal.block_number,
+                            symbol: signal.pair.symbol.clone(),
+                            reason: "GAS_PRICE_RPC_ERROR",
+                        },
+                    );
                     continue;
                 }
             }
@@ -363,7 +410,8 @@ pub async fn run_simulator(
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
-                        let mut is_fresh = updated_at > 0 && ref_secs.saturating_sub(updated_at) <= 3600;
+                        let mut is_fresh =
+                            updated_at > 0 && ref_secs.saturating_sub(updated_at) <= 3600;
                         // Fallback for pinned historical Anvil forks: compare against chain latest block timestamp
                         if !is_fresh && updated_at > 0 {
                             if let Ok(Some(blk)) = provider
@@ -381,23 +429,34 @@ pub async fn run_simulator(
                             let eth_usd = (raw as f64) / 1e8_f64;
                             cached_eth_inr = (signal.block_number, eth_usd * cfg.usd_inr_rate);
                         } else {
-                            warn!(raw, updated_at, ref_secs, "Chainlink ETH/USD stale or invalid; skipping");
-                            emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimFailed {
-                                block_number: signal.block_number,
-                                symbol: signal.pair.symbol.clone(),
-                                reason: "CHAINLINK_STALE_OR_INVALID",
-                            });
+                            warn!(
+                                raw,
+                                updated_at,
+                                ref_secs,
+                                "Chainlink ETH/USD stale or invalid; skipping"
+                            );
+                            emit_telemetry(
+                                telemetry.as_ref(),
+                                PipelineTelemetryEvent::SignalSimFailed {
+                                    block_number: signal.block_number,
+                                    symbol: signal.pair.symbol.clone(),
+                                    reason: "CHAINLINK_STALE_OR_INVALID",
+                                },
+                            );
                             continue;
                         }
                     }
                     Err(e) => {
                         if cached_eth_inr.0 == 0 || signal.block_number >= cached_eth_inr.0 + 500 {
                             warn!("Chainlink ETH/USD read failed and cache expired/missing: {e}");
-                            emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimFailed {
-                                block_number: signal.block_number,
-                                symbol: signal.pair.symbol.clone(),
-                                reason: "CHAINLINK_RPC_ERROR",
-                            });
+                            emit_telemetry(
+                                telemetry.as_ref(),
+                                PipelineTelemetryEvent::SignalSimFailed {
+                                    block_number: signal.block_number,
+                                    symbol: signal.pair.symbol.clone(),
+                                    reason: "CHAINLINK_RPC_ERROR",
+                                },
+                            );
                             continue;
                         }
                     }
@@ -414,7 +473,10 @@ pub async fn run_simulator(
         ) {
             Ok(v) => v,
             Err(e) => {
-                warn!(block = signal.block_number, "Invalid min_onchain_profit parameters: {e}");
+                warn!(
+                    block = signal.block_number,
+                    "Invalid min_onchain_profit parameters: {e}"
+                );
                 continue;
             }
         };
@@ -453,11 +515,14 @@ pub async fn run_simulator(
                         dir = signal.direction_label,
                         "Simulator eth_estimateGas reverted (rejected): {e}"
                     );
-                    emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimFailed {
-                        block_number: signal.block_number,
-                        symbol: signal.pair.symbol.clone(),
-                        reason: "ESTIMATE_GAS_REVERTED",
-                    });
+                    emit_telemetry(
+                        telemetry.as_ref(),
+                        PipelineTelemetryEvent::SignalSimFailed {
+                            block_number: signal.block_number,
+                            symbol: signal.pair.symbol.clone(),
+                            reason: "ESTIMATE_GAS_REVERTED",
+                        },
+                    );
                     continue;
                 }
             }
@@ -471,27 +536,39 @@ pub async fn run_simulator(
                 Ok(v) => v,
                 Err(_) => {
                     warn!("GasPriceOracle getL1Fee overflowed u128; skipping trade");
-                    emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimFailed {
-                        block_number: signal.block_number,
-                        symbol: signal.pair.symbol.clone(),
-                        reason: "L1_ORACLE_OVERFLOW",
-                    });
+                    emit_telemetry(
+                        telemetry.as_ref(),
+                        PipelineTelemetryEvent::SignalSimFailed {
+                            block_number: signal.block_number,
+                            symbol: signal.pair.symbol.clone(),
+                            reason: "L1_ORACLE_OVERFLOW",
+                        },
+                    );
                     continue;
                 }
             },
             Err(e) => {
-                warn!(block = signal.block_number, "GasPriceOracle getL1Fee failed (no silent zero): {e}");
-                emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimFailed {
-                    block_number: signal.block_number,
-                    symbol: signal.pair.symbol.clone(),
-                    reason: "L1_ORACLE_RPC_ERROR",
-                });
+                warn!(
+                    block = signal.block_number,
+                    "GasPriceOracle getL1Fee failed (no silent zero): {e}"
+                );
+                emit_telemetry(
+                    telemetry.as_ref(),
+                    PipelineTelemetryEvent::SignalSimFailed {
+                        block_number: signal.block_number,
+                        symbol: signal.pair.symbol.clone(),
+                        reason: "L1_ORACLE_RPC_ERROR",
+                    },
+                );
                 continue;
             }
         };
 
-        let expected_gain_wei = signal.expected_final_wei.saturating_sub(signal.candidate_loan_wei);
-        let priority_fee_wei = compute_priority_fee_wei(expected_gain_wei, estimated_gas_units, max_gas_wei);
+        let expected_gain_wei = signal
+            .expected_final_wei
+            .saturating_sub(signal.candidate_loan_wei);
+        let priority_fee_wei =
+            compute_priority_fee_wei(expected_gain_wei, estimated_gas_units, max_gas_wei);
         let effective_gas_price_wei = gas_price_wei.saturating_add(priority_fee_wei);
 
         let l2_gas_cost_wei = (estimated_gas_units as u128).saturating_mul(effective_gas_price_wei);
@@ -510,29 +587,31 @@ pub async fn run_simulator(
         );
 
         let p_success = *p_success_rx.borrow();
-        let expected_value_inr = compute_expected_value_inr(
-            p_success,
-            eval.true_net_profit_inr,
-            eval.gas_cost_inr,
-        );
+        let expected_value_inr =
+            compute_expected_value_inr(p_success, eval.true_net_profit_inr, eval.gas_cost_inr);
 
         let sim_us = sim_started.elapsed().as_micros() as u64;
-        let total_header_to_sim_us = signal
-            .ingest_to_candidate_us
-            .map(|ingest| ingest.saturating_add(signal_queue_wait_us).saturating_add(sim_us));
+        let total_header_to_sim_us = signal.ingest_to_candidate_us.map(|ingest| {
+            ingest
+                .saturating_add(signal_queue_wait_us)
+                .saturating_add(sim_us)
+        });
         let approved = eval.meets_target && expected_value_inr > 0.0;
 
-        emit_telemetry(telemetry.as_ref(), PipelineTelemetryEvent::SignalSimulated {
-            block_number: signal.block_number,
-            symbol: signal.pair.symbol.clone(),
-            approved,
-            net_inr: eval.true_net_profit_inr,
-            ev_inr: expected_value_inr,
-            ingest_to_candidate_us: signal.ingest_to_candidate_us,
-            signal_queue_wait_us,
-            sim_us,
-            total_header_to_sim_us,
-        });
+        emit_telemetry(
+            telemetry.as_ref(),
+            PipelineTelemetryEvent::SignalSimulated {
+                block_number: signal.block_number,
+                symbol: signal.pair.symbol.clone(),
+                approved,
+                net_inr: eval.true_net_profit_inr,
+                ev_inr: expected_value_inr,
+                ingest_to_candidate_us: signal.ingest_to_candidate_us,
+                signal_queue_wait_us,
+                sim_us,
+                total_header_to_sim_us,
+            },
+        );
 
         if !approved {
             continue;
