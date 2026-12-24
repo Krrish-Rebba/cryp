@@ -1469,28 +1469,12 @@ where
             if !item.success {
                 bail!("ticks({tick_idx}) call failed on pool {pool:?}");
             }
-            let (liq_gross, liq_net, initialized) = match protocol {
-                PoolProtocol::UniswapV3 => {
-                    let d = IUniswapV3PoolState::ticksCall::abi_decode_returns(&item.returnData, true)
-                        .with_context(|| format!("Failed to decode V3 ticks({tick_idx})"))?;
-                    (d.liquidityGross, d.liquidityNet, d.initialized)
-                }
-                PoolProtocol::AerodromeCL => {
-                    let d = IAerodromeCLPoolState::ticksCall::abi_decode_returns(&item.returnData, true)
-                        .with_context(|| format!("Failed to decode AeroCL ticks({tick_idx})"))?;
-                    (d.liquidityGross, d.liquidityNet, d.initialized)
-                }
-                _ => unreachable!("non-CL protocol"),
-            };
-            if initialized && liq_gross > 0 {
-                ticks.insert(
-                    tick_idx,
-                    TickLiquidityState {
-                        liquidity_gross: liq_gross,
-                        liquidity_net: liq_net,
-                    },
-                );
-            }
+            let tick_state =
+                validate_and_decode_cl_tick_return(protocol, tick_idx, &item.returnData)
+                    .with_context(|| {
+                        format!("Bitmap/tick storage inconsistency on pool {pool:?}")
+                    })?;
+            ticks.insert(tick_idx, tick_state);
         }
     }
 
@@ -1500,6 +1484,42 @@ where
         initialized_ticks: ticks.len(),
     };
     Ok((ticks, completeness))
+}
+
+/// Validates and decodes a `ticks(tick_idx)` return payload for a bitmap-discovered tick.
+/// Fails closed if `initialized == false` or `liquidityGross == 0`.
+pub fn validate_and_decode_cl_tick_return(
+    protocol: PoolProtocol,
+    tick_idx: i32,
+    return_data: &[u8],
+) -> Result<TickLiquidityState> {
+    let (liq_gross, liq_net, initialized) = match protocol {
+        PoolProtocol::UniswapV3 => {
+            let d = IUniswapV3PoolState::ticksCall::abi_decode_returns(return_data, true)
+                .with_context(|| format!("Failed to decode V3 ticks({tick_idx})"))?;
+            (d.liquidityGross, d.liquidityNet, d.initialized)
+        }
+        PoolProtocol::AerodromeCL => {
+            let d = IAerodromeCLPoolState::ticksCall::abi_decode_returns(return_data, true)
+                .with_context(|| format!("Failed to decode AeroCL ticks({tick_idx})"))?;
+            (d.liquidityGross, d.liquidityNet, d.initialized)
+        }
+        _ => bail!("Non-CL protocol {protocol:?} does not support ticks()"),
+    };
+    if !initialized {
+        bail!(
+            "Bitmap-discovered tick {tick_idx} reported initialized=false (liquidityGross={liq_gross})"
+        );
+    }
+    if liq_gross == 0 {
+        bail!(
+            "Bitmap-discovered tick {tick_idx} reported liquidityGross=0 (initialized={initialized})"
+        );
+    }
+    Ok(TickLiquidityState {
+        liquidity_gross: liq_gross,
+        liquidity_net: liq_net,
+    })
 }
 
 /// Computes expected active liquidity after moving from `start_tick` to `target_tick` across
@@ -2567,5 +2587,74 @@ mod tests {
             removed: false,
         };
         assert!(decode_pool_log(&missing_idx_log, PoolProtocol::AerodromeV2).is_err());
+    }
+
+    #[test]
+    fn test_bitmap_discovered_tick_contradicting_storage_fails_closed() {
+        // Uniswap V3: initialized == false must fail even if liquidityGross > 0
+        let v3_uninit = IUniswapV3PoolState::ticksCall::abi_encode_returns(&(
+            500_u128,
+            500_i128,
+            U256::ZERO,
+            U256::ZERO,
+            alloy::primitives::aliases::I56::ZERO,
+            U160::ZERO,
+            0_u32,
+            false,
+        ));
+        let err = validate_and_decode_cl_tick_return(PoolProtocol::UniswapV3, 100, &v3_uninit)
+            .unwrap_err();
+        assert!(err.to_string().contains("initialized=false"));
+
+        // Uniswap V3: liquidityGross == 0 must fail even if initialized == true
+        let v3_zero_gross = IUniswapV3PoolState::ticksCall::abi_encode_returns(&(
+            0_u128,
+            0_i128,
+            U256::ZERO,
+            U256::ZERO,
+            alloy::primitives::aliases::I56::ZERO,
+            U160::ZERO,
+            0_u32,
+            true,
+        ));
+        let err = validate_and_decode_cl_tick_return(PoolProtocol::UniswapV3, 100, &v3_zero_gross)
+            .unwrap_err();
+        assert!(err.to_string().contains("liquidityGross=0"));
+
+        // Aerodrome CL: initialized == false must fail
+        let aero_uninit = IAerodromeCLPoolState::ticksCall::abi_encode_returns(&(
+            250_u128,
+            -250_i128,
+            0_i128,
+            U256::ZERO,
+            U256::ZERO,
+            U256::ZERO,
+            alloy::primitives::aliases::I56::ZERO,
+            U160::ZERO,
+            0_u32,
+            false,
+        ));
+        let err = validate_and_decode_cl_tick_return(PoolProtocol::AerodromeCL, -200, &aero_uninit)
+            .unwrap_err();
+        assert!(err.to_string().contains("initialized=false"));
+
+        // Valid initialized tick with liquidityGross > 0 succeeds
+        let v3_ok = IUniswapV3PoolState::ticksCall::abi_encode_returns(&(
+            500_u128,
+            500_i128,
+            U256::ZERO,
+            U256::ZERO,
+            alloy::primitives::aliases::I56::ZERO,
+            U160::ZERO,
+            0_u32,
+            true,
+        ));
+        assert_eq!(
+            validate_and_decode_cl_tick_return(PoolProtocol::UniswapV3, 100, &v3_ok).unwrap(),
+            TickLiquidityState {
+                liquidity_gross: 500,
+                liquidity_net: 500,
+            }
+        );
     }
 }
