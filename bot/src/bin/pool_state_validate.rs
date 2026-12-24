@@ -127,8 +127,10 @@ where
     }
 
     if pools.is_empty() {
-        // Default Base mainnet WETH/USDC pools (Uniswap V3 500bps + Aerodrome Slipstream CL)
-        pools.push(parse_pool_arg("v3:0xd0b53D9277642d899DF5C87A3966A349A798F224")?);
+        // Default Base mainnet WETH/USDC pools across all four supported protocols
+        pools.push(parse_pool_arg("v2:0x88a43bbdf9d098eec7bceda4e2494615dfd9bb9c")?);
+        pools.push(parse_pool_arg("aerov2:0xcdac0d6c6c59727a65f871236188350531885c43")?);
+        pools.push(parse_pool_arg("v3:0xd0b53d9277642d899df5c87a3966a349a798f224")?);
         pools.push(parse_pool_arg("aerocl:0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59")?);
     }
 
@@ -187,6 +189,7 @@ where
             let t0 = c.token0().block(block_id).call().await?._0;
             let t1 = c.token1().block(block_id).call().await?._0;
             let fee = c.fee().block(block_id).call().await?._0.to::<u32>();
+            let ts = c.tickSpacing().block(block_id).call().await?._0.as_i32();
             PoolId::new(
                 BASE_CHAIN_ID,
                 arg.address,
@@ -196,7 +199,7 @@ where
                 None,
                 Some(fee),
                 None,
-                None,
+                Some(ts),
             )
         }
         PoolProtocol::AerodromeCL => {
@@ -264,9 +267,10 @@ async fn main() -> Result<()> {
     for p in &cli.pools {
         let id = resolve_pool_id(&provider, p, BlockId::number(from_block)).await?;
         let state = fetch_pool_state_at_block(&provider, &id, BlockId::number(from_block)).await?;
+        let tick_info = state.tick_completeness().map(|tc| format!("{tc:?}"));
         store.initialize_pool(id, state, from_block, start_hash)?;
         proto_by_addr.insert(p.address, p.protocol);
-        info!(pool = ?p.address, protocol = ?p.protocol, block = from_block, "Initialized pool snapshot");
+        info!(pool = ?p.address, protocol = ?p.protocol, block = from_block, ?tick_info, "Initialized pool snapshot");
     }
 
     let addresses: Vec<Address> = cli.pools.iter().map(|p| p.address).collect();

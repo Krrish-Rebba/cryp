@@ -1,18 +1,35 @@
 use crate::types::DexKind;
 use alloy::eips::BlockId;
-use alloy::primitives::{Address, B256, I256, U256};
+use alloy::primitives::{aliases::I24, Address, B256, I256, U256};
 use alloy::providers::Provider;
 use alloy::rpc::types::Log;
 use alloy::sol;
-use alloy::sol_types::SolEvent;
+use alloy::sol_types::{SolCall, SolEvent, SolValue};
 use alloy::transports::Transport;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub const DEFAULT_MAX_REORG_HISTORY: usize = 64;
+pub const BASE_MULTICALL3_ADDRESS: &str = "0xcA11bde05977b3631167028862bE2a173976CA11";
+pub const MIN_CL_TICK: i32 = -887_272;
+pub const MAX_CL_TICK: i32 = 887_272;
+const MULTICALL_TICK_CHUNK_SIZE: usize = 500;
 
 sol! {
+    #[sol(rpc)]
+    interface IMulticall3State {
+        struct Call3 {
+            address target;
+            bool allowFailure;
+            bytes callData;
+        }
+        struct Result {
+            bool success;
+            bytes returnData;
+        }
+        function aggregate3(Call3[] calldata calls) external payable returns (Result[] memory returnData);
+    }
     // Canonical Uniswap V2 Pair events & view
     #[sol(rpc)]
     interface IUniswapV2PairState {
@@ -64,6 +81,7 @@ sol! {
         function token0() external view returns (address);
         function token1() external view returns (address);
         function fee() external view returns (uint24);
+        function tickSpacing() external view returns (int24);
         function liquidity() external view returns (uint128);
         function slot0() external view returns (
             uint160 sqrtPriceX96,
@@ -74,9 +92,20 @@ sol! {
             uint8 feeProtocol,
             bool unlocked
         );
+        function tickBitmap(int16 wordPosition) external view returns (uint256);
+        function ticks(int24 tick) external view returns (
+            uint128 liquidityGross,
+            int128 liquidityNet,
+            uint256 feeGrowthOutside0X128,
+            uint256 feeGrowthOutside1X128,
+            int56 tickCumulativeOutside,
+            uint160 secondsPerLiquidityOutsideX128,
+            uint32 secondsOutside,
+            bool initialized
+        );
     }
 
-    // Canonical Aerodrome Slipstream CLPool views (6-tuple slot0 without feeProtocol)
+    // Canonical Aerodrome Slipstream CLPool views (6-tuple slot0 without feeProtocol, 10-tuple ticks)
     #[sol(rpc)]
     interface IAerodromeCLPoolState {
         function token0() external view returns (address);
@@ -90,6 +119,19 @@ sol! {
             uint16 observationCardinality,
             uint16 observationCardinalityNext,
             bool unlocked
+        );
+        function tickBitmap(int16 wordPosition) external view returns (uint256);
+        function ticks(int24 tick) external view returns (
+            uint128 liquidityGross,
+            int128 liquidityNet,
+            int128 stakedLiquidityNet,
+            uint256 feeGrowthOutside0X128,
+            uint256 feeGrowthOutside1X128,
+            uint256 rewardGrowthOutsideX128,
+            int56 tickCumulativeOutside,
+            uint160 secondsPerLiquidityOutsideX128,
+            uint32 secondsOutside,
+            bool initialized
         );
     }
 }
@@ -198,6 +240,24 @@ impl PoolId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TickLiquidityState {
+    pub liquidity_gross: u128,
+    pub liquidity_net: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TickMapCompleteness {
+    Complete {
+        word_min: i16,
+        word_max: i16,
+        initialized_ticks: usize,
+    },
+    Incomplete {
+        reason: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProtocolPoolState {
     UniswapV2 {
@@ -215,14 +275,17 @@ pub enum ProtocolPoolState {
         sqrt_price_x96: U256,
         tick: i32,
         liquidity: u128,
-        tick_liquidity_net: BTreeMap<i32, i128>,
+        tick_spacing: i32,
+        tick_completeness: TickMapCompleteness,
+        ticks: BTreeMap<i32, TickLiquidityState>,
     },
     AerodromeCL {
         sqrt_price_x96: U256,
         tick: i32,
         liquidity: u128,
         tick_spacing: i32,
-        tick_liquidity_net: BTreeMap<i32, i128>,
+        tick_completeness: TickMapCompleteness,
+        ticks: BTreeMap<i32, TickLiquidityState>,
     },
 }
 
@@ -233,6 +296,18 @@ impl ProtocolPoolState {
             ProtocolPoolState::AerodromeV2 { .. } => PoolProtocol::AerodromeV2,
             ProtocolPoolState::UniswapV3 { .. } => PoolProtocol::UniswapV3,
             ProtocolPoolState::AerodromeCL { .. } => PoolProtocol::AerodromeCL,
+        }
+    }
+
+    pub fn tick_completeness(&self) -> Option<&TickMapCompleteness> {
+        match self {
+            ProtocolPoolState::UniswapV3 {
+                tick_completeness, ..
+            }
+            | ProtocolPoolState::AerodromeCL {
+                tick_completeness, ..
+            } => Some(tick_completeness),
+            ProtocolPoolState::UniswapV2 { .. } | ProtocolPoolState::AerodromeV2 { .. } => None,
         }
     }
 }
@@ -268,6 +343,9 @@ pub enum UnavailableReason {
         log_index: u64,
     },
     ProtocolTransitionError {
+        detail: String,
+    },
+    IncompleteTickMap {
         detail: String,
     },
     RpcStateMismatch {
@@ -560,12 +638,20 @@ impl PoolStateStore {
             );
         }
         let addr = id.address;
+        let availability = match initial_state.tick_completeness() {
+            Some(TickMapCompleteness::Incomplete { reason }) => {
+                PoolAvailability::Unavailable(UnavailableReason::IncompleteTickMap {
+                    detail: reason.clone(),
+                })
+            }
+            _ => PoolAvailability::Available,
+        };
         self.pools.insert(
             addr,
             PoolRecord {
                 id,
                 state: Some(initial_state),
-                availability: PoolAvailability::Available,
+                availability,
                 last_updated_block: Some(at_block),
                 last_updated_block_hash: Some(at_block_hash),
                 last_tx_index: None,
@@ -606,8 +692,13 @@ impl PoolStateStore {
             PoolAvailability::Unavailable(reason) => return Err(reason.clone()),
             PoolAvailability::Available => {}
         }
-        if rec.state.is_none() {
+        let Some(state) = rec.state.as_ref() else {
             return Err(UnavailableReason::Uninitialized);
+        };
+        if let Some(TickMapCompleteness::Incomplete { reason }) = state.tick_completeness() {
+            return Err(UnavailableReason::IncompleteTickMap {
+                detail: reason.clone(),
+            });
         }
         match rec.last_updated_block {
             Some(b) if b == expected_block => Ok(rec),
@@ -937,12 +1028,16 @@ fn apply_event_to_record(rec: &mut PoolRecord, ev: &PoolLogEvent) -> Result<()> 
                 sqrt_price_x96,
                 tick,
                 liquidity,
+                tick_spacing,
+                tick_completeness,
                 ..
             }
             | ProtocolPoolState::AerodromeCL {
                 sqrt_price_x96,
                 tick,
                 liquidity,
+                tick_spacing,
+                tick_completeness,
                 ..
             },
             PoolEventKind::ClSwap {
@@ -955,18 +1050,33 @@ fn apply_event_to_record(rec: &mut PoolRecord, ev: &PoolLogEvent) -> Result<()> 
             *sqrt_price_x96 = *new_sqrt;
             *liquidity = *new_liq;
             *tick = *new_tick;
+            if let TickMapCompleteness::Complete {
+                word_min, word_max, ..
+            } = tick_completeness
+            {
+                let word = (new_tick.div_euclid(*tick_spacing) >> 8) as i16;
+                if word < *word_min || word > *word_max {
+                    *tick_completeness = TickMapCompleteness::Incomplete {
+                        reason: format!(
+                            "Swap moved tick {new_tick} (word {word}) outside loaded tick window [{word_min}, {word_max}]"
+                        ),
+                    };
+                }
+            }
         }
         (
             ProtocolPoolState::UniswapV3 {
                 tick,
                 liquidity,
-                tick_liquidity_net,
+                tick_completeness,
+                ticks,
                 ..
             }
             | ProtocolPoolState::AerodromeCL {
                 tick,
                 liquidity,
-                tick_liquidity_net,
+                tick_completeness,
+                ticks,
                 ..
             },
             PoolEventKind::ClMint {
@@ -978,32 +1088,54 @@ fn apply_event_to_record(rec: &mut PoolRecord, ev: &PoolLogEvent) -> Result<()> 
             if *tick_lower >= *tick_upper {
                 bail!("Invalid Mint tick range [{tick_lower}, {tick_upper})");
             }
-            let amt_i128 = i128::try_from(*amount).context("Mint amount overflows i128")?;
-            let lower_entry = tick_liquidity_net.entry(*tick_lower).or_insert(0);
-            *lower_entry = lower_entry
-                .checked_add(amt_i128)
-                .context("tickLower liquidityNet overflow")?;
-            let upper_entry = tick_liquidity_net.entry(*tick_upper).or_insert(0);
-            *upper_entry = upper_entry
-                .checked_sub(amt_i128)
-                .context("tickUpper liquidityNet underflow")?;
-            if *tick >= *tick_lower && *tick < *tick_upper {
-                *liquidity = liquidity
+            if *amount > 0 {
+                let amt_i128 = i128::try_from(*amount).context("Mint amount overflows i128")?;
+                let lower_entry = ticks.entry(*tick_lower).or_default();
+                lower_entry.liquidity_gross = lower_entry
+                    .liquidity_gross
                     .checked_add(*amount)
-                    .context("Active CL liquidity overflow on Mint")?;
+                    .context("tickLower liquidityGross overflow")?;
+                lower_entry.liquidity_net = lower_entry
+                    .liquidity_net
+                    .checked_add(amt_i128)
+                    .context("tickLower liquidityNet overflow")?;
+
+                let upper_entry = ticks.entry(*tick_upper).or_default();
+                upper_entry.liquidity_gross = upper_entry
+                    .liquidity_gross
+                    .checked_add(*amount)
+                    .context("tickUpper liquidityGross overflow")?;
+                upper_entry.liquidity_net = upper_entry
+                    .liquidity_net
+                    .checked_sub(amt_i128)
+                    .context("tickUpper liquidityNet underflow")?;
+
+                if *tick >= *tick_lower && *tick < *tick_upper {
+                    *liquidity = liquidity
+                        .checked_add(*amount)
+                        .context("Active CL liquidity overflow on Mint")?;
+                }
+                if let TickMapCompleteness::Complete {
+                    initialized_ticks, ..
+                } = tick_completeness
+                {
+                    *initialized_ticks = ticks.len();
+                }
             }
         }
         (
             ProtocolPoolState::UniswapV3 {
                 tick,
                 liquidity,
-                tick_liquidity_net,
+                tick_completeness,
+                ticks,
                 ..
             }
             | ProtocolPoolState::AerodromeCL {
                 tick,
                 liquidity,
-                tick_liquidity_net,
+                tick_completeness,
+                ticks,
                 ..
             },
             PoolEventKind::ClBurn {
@@ -1015,19 +1147,51 @@ fn apply_event_to_record(rec: &mut PoolRecord, ev: &PoolLogEvent) -> Result<()> 
             if *tick_lower >= *tick_upper {
                 bail!("Invalid Burn tick range [{tick_lower}, {tick_upper})");
             }
-            let amt_i128 = i128::try_from(*amount).context("Burn amount overflows i128")?;
-            let lower_entry = tick_liquidity_net.entry(*tick_lower).or_insert(0);
-            *lower_entry = lower_entry
-                .checked_sub(amt_i128)
-                .context("tickLower liquidityNet underflow")?;
-            let upper_entry = tick_liquidity_net.entry(*tick_upper).or_insert(0);
-            *upper_entry = upper_entry
-                .checked_add(amt_i128)
-                .context("tickUpper liquidityNet overflow")?;
-            if *tick >= *tick_lower && *tick < *tick_upper {
-                *liquidity = liquidity
-                    .checked_sub(*amount)
-                    .context("Active CL liquidity underflow on Burn")?;
+            if *amount > 0 {
+                let amt_i128 = i128::try_from(*amount).context("Burn amount overflows i128")?;
+                {
+                    let lower_entry = ticks
+                        .get_mut(tick_lower)
+                        .with_context(|| format!("Burn missing initialized tickLower {tick_lower}"))?;
+                    lower_entry.liquidity_gross = lower_entry
+                        .liquidity_gross
+                        .checked_sub(*amount)
+                        .context("tickLower liquidityGross underflow")?;
+                    lower_entry.liquidity_net = lower_entry
+                        .liquidity_net
+                        .checked_sub(amt_i128)
+                        .context("tickLower liquidityNet underflow")?;
+                    if lower_entry.liquidity_gross == 0 {
+                        ticks.remove(tick_lower);
+                    }
+                }
+                {
+                    let upper_entry = ticks
+                        .get_mut(tick_upper)
+                        .with_context(|| format!("Burn missing initialized tickUpper {tick_upper}"))?;
+                    upper_entry.liquidity_gross = upper_entry
+                        .liquidity_gross
+                        .checked_sub(*amount)
+                        .context("tickUpper liquidityGross underflow")?;
+                    upper_entry.liquidity_net = upper_entry
+                        .liquidity_net
+                        .checked_add(amt_i128)
+                        .context("tickUpper liquidityNet overflow")?;
+                    if upper_entry.liquidity_gross == 0 {
+                        ticks.remove(tick_upper);
+                    }
+                }
+                if *tick >= *tick_lower && *tick < *tick_upper {
+                    *liquidity = liquidity
+                        .checked_sub(*amount)
+                        .context("Active CL liquidity underflow on Burn")?;
+                }
+                if let TickMapCompleteness::Complete {
+                    initialized_ticks, ..
+                } = tick_completeness
+                {
+                    *initialized_ticks = ticks.len();
+                }
             }
         }
         (st, kind) => {
@@ -1102,11 +1266,34 @@ where
                 .call()
                 .await
                 .context("UniswapV3 liquidity call failed")?;
+            let tick_spacing = match id.tick_spacing {
+                Some(ts) => ts,
+                None => contract
+                    .tickSpacing()
+                    .block(block_id)
+                    .call()
+                    .await
+                    .context("UniswapV3 tickSpacing call failed")?
+                    ._0
+                    .as_i32(),
+            };
+            let multicall3: Address = BASE_MULTICALL3_ADDRESS.parse().expect("valid multicall3");
+            let (ticks, tick_completeness) = fetch_cl_initialized_ticks(
+                provider,
+                multicall3,
+                id.address,
+                PoolProtocol::UniswapV3,
+                tick_spacing,
+                block_id,
+            )
+            .await?;
             Ok(ProtocolPoolState::UniswapV3 {
                 sqrt_price_x96: U256::from(slot0.sqrtPriceX96),
                 tick: slot0.tick.as_i32(),
                 liquidity: liq._0,
-                tick_liquidity_net: BTreeMap::new(),
+                tick_spacing,
+                tick_completeness,
+                ticks,
             })
         }
         PoolProtocol::AerodromeCL => {
@@ -1123,15 +1310,223 @@ where
                 .call()
                 .await
                 .context("AerodromeCL liquidity call failed")?;
+            let tick_spacing = match id.tick_spacing {
+                Some(ts) => ts,
+                None => contract
+                    .tickSpacing()
+                    .block(block_id)
+                    .call()
+                    .await
+                    .context("AerodromeCL tickSpacing call failed")?
+                    ._0
+                    .as_i32(),
+            };
+            let multicall3: Address = BASE_MULTICALL3_ADDRESS.parse().expect("valid multicall3");
+            let (ticks, tick_completeness) = fetch_cl_initialized_ticks(
+                provider,
+                multicall3,
+                id.address,
+                PoolProtocol::AerodromeCL,
+                tick_spacing,
+                block_id,
+            )
+            .await?;
             Ok(ProtocolPoolState::AerodromeCL {
                 sqrt_price_x96: U256::from(slot0.sqrtPriceX96),
                 tick: slot0.tick.as_i32(),
                 liquidity: liq._0,
-                tick_spacing: id.tick_spacing.unwrap_or(1),
-                tick_liquidity_net: BTreeMap::new(),
+                tick_spacing,
+                tick_completeness,
+                ticks,
             })
         }
     }
+}
+
+pub fn cl_full_word_range(tick_spacing: i32) -> Result<(i16, i16)> {
+    if tick_spacing <= 0 {
+        bail!("tick_spacing must be positive, got {tick_spacing}");
+    }
+    let min_compressed = MIN_CL_TICK / tick_spacing;
+    let max_compressed = MAX_CL_TICK / tick_spacing;
+    let word_min = i16::try_from(min_compressed >> 8).context("word_min out of i16")?;
+    let word_max = i16::try_from(max_compressed >> 8).context("word_max out of i16")?;
+    Ok((word_min, word_max))
+}
+
+pub async fn fetch_cl_initialized_ticks<P, T>(
+    provider: &P,
+    multicall3_addr: Address,
+    pool: Address,
+    protocol: PoolProtocol,
+    tick_spacing: i32,
+    block_id: BlockId,
+) -> Result<(BTreeMap<i32, TickLiquidityState>, TickMapCompleteness)>
+where
+    P: Provider<T>,
+    T: Transport + Clone,
+{
+    let (word_min, word_max) = cl_full_word_range(tick_spacing)?;
+    let mc = IMulticall3State::new(multicall3_addr, provider);
+
+    let words: Vec<i16> = (word_min..=word_max).collect();
+    let mut initialized_tick_indices: Vec<i32> = Vec::new();
+
+    for chunk in words.chunks(MULTICALL_TICK_CHUNK_SIZE) {
+        let calls: Vec<IMulticall3State::Call3> = chunk
+            .iter()
+            .map(|&w| {
+                let call_data = match protocol {
+                    PoolProtocol::UniswapV3 => IUniswapV3PoolState::tickBitmapCall {
+                        wordPosition: w,
+                    }
+                    .abi_encode(),
+                    PoolProtocol::AerodromeCL => IAerodromeCLPoolState::tickBitmapCall {
+                        wordPosition: w,
+                    }
+                    .abi_encode(),
+                    _ => unreachable!("non-CL protocol"),
+                };
+                IMulticall3State::Call3 {
+                    target: pool,
+                    allowFailure: false,
+                    callData: call_data.into(),
+                }
+            })
+            .collect();
+
+        let res = mc
+            .aggregate3(calls)
+            .block(block_id)
+            .call()
+            .await
+            .context("Multicall3 tickBitmap batch failed")?;
+        if res.returnData.len() != chunk.len() {
+            bail!(
+                "Multicall3 tickBitmap length mismatch: expected {}, got {}",
+                chunk.len(),
+                res.returnData.len()
+            );
+        }
+        for (&word, item) in chunk.iter().zip(res.returnData.iter()) {
+            if !item.success {
+                bail!("tickBitmap({word}) call failed on pool {pool:?}");
+            }
+            let word_bitmap = U256::abi_decode(&item.returnData, true)
+                .with_context(|| format!("Failed to decode tickBitmap({word})"))?;
+            if word_bitmap.is_zero() {
+                continue;
+            }
+            for bit in 0..256_usize {
+                if word_bitmap.bit(bit) {
+                    let compressed = (word as i32) * 256 + (bit as i32);
+                    let tick = compressed * tick_spacing;
+                    if (MIN_CL_TICK..=MAX_CL_TICK).contains(&tick) {
+                        initialized_tick_indices.push(tick);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ticks = BTreeMap::new();
+    for chunk in initialized_tick_indices.chunks(MULTICALL_TICK_CHUNK_SIZE) {
+        let calls: Vec<IMulticall3State::Call3> = chunk
+            .iter()
+            .map(|&t| {
+                let tick_i24 = I24::try_from(t).expect("tick within int24 range");
+                let call_data = match protocol {
+                    PoolProtocol::UniswapV3 => {
+                        IUniswapV3PoolState::ticksCall { tick: tick_i24 }.abi_encode()
+                    }
+                    PoolProtocol::AerodromeCL => {
+                        IAerodromeCLPoolState::ticksCall { tick: tick_i24 }.abi_encode()
+                    }
+                    _ => unreachable!("non-CL protocol"),
+                };
+                IMulticall3State::Call3 {
+                    target: pool,
+                    allowFailure: false,
+                    callData: call_data.into(),
+                }
+            })
+            .collect();
+
+        let res = mc
+            .aggregate3(calls)
+            .block(block_id)
+            .call()
+            .await
+            .context("Multicall3 ticks() batch failed")?;
+        if res.returnData.len() != chunk.len() {
+            bail!(
+                "Multicall3 ticks() length mismatch: expected {}, got {}",
+                chunk.len(),
+                res.returnData.len()
+            );
+        }
+        for (&tick_idx, item) in chunk.iter().zip(res.returnData.iter()) {
+            if !item.success {
+                bail!("ticks({tick_idx}) call failed on pool {pool:?}");
+            }
+            let (liq_gross, liq_net, initialized) = match protocol {
+                PoolProtocol::UniswapV3 => {
+                    let d = IUniswapV3PoolState::ticksCall::abi_decode_returns(&item.returnData, true)
+                        .with_context(|| format!("Failed to decode V3 ticks({tick_idx})"))?;
+                    (d.liquidityGross, d.liquidityNet, d.initialized)
+                }
+                PoolProtocol::AerodromeCL => {
+                    let d = IAerodromeCLPoolState::ticksCall::abi_decode_returns(&item.returnData, true)
+                        .with_context(|| format!("Failed to decode AeroCL ticks({tick_idx})"))?;
+                    (d.liquidityGross, d.liquidityNet, d.initialized)
+                }
+                _ => unreachable!("non-CL protocol"),
+            };
+            if initialized && liq_gross > 0 {
+                ticks.insert(
+                    tick_idx,
+                    TickLiquidityState {
+                        liquidity_gross: liq_gross,
+                        liquidity_net: liq_net,
+                    },
+                );
+            }
+        }
+    }
+
+    let completeness = TickMapCompleteness::Complete {
+        word_min,
+        word_max,
+        initialized_ticks: ticks.len(),
+    };
+    Ok((ticks, completeness))
+}
+
+/// Computes expected active liquidity after moving from `start_tick` to `target_tick` across
+/// initialized ticks in `ticks` (matching Uniswap V3 / Slipstream directional crossing semantics).
+pub fn simulate_cl_liquidity_at_tick(
+    start_tick: i32,
+    target_tick: i32,
+    start_liquidity: u128,
+    ticks: &BTreeMap<i32, TickLiquidityState>,
+) -> Result<u128> {
+    let mut liq = i128::try_from(start_liquidity).context("start_liquidity overflows i128")?;
+    if target_tick > start_tick {
+        // Crossing upward (zeroForOne = false): cross initialized ticks t with start_tick < t <= target_tick
+        for (&_t, st) in ticks.range((start_tick + 1)..=target_tick) {
+            liq = liq
+                .checked_add(st.liquidity_net)
+                .context("Liquidity overflow crossing tick upward")?;
+        }
+    } else if target_tick < start_tick {
+        // Crossing downward (zeroForOne = true): cross initialized ticks t with target_tick < t <= start_tick
+        for (&_t, st) in ticks.range((target_tick + 1)..=start_tick).rev() {
+            liq = liq
+                .checked_sub(st.liquidity_net)
+                .context("Liquidity underflow crossing tick downward")?;
+        }
+    }
+    u128::try_from(liq).context("Resulting liquidity is negative")
 }
 
 pub fn compare_pool_states(local: &ProtocolPoolState, rpc: &ProtocolPoolState) -> Option<String> {
@@ -1173,12 +1568,16 @@ pub fn compare_pool_states(local: &ProtocolPoolState, rpc: &ProtocolPoolState) -
                 sqrt_price_x96: ls,
                 tick: lt,
                 liquidity: ll,
+                tick_completeness: lc,
+                ticks: lticks,
                 ..
             },
             ProtocolPoolState::UniswapV3 {
                 sqrt_price_x96: rs,
                 tick: rt,
                 liquidity: rl,
+                tick_completeness: rc,
+                ticks: rticks,
                 ..
             },
         )
@@ -1187,22 +1586,60 @@ pub fn compare_pool_states(local: &ProtocolPoolState, rpc: &ProtocolPoolState) -
                 sqrt_price_x96: ls,
                 tick: lt,
                 liquidity: ll,
+                tick_completeness: lc,
+                ticks: lticks,
                 ..
             },
             ProtocolPoolState::AerodromeCL {
                 sqrt_price_x96: rs,
                 tick: rt,
                 liquidity: rl,
+                tick_completeness: rc,
+                ticks: rticks,
                 ..
             },
         ) => {
-            if ls != rs || lt != rt || ll != rl {
-                Some(format!(
-                    "CL state mismatch: local=(sqrt={ls}, tick={lt}, liq={ll}) vs rpc=(sqrt={rs}, tick={rt}, liq={rl})"
-                ))
-            } else {
-                None
+            if !matches!(lc, TickMapCompleteness::Complete { .. }) {
+                return Some(format!("Local CL tick map is incomplete: {lc:?}"));
             }
+            if !matches!(rc, TickMapCompleteness::Complete { .. }) {
+                return Some(format!("RPC CL tick map is incomplete: {rc:?}"));
+            }
+            if ls != rs || lt != rt || ll != rl {
+                return Some(format!(
+                    "CL state mismatch: local=(sqrt={ls}, tick={lt}, liq={ll}) vs rpc=(sqrt={rs}, tick={rt}, liq={rl})"
+                ));
+            }
+            if lticks != rticks {
+                let mut diffs = Vec::new();
+                for (t, lv) in lticks {
+                    match rticks.get(t) {
+                        Some(rv) if rv == lv => {}
+                        Some(rv) => diffs.push(format!("tick {t}: local={lv:?} vs rpc={rv:?}")),
+                        None => diffs.push(format!("tick {t}: extra locally ({lv:?})")),
+                    }
+                    if diffs.len() >= 3 {
+                        break;
+                    }
+                }
+                if diffs.is_empty() {
+                    for (t, rv) in rticks {
+                        if !lticks.contains_key(t) {
+                            diffs.push(format!("tick {t}: missing locally (rpc={rv:?})"));
+                            if diffs.len() >= 3 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                return Some(format!(
+                    "CL initialized tick mismatch (local_count={}, rpc_count={}): {}",
+                    lticks.len(),
+                    rticks.len(),
+                    diffs.join("; ")
+                ));
+            }
+            None
         }
         _ => Some(format!(
             "Protocol mismatch: local={:?} vs rpc={:?}",
@@ -1361,7 +1798,13 @@ mod tests {
                     sqrt_price_x96: U256::from(1000_u64),
                     tick: 10,
                     liquidity: 500,
-                    tick_liquidity_net: BTreeMap::new(),
+                    tick_spacing: 10,
+                    tick_completeness: TickMapCompleteness::Complete {
+                        word_min: -346,
+                        word_max: 346,
+                        initialized_ticks: 0,
+                    },
+                    ticks: BTreeMap::new(),
                 },
                 100,
                 hash(100),
@@ -1452,14 +1895,33 @@ mod tests {
                 sqrt_price_x96,
                 tick,
                 liquidity,
-                tick_liquidity_net,
+                ticks,
+                ..
             } => {
                 assert_eq!(*sqrt_price_x96, U256::from(2000_u64));
                 assert_eq!(*tick, 15);
                 assert_eq!(*liquidity, 800);
-                assert_eq!(tick_liquidity_net.get(&0), Some(&100));
-                assert_eq!(tick_liquidity_net.get(&20), Some(&-100));
-                assert_eq!(tick_liquidity_net.get(&50), Some(&200));
+                assert_eq!(
+                    ticks.get(&0),
+                    Some(&TickLiquidityState {
+                        liquidity_gross: 100,
+                        liquidity_net: 100,
+                    })
+                );
+                assert_eq!(
+                    ticks.get(&20),
+                    Some(&TickLiquidityState {
+                        liquidity_gross: 100,
+                        liquidity_net: -100,
+                    })
+                );
+                assert_eq!(
+                    ticks.get(&50),
+                    Some(&TickLiquidityState {
+                        liquidity_gross: 200,
+                        liquidity_net: 200,
+                    })
+                );
             }
             other => panic!("unexpected state: {other:?}"),
         }
@@ -1642,34 +2104,336 @@ mod tests {
 
     #[test]
     fn test_compare_pool_states_detects_mismatch_and_matches_equal() {
+        let mut ticks = BTreeMap::new();
+        ticks.insert(
+            -100,
+            TickLiquidityState {
+                liquidity_gross: 500,
+                liquidity_net: 500,
+            },
+        );
+        ticks.insert(
+            100,
+            TickLiquidityState {
+                liquidity_gross: 500,
+                liquidity_net: -500,
+            },
+        );
+        let completeness = TickMapCompleteness::Complete {
+            word_min: -35,
+            word_max: 34,
+            initialized_ticks: 2,
+        };
         let local = ProtocolPoolState::AerodromeCL {
             sqrt_price_x96: U256::from(123456_u64),
             tick: -42,
             liquidity: 9999,
             tick_spacing: 100,
-            tick_liquidity_net: BTreeMap::new(),
+            tick_completeness: completeness.clone(),
+            ticks: ticks.clone(),
         };
         let rpc_same = ProtocolPoolState::AerodromeCL {
             sqrt_price_x96: U256::from(123456_u64),
             tick: -42,
             liquidity: 9999,
             tick_spacing: 100,
-            tick_liquidity_net: BTreeMap::new(),
+            tick_completeness: completeness.clone(),
+            ticks: ticks.clone(),
         };
         let rpc_diff = ProtocolPoolState::AerodromeCL {
             sqrt_price_x96: U256::from(123457_u64),
             tick: -42,
             liquidity: 9999,
             tick_spacing: 100,
-            tick_liquidity_net: BTreeMap::new(),
+            tick_completeness: completeness.clone(),
+            ticks: ticks.clone(),
         };
+        let mut ticks_diff = ticks;
+        ticks_diff.insert(
+            200,
+            TickLiquidityState {
+                liquidity_gross: 100,
+                liquidity_net: 100,
+            },
+        );
+        let rpc_tick_diff = ProtocolPoolState::AerodromeCL {
+            sqrt_price_x96: U256::from(123456_u64),
+            tick: -42,
+            liquidity: 9999,
+            tick_spacing: 100,
+            tick_completeness: TickMapCompleteness::Complete {
+                word_min: -35,
+                word_max: 34,
+                initialized_ticks: 3,
+            },
+            ticks: ticks_diff,
+        };
+        let incomplete = ProtocolPoolState::AerodromeCL {
+            sqrt_price_x96: U256::from(123456_u64),
+            tick: -42,
+            liquidity: 9999,
+            tick_spacing: 100,
+            tick_completeness: TickMapCompleteness::Incomplete {
+                reason: "not loaded".to_string(),
+            },
+            ticks: BTreeMap::new(),
+        };
+
         assert!(compare_pool_states(&local, &rpc_same).is_none());
         assert!(compare_pool_states(&local, &rpc_diff)
             .unwrap()
             .contains("CL state mismatch"));
+        assert!(compare_pool_states(&local, &rpc_tick_diff)
+            .unwrap()
+            .contains("CL initialized tick mismatch"));
+        assert!(compare_pool_states(&incomplete, &rpc_same)
+            .unwrap()
+            .contains("incomplete"));
 
         // Ensure I24/U160 types compile cleanly with sol! bindings
         let _ = (I24::ZERO, U160::ZERO);
+    }
+
+    #[test]
+    fn test_incomplete_cl_tick_map_is_never_usable_for_quoting() {
+        let mut store = PoolStateStore::new(8453);
+        let v3 = v3_pool_id();
+        let v3_addr = v3.address;
+        store
+            .initialize_pool(
+                v3,
+                ProtocolPoolState::UniswapV3 {
+                    sqrt_price_x96: U256::from(1000_u64),
+                    tick: 0,
+                    liquidity: 500,
+                    tick_spacing: 10,
+                    tick_completeness: TickMapCompleteness::Incomplete {
+                        reason: "baseline ticks not yet loaded".to_string(),
+                    },
+                    ticks: BTreeMap::new(),
+                },
+                100,
+                hash(100),
+            )
+            .unwrap();
+
+        assert!(matches!(
+            store.usable_pool_state(&v3_addr, 100),
+            Err(UnavailableReason::IncompleteTickMap { .. })
+        ));
+        assert!(store.usable_pools_at(100).is_empty());
+    }
+
+    #[test]
+    fn test_tick_crossings_bidirectional_mint_burn_and_reorg_replay() {
+        let mut store = PoolStateStore::new(8453);
+        let v3 = v3_pool_id();
+        let v3_addr = v3.address;
+
+        // Baseline: active tick=10, position [0, 30) with L=1000, and [20, 50) with L=400.
+        // At tick=10: only [0, 30) is in range -> active L=1000.
+        // Crossing upward past tick=20 enters [20, 50) -> L becomes 1400.
+        // Crossing upward past tick=30 exits [0, 30) -> L becomes 400.
+        let mut initial_ticks = BTreeMap::new();
+        initial_ticks.insert(
+            0,
+            TickLiquidityState {
+                liquidity_gross: 1000,
+                liquidity_net: 1000,
+            },
+        );
+        initial_ticks.insert(
+            20,
+            TickLiquidityState {
+                liquidity_gross: 400,
+                liquidity_net: 400,
+            },
+        );
+        initial_ticks.insert(
+            30,
+            TickLiquidityState {
+                liquidity_gross: 1000,
+                liquidity_net: -1000,
+            },
+        );
+        initial_ticks.insert(
+            50,
+            TickLiquidityState {
+                liquidity_gross: 400,
+                liquidity_net: -400,
+            },
+        );
+
+        store
+            .initialize_pool(
+                v3,
+                ProtocolPoolState::UniswapV3 {
+                    sqrt_price_x96: U256::from(1000_u64),
+                    tick: 10,
+                    liquidity: 1000,
+                    tick_spacing: 10,
+                    tick_completeness: TickMapCompleteness::Complete {
+                        word_min: -346,
+                        word_max: 346,
+                        initialized_ticks: 4,
+                    },
+                    ticks: initial_ticks.clone(),
+                },
+                100,
+                hash(100),
+            )
+            .unwrap();
+
+        // Verify bidirectional tick crossing math from tick=10 (L=1000) -> tick=35 -> tick=25 -> tick=5
+        assert_eq!(simulate_cl_liquidity_at_tick(10, 25, 1000, &initial_ticks).unwrap(), 1400);
+        assert_eq!(simulate_cl_liquidity_at_tick(10, 35, 1000, &initial_ticks).unwrap(), 400);
+        assert_eq!(simulate_cl_liquidity_at_tick(35, 25, 400, &initial_ticks).unwrap(), 1400);
+        assert_eq!(simulate_cl_liquidity_at_tick(25, 5, 1400, &initial_ticks).unwrap(), 1000);
+
+        // Block 101 (Fork A):
+        // tx=0, log=0: Mint [40, 60) amount 300 (above current tick 10)
+        // tx=0, log=1: Swap crosses upward from tick 10 -> tick 35 (L becomes 400)
+        // tx=1, log=0: Burn [20, 50) amount 400 (fully removes tick 20 and tick 50; 35 is in [20,50) so active L becomes 0)
+        // tx=1, log=1: Swap crosses downward from tick 35 -> tick 25 (crosses 30 downward -> L becomes 1000)
+        let block_101_events = vec![
+            PoolLogEvent {
+                key: PoolEventKey {
+                    block_number: 101,
+                    tx_index: 0,
+                    log_index: 0,
+                },
+                block_hash: hash(101),
+                pool_address: v3_addr,
+                kind: PoolEventKind::ClMint {
+                    tick_lower: 40,
+                    tick_upper: 60,
+                    amount: 300,
+                },
+            },
+            PoolLogEvent {
+                key: PoolEventKey {
+                    block_number: 101,
+                    tx_index: 0,
+                    log_index: 1,
+                },
+                block_hash: hash(101),
+                pool_address: v3_addr,
+                kind: PoolEventKind::ClSwap {
+                    amount0: I256::ZERO,
+                    amount1: I256::ZERO,
+                    sqrt_price_x96: U256::from(2000_u64),
+                    liquidity: 400,
+                    tick: 35,
+                },
+            },
+            PoolLogEvent {
+                key: PoolEventKey {
+                    block_number: 101,
+                    tx_index: 1,
+                    log_index: 0,
+                },
+                block_hash: hash(101),
+                pool_address: v3_addr,
+                kind: PoolEventKind::ClBurn {
+                    tick_lower: 20,
+                    tick_upper: 50,
+                    amount: 400,
+                },
+            },
+            PoolLogEvent {
+                key: PoolEventKey {
+                    block_number: 101,
+                    tx_index: 1,
+                    log_index: 1,
+                },
+                block_hash: hash(101),
+                pool_address: v3_addr,
+                kind: PoolEventKind::ClSwap {
+                    amount0: I256::ZERO,
+                    amount1: I256::ZERO,
+                    sqrt_price_x96: U256::from(1500_u64),
+                    liquidity: 1000,
+                    tick: 25,
+                },
+            },
+        ];
+
+        store
+            .apply_block_logs(101, hash(101), hash(100), block_101_events)
+            .unwrap();
+
+        let rec_101 = store.usable_pool_state(&v3_addr, 101).unwrap();
+        match rec_101.state.as_ref().unwrap() {
+            ProtocolPoolState::UniswapV3 { tick, liquidity, ticks, .. } => {
+                assert_eq!(*tick, 25);
+                assert_eq!(*liquidity, 1000);
+                // Ticks 20 and 50 were fully burned and must be cleared
+                assert!(!ticks.contains_key(&20));
+                assert!(!ticks.contains_key(&50));
+                assert!(ticks.contains_key(&40));
+                assert!(ticks.contains_key(&60));
+                // Crossing from 25 -> 45 now crosses 30 (-1000) and 40 (+300) -> 300
+                assert_eq!(simulate_cl_liquidity_at_tick(25, 45, *liquidity, ticks).unwrap(), 300);
+            }
+            other => panic!("unexpected state: {other:?}"),
+        }
+
+        // Reorg block 101 -> Fork B (hash 201, parent hash 100)
+        let reorg = store
+            .apply_block_logs(101, hash(201), hash(100), vec![])
+            .unwrap();
+        assert_eq!(
+            reorg,
+            BlockApplyOutcome::ReorgRolledBack {
+                fork_block: 101,
+                rolled_back_blocks: vec![101],
+                reconcile_required: false,
+            }
+        );
+        // Must have rolled back to exact baseline tick map at block 100!
+        let rec_100 = store.usable_pool_state(&v3_addr, 100).unwrap();
+        match rec_100.state.as_ref().unwrap() {
+            ProtocolPoolState::UniswapV3 { tick, liquidity, ticks, .. } => {
+                assert_eq!(*tick, 10);
+                assert_eq!(*liquidity, 1000);
+                assert_eq!(ticks, &initial_ticks);
+            }
+            other => panic!("unexpected state: {other:?}"),
+        }
+
+        // Replay Fork B block 101 with a single downward swap to tick 5 (no crossing)
+        store
+            .apply_block_logs(
+                101,
+                hash(201),
+                hash(100),
+                vec![PoolLogEvent {
+                    key: PoolEventKey {
+                        block_number: 101,
+                        tx_index: 0,
+                        log_index: 0,
+                    },
+                    block_hash: hash(201),
+                    pool_address: v3_addr,
+                    kind: PoolEventKind::ClSwap {
+                        amount0: I256::ZERO,
+                        amount1: I256::ZERO,
+                        sqrt_price_x96: U256::from(900_u64),
+                        liquidity: 1000,
+                        tick: 5,
+                    },
+                }],
+            )
+            .unwrap();
+        let rec_fork_b = store.usable_pool_state(&v3_addr, 101).unwrap();
+        match rec_fork_b.state.as_ref().unwrap() {
+            ProtocolPoolState::UniswapV3 { tick, liquidity, ticks, .. } => {
+                assert_eq!(*tick, 5);
+                assert_eq!(*liquidity, 1000);
+                assert_eq!(ticks, &initial_ticks);
+            }
+            other => panic!("unexpected state: {other:?}"),
+        }
     }
 
     #[test]
