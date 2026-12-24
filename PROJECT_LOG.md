@@ -1080,3 +1080,22 @@
   - Live read-only Base Mainnet run (`opportunity_verify.exe --rpc-url https://base-rpc.publicnode.com --json` at block `74536774`): verified exact pool deployment identity for both Uniswap V3 and Aerodrome CL pools, quoted `leg1_out=154667508` -> `leg2_out=99919528143681692`, and emitted `Rejected(NoGrossSpreadAfterFlashFee)` with explicit hypothetical scenario warning.
   - GitHub Actions CI run `51537475521` on commit `1a4c33486ea42cc9eadbba4c83e74256ae4babf0`: both `Foundry Test Suite` (ID `159278110580`) and `Rust Test Suite` (ID `159278110939`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 100: Phase 0.7.4 — Reproducible Historical Opportunity Replay (`fbe644a`)
+- **Objective:** Establish reproducible, chronological, look-ahead-free historical opportunity replay from recorded pool events and historical block state, recording all evaluated and rejected candidates and separating hypothetical simulated execution from actual observed execution.
+- **Changes Implemented:**
+  - `crates/shared/src/historical_replay.rs` (exported via `crates/shared/src/lib.rs`):
+    - `HistoricalReplayDataset`, `RecordedBlockData`, `ReplayRouteSpec`, `ReplayCostAssumptions`, `EvaluatedCandidateRecord`, `HistoricalReplayReport`.
+    - `EvidenceMode` (`HypotheticalSimulated` vs `ActualObservedExecution`) so simulated replay results are never misread as actual executed profit.
+    - `compute_replay_manifest_hash`: computes a deterministic Keccak-256 manifest hash over `code_version`, `dataset`, `routes`, `loan_sizes_wei`, `policy`, and `cost_assumptions`.
+    - `replay_historical_dataset`: validates strictly ascending block order, steps `PoolStateStore` block-by-block with zero look-ahead bias, reconstructs both swap legs at the same block (`quote_v2_constant_product_out` or exact-block `recorded_quotes`), applies `tx_cost` + `verify_opportunity_with_evidence`, and records every evaluated candidate and exact `rejection_breakdown`.
+    - Added 2 unit tests: `test_replay_is_deterministic_reproducible_and_no_lookahead_bias` and `test_replay_gap_marks_pools_unavailable_and_records_rejection`.
+  - `bot/src/bin/historical_replay.rs`:
+    - Read-only CLI supporting `--record` (fetching baseline pool snapshots with full CL tick bitmaps, block headers, logs, exact-block quotes, and L1 oracle estimates into JSON) and offline deterministic `--dataset` replay.
+- **Verification:**
+  - Local `cargo test --workspace --locked --offline`: `143` tests passed, `0` failed (`52` in `shared`, `1` in `historical_replay.rs`, `1` in `opportunity_verify.rs`, `1` in `tx_cost_reconstruct.rs`, `1` in `pool_state_validate.rs`, `43` in `monitor`, `22` in `main.rs`, `15` in `mev_evidence.rs`, `4` in `candidate_replay.rs`, `2` in `simulator`, `1` in `executor`).
+  - Recorded 3-block Base Mainnet dataset (`74539837`–`74539840`) and ran `historical_replay.exe --dataset ...` twice offline: identical SHA-256 (`ADFAB5F826F182AA4EC48588895681CA1CC0253265FB16DE47C7062431FD2770`), `replay_manifest_hash=0x07526d3c48e53da46ccba63aca9fbc539db0fa08f7a8294fe958fe542a0ff829`, `blocks_replayed=3`, `candidates_evaluated=6`, `candidates_verified_profitable=0`, `candidates_rejected=6` (`NoGrossSpreadAfterFlashFee: 6`), `evidence_mode=HypotheticalSimulated`.
+  - GitHub Actions CI run `51539353002` on commit `fbe644ad58e454f267c2cb0da40e8795e4ee8a73`: both `Rust Test Suite` (ID `159284239267`) and `Foundry Test Suite` (ID `159284239745`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
