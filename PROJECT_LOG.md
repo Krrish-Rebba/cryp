@@ -997,3 +997,18 @@
     - Applied blocks `74522347`–`74522352` and passed full RPC boundary validation for all 4 pools at blocks `74522348`, `74522350`, and `74522352`.
   - GitHub Actions CI run `51529895274` on commit `795015715756a0cca0bbea906b79cfdf042cca2f`: both `Foundry Test Suite` (ID `159253472414`) and `Rust Test Suite` (ID `159253472662`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 96: Phase 0.7.1.1 Fix — Fail Closed on Bitmap/Tick Storage Inconsistency (`c958a41`)
+- **Problem / Review Finding:**
+  - `fetch_cl_initialized_ticks()` previously skipped any bitmap-discovered tick whose `ticks()` call returned `initialized == false` or `liquidityGross == 0`, while still returning `TickMapCompleteness::Complete`.
+- **Changes Implemented (`crates/shared/src/pool_state.rs`):**
+  - Extracted `validate_and_decode_cl_tick_return(protocol, tick_idx, return_data)` and called it for every bitmap-discovered tick in `fetch_cl_initialized_ticks()`.
+  - Enforced `initialized == true` and `liquidityGross > 0` for every set bitmap bit, returning an explicit error instead of silently skipping the tick or marking the tick map `Complete`.
+  - Added `test_bitmap_discovered_tick_contradicting_storage_fails_closed` covering `initialized == false` (Uniswap V3 and Aerodrome CL), `liquidityGross == 0`, and valid tick decoding.
+- **Verification:**
+  - Local `cargo test --workspace --locked --offline`: `123` tests passed, `0` failed (`35` in `shared`, `1` in `pool_state_validate.rs`, `43` in `monitor`, `22` in `main.rs`, `15` in `mev_evidence.rs`, `4` in `candidate_replay.rs`, `2` in `simulator`, `1` in `executor`).
+  - Local `cargo build --release --workspace --locked --offline`: exited `0`.
+  - GitHub Actions CI run `51531473897` on commit `c958a418aa3cea04aa96b2e774d0573f8a51da7f`: both `Foundry Test Suite` (ID `159258617344`) and `Rust Test Suite` (ID `159258617702`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
