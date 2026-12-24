@@ -20,7 +20,11 @@ sol! {
 pub enum CostSource {
     ActualReceipt,
     ActualBlockAndReceipt,
-    EstimatedGasPriceOracle,
+    /// Historical `GasPriceOracle.getL1Fee(rawSignedTx)` estimate (includes RLP envelope + signature).
+    EstimatedGasPriceOracleRawTx,
+    /// Historical `GasPriceOracle.getL1Fee(tx.input)` estimate (calldata only; excludes RLP tx envelope
+    /// and signature overhead, so it underestimates full-tx L1 data fee and must not be treated as actual).
+    EstimatedGasPriceOracleCalldataOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,7 +174,7 @@ pub fn reconstruct_tx_cost_from_parts(
     tx_hash: B256,
     receipt: &RawReceiptCostFields,
     base_fee_per_gas_wei: Option<u128>,
-    oracle_l1_fee_estimate_wei: Option<u128>,
+    oracle_l1_fee_estimate: Option<(u128, CostSource)>,
     oracle_error: Option<&str>,
 ) -> TransactionCostBreakdown {
     let mut missing = Vec::new();
@@ -270,11 +274,20 @@ pub fn reconstruct_tx_cost_from_parts(
             wei: actual_l1,
             source: CostSource::ActualReceipt,
         }
-    } else if let Some(est_l1) = oracle_l1_fee_estimate_wei {
-        estimate_notes.push("l1_data_fee estimated via GasPriceOracle.getL1Fee".to_string());
+    } else if let Some((est_l1, est_source)) = oracle_l1_fee_estimate {
+        let note = match est_source {
+            CostSource::EstimatedGasPriceOracleRawTx => {
+                "l1_data_fee estimated via GasPriceOracle.getL1Fee(raw_signed_tx)"
+            }
+            CostSource::EstimatedGasPriceOracleCalldataOnly => {
+                "l1_data_fee estimated via GasPriceOracle.getL1Fee(tx.input calldata only; excludes RLP tx envelope)"
+            }
+            _ => "l1_data_fee estimated via GasPriceOracle",
+        };
+        estimate_notes.push(note.to_string());
         ReconstructedAmount::Estimated {
             wei: est_l1,
-            source: CostSource::EstimatedGasPriceOracle,
+            source: est_source,
         }
     } else {
         let reason = match oracle_error {
@@ -369,52 +382,74 @@ where
         .with_context(|| format!("Block {block_number} not found"))?;
     let base_fee_per_gas_wei = block.header.base_fee_per_gas.map(|bf| bf as u128);
 
-    let mut oracle_l1_fee_estimate_wei = None;
+    let mut oracle_l1_fee_estimate: Option<(u128, CostSource)> = None;
     let mut oracle_error: Option<String> = None;
 
     if receipt.l1_fee_wei.is_none() {
         if let Some(oracle_addr) = gas_price_oracle {
-            let tx_val: Result<Value> = provider
-                .raw_request("eth_getTransactionByHash".into(), [tx_hash])
+            // Base GasPriceOracle.getL1Fee expects full RLP-encoded tx bytes (to account for
+            // envelope/signature size and compression). Try eth_getRawTransactionByHash first,
+            // and fall back to tx.input calldata only if raw tx bytes are unavailable.
+            let raw_tx_res: Result<Value> = provider
+                .raw_request("eth_getRawTransactionByHash".into(), [tx_hash])
                 .await
                 .map_err(Into::into);
-            match tx_val {
-                Ok(v) if !v.is_null() => {
-                    if let Some(input_hex) = v.get("input").and_then(|x| x.as_str()) {
-                        match input_hex.parse::<Bytes>() {
-                            Ok(input_bytes) => {
-                                let oracle = IGasPriceOracleCost::new(oracle_addr, provider);
-                                match oracle
-                                    .getL1Fee(input_bytes)
-                                    .block(BlockId::number(block_number))
-                                    .call()
-                                    .await
-                                {
-                                    Ok(res) => match u128::try_from(res._0) {
-                                        Ok(val) => oracle_l1_fee_estimate_wei = Some(val),
-                                        Err(_) => {
-                                            oracle_error =
-                                                Some("getL1Fee result overflowed u128".to_string())
-                                        }
-                                    },
-                                    Err(e) => {
-                                        oracle_error = Some(format!("getL1Fee call failed: {e}"))
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                oracle_error = Some(format!("Invalid tx input hex: {e}"));
-                            }
-                        }
-                    } else {
-                        oracle_error = Some("eth_getTransactionByHash missing input".to_string());
+            let mut payload: Option<(Bytes, CostSource)> = None;
+            if let Ok(Value::String(raw_hex)) = raw_tx_res {
+                if let Ok(raw_bytes) = raw_hex.parse::<Bytes>() {
+                    if !raw_bytes.is_empty() {
+                        payload = Some((raw_bytes, CostSource::EstimatedGasPriceOracleRawTx));
                     }
                 }
-                Ok(_) => {
-                    oracle_error = Some("eth_getTransactionByHash returned null".to_string());
+            }
+
+            if payload.is_none() {
+                let tx_val: Result<Value> = provider
+                    .raw_request("eth_getTransactionByHash".into(), [tx_hash])
+                    .await
+                    .map_err(Into::into);
+                match tx_val {
+                    Ok(v) if !v.is_null() => {
+                        if let Some(input_hex) = v.get("input").and_then(|x| x.as_str()) {
+                            match input_hex.parse::<Bytes>() {
+                                Ok(input_bytes) => {
+                                    payload = Some((
+                                        input_bytes,
+                                        CostSource::EstimatedGasPriceOracleCalldataOnly,
+                                    ));
+                                }
+                                Err(e) => {
+                                    oracle_error = Some(format!("Invalid tx input hex: {e}"));
+                                }
+                            }
+                        } else {
+                            oracle_error = Some("eth_getTransactionByHash missing input".to_string());
+                        }
+                    }
+                    Ok(_) => {
+                        oracle_error = Some("eth_getTransactionByHash returned null".to_string());
+                    }
+                    Err(e) => {
+                        oracle_error = Some(format!("eth_getTransactionByHash failed: {e}"));
+                    }
                 }
-                Err(e) => {
-                    oracle_error = Some(format!("eth_getTransactionByHash failed: {e}"));
+            }
+
+            if let Some((oracle_bytes, source)) = payload {
+                let oracle = IGasPriceOracleCost::new(oracle_addr, provider);
+                match oracle
+                    .getL1Fee(oracle_bytes)
+                    .block(BlockId::number(block_number))
+                    .call()
+                    .await
+                {
+                    Ok(res) => match u128::try_from(res._0) {
+                        Ok(val) => oracle_l1_fee_estimate = Some((val, source)),
+                        Err(_) => {
+                            oracle_error = Some("getL1Fee result overflowed u128".to_string())
+                        }
+                    },
+                    Err(e) => oracle_error = Some(format!("getL1Fee call failed: {e}")),
                 }
             }
         }
@@ -425,7 +460,7 @@ where
         tx_hash,
         &receipt,
         base_fee_per_gas_wei,
-        oracle_l1_fee_estimate_wei,
+        oracle_l1_fee_estimate,
         oracle_error.as_deref(),
     ))
 }
@@ -457,7 +492,7 @@ mod tests {
             B256::repeat_byte(0x11),
             &receipt,
             base_fee,
-            Some(999_999_999),
+            Some((999_999_999, CostSource::EstimatedGasPriceOracleRawTx)),
             None,
         );
 
@@ -513,7 +548,7 @@ mod tests {
             B256::repeat_byte(0x22),
             &receipt,
             Some(400),
-            Some(25_000_000),
+            Some((25_000_000, CostSource::EstimatedGasPriceOracleCalldataOnly)),
             None,
         );
 
@@ -526,7 +561,7 @@ mod tests {
             breakdown.l1_data_fee,
             ReconstructedAmount::Estimated {
                 wei: 25_000_000,
-                source: CostSource::EstimatedGasPriceOracle,
+                source: CostSource::EstimatedGasPriceOracleCalldataOnly,
             }
         );
         assert_eq!(breakdown.total_actual_only_wei, None);
@@ -597,5 +632,222 @@ mod tests {
             CostCompleteness::Incomplete { .. }
         ));
         assert_eq!(breakdown.total_actual_only_wei, None);
+    }
+
+    async fn spawn_mock_rpc<F>(handler: F) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &Value) -> Value + Send + Sync + 'static,
+    {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let methods_bg = methods.clone();
+        let handler = Arc::new(handler);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let methods_bg = methods_bg.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 65536];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body_str = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let req_json: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    let id = req_json.get("id").cloned().unwrap_or(json!(1));
+                    let method = req_json
+                        .get("method")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    methods_bg.lock().unwrap().push(method.clone());
+                    let params = req_json.get("params").cloned().unwrap_or(Value::Null);
+                    let result = handler(&method, &params);
+                    let resp_body = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result,
+                    }))
+                    .unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), methods)
+    }
+
+    fn minimal_block_json(number_hex: &str, base_fee_hex: &str) -> Value {
+        json!({
+            "number": number_hex,
+            "hash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "parentHash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "nonce": "0x0000000000000000",
+            "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "stateRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "miner": "0x0000000000000000000000000000000000000000",
+            "difficulty": "0x0",
+            "totalDifficulty": "0x0",
+            "extraData": "0x",
+            "size": "0x100",
+            "gasLimit": "0x1c9c380",
+            "gasUsed": "0x5208",
+            "timestamp": "0x67000000",
+            "baseFeePerGas": base_fee_hex,
+            "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "transactions": [],
+            "uncles": []
+        })
+    }
+
+    #[tokio::test]
+    async fn test_rpc_receipt_with_l1_fee_never_calls_oracle() {
+        let (url, methods) = spawn_mock_rpc(|method, _| match method {
+            "eth_getTransactionReceipt" => json!({
+                "blockNumber": "0x64",
+                "transactionIndex": "0x0",
+                "status": "0x1",
+                "gasUsed": "0x5208",
+                "effectiveGasPrice": "0x3e8",
+                "l1Fee": "0x1f4"
+            }),
+            "eth_getBlockByNumber" => minimal_block_json("0x64", "0x190"),
+            _ => Value::Null,
+        })
+        .await;
+
+        let provider = alloy::providers::ProviderBuilder::new().on_http(url.parse().unwrap());
+        let oracle: Address = BASE_GAS_PRICE_ORACLE_ADDRESS.parse().unwrap();
+        let res = reconstruct_tx_cost_from_rpc(&provider, 8453, B256::repeat_byte(0x01), Some(oracle))
+            .await
+            .unwrap();
+
+        assert_eq!(res.completeness, CostCompleteness::ActualComplete);
+        assert_eq!(res.total_actual_only_wei, Some(21_000 * 1_000 + 500));
+        let called = methods.lock().unwrap().clone();
+        assert!(!called.contains(&"eth_call".to_string()));
+        assert!(!called.contains(&"eth_getTransactionByHash".to_string()));
+        assert!(!called.contains(&"eth_getRawTransactionByHash".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_rpc_receipt_missing_l1_fee_calls_historical_oracle() {
+        let (url, methods) = spawn_mock_rpc(|method, params| match method {
+            "eth_getTransactionReceipt" => json!({
+                "blockNumber": "0x64",
+                "transactionIndex": "0x0",
+                "status": "0x1",
+                "gasUsed": "0x5208",
+                "effectiveGasPrice": "0x3e8"
+            }),
+            "eth_getBlockByNumber" => minimal_block_json("0x64", "0x190"),
+            "eth_getRawTransactionByHash" => Value::Null,
+            "eth_getTransactionByHash" => json!({ "input": "0x1234" }),
+            "eth_call" => {
+                // Must pass historical block 0x64, never "latest"
+                assert_eq!(params.as_array().unwrap()[1], json!("0x64"));
+                json!("0x00000000000000000000000000000000000000000000000000000000000003e8")
+            }
+            _ => Value::Null,
+        })
+        .await;
+
+        let provider = alloy::providers::ProviderBuilder::new().on_http(url.parse().unwrap());
+        let oracle: Address = BASE_GAS_PRICE_ORACLE_ADDRESS.parse().unwrap();
+        let res = reconstruct_tx_cost_from_rpc(&provider, 8453, B256::repeat_byte(0x02), Some(oracle))
+            .await
+            .unwrap();
+
+        assert!(matches!(res.completeness, CostCompleteness::EstimateAssisted { .. }));
+        assert_eq!(
+            res.l1_data_fee,
+            ReconstructedAmount::Estimated {
+                wei: 1_000,
+                source: CostSource::EstimatedGasPriceOracleCalldataOnly,
+            }
+        );
+        assert_eq!(res.total_actual_only_wei, None);
+        assert_eq!(res.total_with_estimates_wei, Some(21_000 * 1_000 + 1_000));
+        assert!(methods.lock().unwrap().contains(&"eth_call".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_rpc_missing_tx_or_input_keeps_l1_fee_unknown() {
+        let (url, _methods) = spawn_mock_rpc(|method, _| match method {
+            "eth_getTransactionReceipt" => json!({
+                "blockNumber": "0x64",
+                "transactionIndex": "0x0",
+                "status": "0x1",
+                "gasUsed": "0x5208",
+                "effectiveGasPrice": "0x3e8"
+            }),
+            "eth_getBlockByNumber" => minimal_block_json("0x64", "0x190"),
+            "eth_getRawTransactionByHash" => Value::Null,
+            "eth_getTransactionByHash" => Value::Null,
+            _ => Value::Null,
+        })
+        .await;
+
+        let provider = alloy::providers::ProviderBuilder::new().on_http(url.parse().unwrap());
+        let oracle: Address = BASE_GAS_PRICE_ORACLE_ADDRESS.parse().unwrap();
+        let res = reconstruct_tx_cost_from_rpc(&provider, 8453, B256::repeat_byte(0x03), Some(oracle))
+            .await
+            .unwrap();
+
+        assert!(res.l1_data_fee.is_unknown());
+        assert!(matches!(res.completeness, CostCompleteness::Incomplete { .. }));
+        assert_eq!(res.total_actual_only_wei, None);
+        assert_eq!(res.total_with_estimates_wei, None);
+    }
+
+    #[tokio::test]
+    async fn test_rpc_missing_historical_block_fails_closed() {
+        let (url, methods) = spawn_mock_rpc(|method, _| match method {
+            "eth_getTransactionReceipt" => json!({
+                "blockNumber": "0x64",
+                "transactionIndex": "0x0",
+                "status": "0x1",
+                "gasUsed": "0x5208",
+                "effectiveGasPrice": "0x3e8",
+                "l1Fee": "0x1f4"
+            }),
+            "eth_getBlockByNumber" => Value::Null,
+            _ => Value::Null,
+        })
+        .await;
+
+        let provider = alloy::providers::ProviderBuilder::new().on_http(url.parse().unwrap());
+        let err = reconstruct_tx_cost_from_rpc(&provider, 8453, B256::repeat_byte(0x04), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not found"));
+        // Must not fall back to calling latest block
+        let block_calls = methods
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| *m == "eth_getBlockByNumber")
+            .count();
+        assert_eq!(block_calls, 1);
     }
 }
