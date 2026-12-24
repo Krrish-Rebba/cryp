@@ -1121,3 +1121,25 @@
   - `cargo build --release --workspace --locked --offline`: exited `0`.
   - GitHub Actions CI run `51541308030` on commit `363e8674c85d89e349451762c1310e62f0b93448`: both `Rust Test Suite` (ID `159290654548`) and `Foundry Test Suite` (ID `159290655070`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 102: Phase 0.7.4.2 — Per-Block Historical Financing Evidence & Conservative Next-Block Execution Model (`75b29fd`)
+- **Objective:** Close the two remaining historical-validity gaps identified in the review of `363e867`: per-block historical financing fee verification and separation of observation time (`b`) from execution time (`b + 1`).
+- **Changes Implemented:**
+  - `crates/shared/src/historical_replay.rs`:
+    - **Per-Block Financing Evidence (`BlockFinancingEvidence`):** Moved financing evidence into `RecordedBlockData.financing` with `lender`, `block_number`, `block_hash`, `source_contract`, and `fee_evidence`. `BlockFinancingEvidence::fee_bps_for_block()` validates lender, exact `block_number`, and exact `block_hash`, failing closed as `IncompleteCostEvidence` if mismatched or `Unknown`.
+    - **Conservative Next-Block Execution Model (`ConservativeNextBlock(obs=b, exec=b+1)`):**
+      - Captures observation-time quotes at block `b` before advancing `PoolStateStore` to `b + 1`.
+      - Applies `b + 1` events and evaluates both swap legs, per-block financing evidence, and execution costs against `b + 1` state.
+      - Records `observation_block`, `execution_block`, `observation_leg1_out_wei`, and `observation_leg2_out_wei` in `EvaluatedCandidateRecord`, and tracks `candidates_with_observation_spread` separately from `candidates_with_execution_gross_spread`.
+      - Fails closed when the next execution block is missing (`execution_block: None`), non-contiguous, or has a parent-hash inconsistency.
+    - **Tests:** `test_next_block_execution_and_disappearing_spread_rejected`, `test_per_block_financing_fee_change_mismatch_and_unknown_rejected`, `test_no_future_block_lookahead_and_reproducibility`, `test_execution_parent_hash_inconsistency_fails_closed`, `test_manifest_hash_changes_with_git_revision_and_assumptions`, and `test_replay_aggregate_overflow_fails_explicitly`.
+  - `bot/src/bin/historical_replay.rs`:
+    - Queries Balancer V2 `ProtocolFeesCollector.getFlashLoanFeePercentage()` at every recorded block `b` (with `blk.header.hash`), storing `Unknown` if the historical RPC call fails.
+- **Verification:**
+  - `cargo fmt --all -- --check`: passed (`0` exit code).
+  - `cargo test --workspace --locked --offline`: `147` tests passed, `0` failed (`56` in `shared`, `1` in `historical_replay.rs`, `1` in `opportunity_verify.rs`, `1` in `tx_cost_reconstruct.rs`, `1` in `pool_state_validate.rs`, `43` in `monitor`, `22` in `main.rs`, `15` in `mev_evidence.rs`, `4` in `candidate_replay.rs`, `2` in `simulator`, `1` in `executor`).
+  - `cargo build --release --workspace --locked --offline`: exited `0`.
+  - GitHub Actions CI run `51542560992` on commit `75b29fd1fa324ff1e6a900cd9f2e6ae088a671a2`: both `Rust Test Suite` (ID `159294773935`) and `Foundry Test Suite` (ID `159294774490`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
