@@ -1058,3 +1058,25 @@
   - Live read-only Base Mainnet run (`opportunity_verify.exe --rpc-url https://base-rpc.publicnode.com` at block `74532642`, `0.1 WETH` across Uniswap V3 and Aerodrome CL): loaded full CL tick bitmaps, quoted `leg1_out=154908045` -> `leg2_out=99891495660164482`, and rejected `NoGrossSpreadAfterFlashFee`.
   - GitHub Actions CI run `51535268318` on commit `36806e48a662716e7d0a54e783f714209dc9d45f`: both `Foundry Test Suite` (ID `159270927090`) and `Rust Test Suite` (ID `159270927467`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 99: Phase 0.7.3 Follow-Up — Exact Pool-to-Quote Identity, Integer Tax Arithmetic, Checked Overflow & Scenario-Assumption Labels (`1a4c334`)
+- **Objective:** Resolve all four correctness findings from the independent review of `36806e4` before closing Phase 0.7.3.
+- **Changes Implemented:**
+  - `crates/shared/src/opportunity_verifier.rs`:
+    - **Exact Pool-to-Quote Identity (`validate_pool_id_against_leg`, `verify_leg_pool_deployment_at_block`):**
+      - `verify_opportunity_with_evidence` validates `pool_store.chain_id() == candidate.chain_id` and verifies each leg's `PoolRecord.id` against requested `token_in`/`token_out`, protocol, `fee_tier`, `tick_spacing`, and `stable`/`factory` (rejecting with `VerificationRejection::PoolQuoteIdentityMismatch` or `ChainIdMismatch`).
+      - `quote_leg_at_block` calls `verify_leg_pool_deployment_at_block` before quoting, verifying `router_or_quoter.factory() == leg.factory` (for V2, V3, AeroCL) and `factory.getPair/getPool(...) == leg.pool` at exact `block_id`.
+    - **Integer-Only Rational Tax Arithmetic (`compute_post_tax_net_wei`):** Replaced `f64` math with exact `U256` rational arithmetic (`688 / 1000`), rounding `post_tax_net_wei` conservatively downward and `tax_reserve_wei` upward, rejecting with `VerificationRejection::ArithmeticOverflow` if values exceed `i128::MAX`.
+    - **Checked Overflow Handling (`checked_flash_fee_wei`, `checked_add`, `checked_sub`):** Replaced saturating math in flash-fee, repayment, and signal-age calculations with checked arithmetic that fails closed with `ArithmeticOverflow` or `EvaluationBeforeSignalBlock`.
+    - **New Regression Tests:** Added `test_pool_quote_identity_mismatch_rejected`, `test_integer_tax_arithmetic_precision_and_overflow`, `test_flash_fee_and_repayment_checked_overflow_rejected`, `test_stale_signal_and_evaluation_before_signal_boundaries`, and `test_rpc_quote_leg_rejects_pool_deployment_mismatch`.
+  - `bot/src/bin/opportunity_verify.rs`:
+    - Passed real Base Mainnet factories (`UNI_V3_FACTORY = 0x33128a8fc17869897dce68ed026d694621f6fdfd`, `AERO_CL_FACTORY = 0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a`) so live RPC quoting verifies exact pool deployment identity.
+    - Wrapped CLI output in an explicit `warning` + `scenario_assumptions` payload (`assumed_gas_units`, `assumed_priority_fee_wei`, `synthetic_l1_calldata_bytes`, `synthetic_l1_calldata_note`) and preserved `cost_is_actual_only: false`.
+- **Verification:**
+  - Local `cargo test --workspace --locked --offline`: `140` tests passed, `0` failed (`50` in `shared`, `1` in `opportunity_verify.rs`, `1` in `tx_cost_reconstruct.rs`, `1` in `pool_state_validate.rs`, `43` in `monitor`, `22` in `main.rs`, `15` in `mev_evidence.rs`, `4` in `candidate_replay.rs`, `2` in `simulator`, `1` in `executor`).
+  - Local `cargo build --release --workspace --locked --offline`: exited `0`.
+  - Live read-only Base Mainnet run (`opportunity_verify.exe --rpc-url https://base-rpc.publicnode.com --json` at block `74536774`): verified exact pool deployment identity for both Uniswap V3 and Aerodrome CL pools, quoted `leg1_out=154667508` -> `leg2_out=99919528143681692`, and emitted `Rejected(NoGrossSpreadAfterFlashFee)` with explicit hypothetical scenario warning.
+  - GitHub Actions CI run `51537475521` on commit `1a4c33486ea42cc9eadbba4c83e74256ae4babf0`: both `Foundry Test Suite` (ID `159278110580`) and `Rust Test Suite` (ID `159278110939`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
