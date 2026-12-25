@@ -1184,3 +1184,32 @@
   - `cargo build --release --workspace --locked --offline`: exited `0`.
   - GitHub Actions CI run `51553630421` on commit `d4cbc610e5457eca63ae74b03f48eaf5c21c36ac`: both `Rust Test Suite` (ID `159331406248`) and `Foundry Test Suite` (ID `159331406783`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 105: Phase 0.8.0.1 — Evaluation Accounting Corrections, Multi-Pool Two-Direction Registry, & Checkpointed Historical Collector (`8899601`)
+- **Objective:** Address all Phase 0.8.0 independent review findings before expanding strategy work: separate trailing/missing execution blocks from quote failures, expand the WETH/USDC pool registry across all 4 Base DEX protocols and both borrow directions (`WETH->USDC` and `USDC->WETH`), and add explicit historical range parameters, chunked disk checkpoints, `--resume`, and retry/backoff.
+- **Changes Implemented:**
+  - `crates/shared/src/historical_replay.rs`:
+    - Added `EvaluationClassification` (`VerifiedProfitableHypothetical`, `GenuineUnprofitable`, `TrailingObservationNoNextBlock`, `MissingExecutionBlock`, `UnavailablePoolState`, `FinancingEvidenceFailure`, `QuoteVerificationFailure`, `IncompleteCostEvidence`, `OtherPolicyRejection`) on `EvaluatedCandidateRecord`.
+    - Updated `replay_historical_dataset` & added `replay_historical_dataset_with_route_loans` so trailing/missing execution blocks and financing-evidence failures are never mislabelled as `QuoteVerificationFailed`, and USDC-borrowed routes convert ETH transaction costs to USDC raw units via `estimate_usdc_per_eth_raw_at_block` (failing closed as `IncompleteCostEvidence` if unavailable).
+    - Expanded `ResearchSummary` (via `summarize_replay_report_with_window`) with `RateWithDenominator` (explicit numerator, denominator, missing-data count), `SpreadMagnitudeStats`, `DirectionResearchStats`, `TimeWindowResearchStats`, `CostProvenanceSummary`, and `observation_spreads_unevaluable_at_next_block` so missing/failed execution blocks are never counted as vanished spreads.
+    - Added deterministic unit tests: `test_evaluation_classifications_and_missing_block_never_labeled_vanished` and `test_usdc_borrow_direction_and_per_window_breakdown`.
+  - `bot/src/bin/phase_0_8_research.rs` (+ `bot/Cargo.toml`, `Cargo.lock`):
+    - Replaced hardcoded 3-pool setup with `discover_and_validate_pools` across Uniswap V2, Aerodrome V2 (`stable=false/true`), Uniswap V3 (`100/500/3000/10000`), and Aerodrome Slipstream CL (`1/50/100/200/2000`), validating token pairs, liquidity, and CL tick completeness while recording excluded pools and reasons in `RouteRegistryReport`.
+    - Generated both `WETH->USDC` and `USDC->WETH` directional routes with direction-appropriate loan schedules.
+    - Added `--from-block`, `--to-block`, `--chunk-size`, `--window-blocks`, `--checkpoint-dir`, `--resume`, `--max-retries`, 10-address `eth_getLogs` chunking, fast-failing deterministic EVM reverts, and `CollectionCompletenessReport`.
+    - Added unit tests: `test_parse_cli_args_range_and_resume`, `test_directional_routes_and_pool_validation`, and `test_checkpoint_save_and_resume_roundtrip`.
+- **Base Mainnet Empirical Run (Read-Only, Resumed from Checkpoint):**
+  - Command: `phase_0_8_research.exe --rpc-url https://base-rpc.publicnode.com --from-block 75097218 --to-block 75097221 --pace-ms 25 --chunk-size 2 --window-blocks 2 --checkpoint-dir <cp> --resume`
+  - Registry: `12` validated WETH/USDC pools (`0` excluded, `12/12` factory lookups succeeded), `264` directional routes (`132` `WETH->USDC`, `132` `USDC->WETH`).
+  - Completeness: `requested_from_block=75097218`, `requested_to_block=75097221`, `expected_execution_blocks=3`, `collected_execution_blocks=3`, `dataset_complete=true`, `resumed_from_checkpoint=true`.
+  - Hashes: `dataset_hash=0x34d61733747d2edd3ea85da10e52335e3b532651dc247b64d8f40835635c302c`, `replay_manifest_hash=0x73cdc4ca0d737926a2caba5385201db79d741a1b4807034c31ddd6a0c577d890`.
+  - Results: `3,168` total evaluations (`2,112` with valid next block, `1,056` trailing without next block); `0` observation spreads; `0` verified hypothetical profitable; `rejection_breakdown`: `NoGrossSpreadAfterFlashFee: 2104`, `QuoteVerificationFailed: 8` (`AeroV2(stable)` leg 2 reverts), `TrailingObservationNoNextBlock: 1056`.
+  - Verdict: `NO_HYPOTHETICAL_NET_PROFITABLE_OPPORTUNITIES_OBSERVED`.
+- **Verification:**
+  - `cargo fmt --all -- --check`: passed (`0` exit code).
+  - `cargo test --workspace --locked --offline`: `154` tests passed, `0` failed.
+  - `cargo build --release --workspace --locked --offline`: exited `0`.
+  - GitHub Actions CI run `51809319904` on commit `88996014b8b25dbfc0fc070f1de143b3b096d5d0`: both `Rust Test Suite` (ID `160170380876`) and `Foundry Test Suite` (ID `160170381177`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
