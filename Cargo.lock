@@ -1349,6 +1349,7 @@ dependencies = [
  "executor",
  "monitor",
  "rusqlite",
+ "serde",
  "serde_json",
  "shared",
  "simulator",

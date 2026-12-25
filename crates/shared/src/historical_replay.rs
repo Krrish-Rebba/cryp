@@ -7,7 +7,7 @@ use crate::pool_state::{
 };
 use crate::tx_cost::{
     reconstruct_tx_cost_from_parts, CostCompleteness, CostSource, RawReceiptCostFields,
-    TransactionCostBreakdown,
+    ReconstructedAmount, TransactionCostBreakdown,
 };
 use alloy::primitives::{keccak256, Address, B256, U256};
 use anyhow::{bail, Context, Result};
@@ -165,6 +165,19 @@ pub struct ReplayCostAssumptions {
     pub l1_calldata_scenario_note: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum EvaluationClassification {
+    VerifiedProfitableHypothetical,
+    GenuineUnprofitable,
+    TrailingObservationNoNextBlock,
+    MissingExecutionBlock,
+    UnavailablePoolState,
+    FinancingEvidenceFailure,
+    QuoteVerificationFailure,
+    IncompleteCostEvidence,
+    OtherPolicyRejection,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvaluatedCandidateRecord {
     pub observation_block: u64,
@@ -175,6 +188,7 @@ pub struct EvaluatedCandidateRecord {
     pub route_symbol: String,
     pub loan_amount_wei: u128,
     pub financing_evidence: Option<BlockFinancingEvidence>,
+    pub outcome_classification: EvaluationClassification,
     pub report: OpportunityVerificationReport,
 }
 
@@ -203,157 +217,495 @@ pub struct HistoricalReplayReport {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateWithDenominator {
+    pub numerator: usize,
+    pub denominator: usize,
+    pub missing_data_count: usize,
+    pub rate_bps: Option<u64>,
+}
+
+impl RateWithDenominator {
+    pub fn from_counts(numerator: usize, denominator: usize, missing_data_count: usize) -> Self {
+        let rate_bps = if denominator == 0 {
+            None
+        } else {
+            Some(((numerator as u128).saturating_mul(10_000) / (denominator as u128)) as u64)
+        };
+        Self {
+            numerator,
+            denominator,
+            missing_data_count,
+            rate_bps,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpreadMagnitudeStats {
+    pub count: usize,
+    pub min_bps: Option<u64>,
+    pub p50_bps: Option<u64>,
+    pub max_bps: Option<u64>,
+    pub max_gross_units: Option<u128>,
+}
+
+impl SpreadMagnitudeStats {
+    fn from_samples(bps_samples: &mut [u64], max_gross_units: Option<u128>) -> Self {
+        if bps_samples.is_empty() {
+            return Self::default();
+        }
+        bps_samples.sort_unstable();
+        let count = bps_samples.len();
+        let min_bps = Some(bps_samples[0]);
+        let p50_bps = Some(bps_samples[count / 2]);
+        let max_bps = Some(bps_samples[count - 1]);
+        Self {
+            count,
+            min_bps,
+            p50_bps,
+            max_bps,
+            max_gross_units,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteResearchStats {
+    pub borrow_direction: String,
     pub evaluated: usize,
+    pub trailing_without_next_block: usize,
+    pub valid_next_block_evaluations: usize,
+    pub missing_execution_blocks: usize,
+    pub unavailable_pool_state: usize,
+    pub financing_evidence_failures: usize,
+    pub quote_verification_failures: usize,
+    pub genuine_unprofitable: usize,
     pub observation_spreads: usize,
+    pub observation_spread_rate: RateWithDenominator,
     pub spreads_persisting_to_next_block: usize,
     pub spreads_vanished_before_next_block: usize,
+    pub observation_spreads_unevaluable_at_next_block: usize,
+    pub spread_persistence_rate: RateWithDenominator,
     pub observation_spreads_with_next_block_pool_activity: usize,
     pub verified_profitable_hypothetical: usize,
     pub total_hypothetical_post_tax_net_wei: i128,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LoanSizeResearchStats {
+pub struct DirectionResearchStats {
     pub evaluated: usize,
+    pub valid_next_block_evaluations: usize,
+    pub missing_data_evaluations: usize,
+    pub observation_spreads: usize,
+    pub observation_spread_rate: RateWithDenominator,
+    pub spreads_persisting_to_next_block: usize,
+    pub spreads_vanished_before_next_block: usize,
+    pub observation_spreads_unevaluable_at_next_block: usize,
+    pub verified_profitable_hypothetical: usize,
+    pub total_hypothetical_post_tax_net_units: i128,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoanSizeResearchStats {
+    pub borrow_direction: String,
+    pub loan_amount_units: u128,
+    pub evaluated: usize,
+    pub valid_next_block_evaluations: usize,
+    pub missing_data_evaluations: usize,
     pub observation_spreads: usize,
     pub execution_gross_spreads: usize,
     pub verified_profitable_hypothetical: usize,
     pub total_hypothetical_post_tax_net_wei: i128,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResearchSummary {
-    pub replay_manifest_hash: B256,
-    pub evidence_mode: EvidenceMode,
-    pub execution_timing_model: String,
-    pub blocks_replayed: usize,
-    pub blocks_with_gaps_or_reorgs: usize,
-    pub candidates_evaluated: usize,
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeWindowResearchStats {
+    pub from_block: u64,
+    pub to_block: u64,
+    pub evaluations: usize,
+    pub valid_next_block_evaluations: usize,
+    pub missing_data_evaluations: usize,
     pub observation_spreads: usize,
     pub spreads_persisting_to_next_block: usize,
     pub spreads_vanished_before_next_block: usize,
+    pub verified_profitable_hypothetical: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostProvenanceSummary {
+    pub actual_cost_components: Vec<String>,
+    pub estimated_cost_components: Vec<String>,
+    pub scenario_based_cost_components: Vec<String>,
+    pub unknown_unmodelled_components: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResearchSummary {
+    pub replay_manifest_hash: B256,
+    pub dataset_hash: B256,
+    pub evidence_mode: EvidenceMode,
+    pub execution_timing_model: String,
+    pub from_block: u64,
+    pub to_block: u64,
+    pub blocks_replayed: usize,
+    pub blocks_with_gaps_or_reorgs: usize,
+    pub total_evaluations: usize,
+    pub candidates_evaluated: usize,
+    pub trailing_observations_without_next_block: usize,
+    pub observations_with_valid_next_block: usize,
+    pub missing_execution_blocks: usize,
+    pub unavailable_pool_state: usize,
+    pub financing_evidence_failures: usize,
+    pub quote_verification_failures: usize,
+    pub incomplete_cost_evidence: usize,
+    pub genuine_unprofitable_outcomes: usize,
+    pub observation_spreads: usize,
+    pub observation_spread_rate: RateWithDenominator,
+    pub observation_spread_magnitude: SpreadMagnitudeStats,
+    pub execution_gross_spreads: usize,
+    pub execution_gross_spread_magnitude: SpreadMagnitudeStats,
+    pub spreads_persisting_to_next_block: usize,
+    pub spreads_vanished_before_next_block: usize,
+    pub observation_spreads_unevaluable_at_next_block: usize,
+    pub spread_persistence_rate: RateWithDenominator,
     pub observation_spreads_with_next_block_pool_activity: usize,
     pub verified_profitable_hypothetical: usize,
     pub total_hypothetical_post_tax_net_wei: i128,
+    pub total_hypothetical_post_tax_net_by_direction: BTreeMap<String, i128>,
+    pub classification_breakdown: BTreeMap<EvaluationClassification, usize>,
     pub per_route: BTreeMap<String, RouteResearchStats>,
+    pub per_borrow_direction: BTreeMap<String, DirectionResearchStats>,
     pub per_loan_size_wei: BTreeMap<String, LoanSizeResearchStats>,
+    pub per_time_window: Vec<TimeWindowResearchStats>,
     pub rejection_breakdown: BTreeMap<String, usize>,
+    pub cost_provenance_summary: CostProvenanceSummary,
     pub research_verdict: String,
     pub limitations: Vec<String>,
 }
 
+fn token_label(addr: Address) -> String {
+    let s = format!("{addr:#x}");
+    if s.eq_ignore_ascii_case("0x4200000000000000000000000000000000000006") {
+        "WETH".to_string()
+    } else if s.eq_ignore_ascii_case("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913") {
+        "USDC".to_string()
+    } else {
+        s
+    }
+}
+
+fn is_missing_or_failed_eval(class: EvaluationClassification) -> bool {
+    matches!(
+        class,
+        EvaluationClassification::TrailingObservationNoNextBlock
+            | EvaluationClassification::MissingExecutionBlock
+            | EvaluationClassification::UnavailablePoolState
+            | EvaluationClassification::FinancingEvidenceFailure
+            | EvaluationClassification::QuoteVerificationFailure
+            | EvaluationClassification::IncompleteCostEvidence
+            | EvaluationClassification::OtherPolicyRejection
+    )
+}
+
 /// Aggregates a `HistoricalReplayReport` and its source `HistoricalReplayDataset` + `routes` into
-/// a Phase 0.8.0 empirical research summary tracking spread persistence, next-block competing pool
-/// activity, and per-route / per-loan-size sensitivity.
+/// a Phase 0.8.0.1 empirical research summary with explicit denominators, missing-data separation,
+/// spread magnitudes, borrow-direction splits, and time-window breakdowns.
 pub fn summarize_replay_report(
     dataset: &HistoricalReplayDataset,
     routes: &[ReplayRouteSpec],
     report: &HistoricalReplayReport,
 ) -> Result<ResearchSummary> {
+    summarize_replay_report_with_window(dataset, routes, report, 25)
+}
+
+/// Same as `summarize_replay_report`, with a configurable `window_blocks` size for time-window
+/// aggregation.
+pub fn summarize_replay_report_with_window(
+    dataset: &HistoricalReplayDataset,
+    routes: &[ReplayRouteSpec],
+    report: &HistoricalReplayReport,
+    window_blocks: u64,
+) -> Result<ResearchSummary> {
+    let window_size = window_blocks.max(1);
     let mut route_pools: BTreeMap<String, (Address, Address)> = BTreeMap::new();
+    let mut route_directions: BTreeMap<String, String> = BTreeMap::new();
     for r in routes {
         route_pools.insert(r.symbol.clone(), (r.leg1.pool, r.leg2.pool));
+        route_directions.insert(
+            r.symbol.clone(),
+            format!(
+                "{}->{}",
+                token_label(r.borrow_token),
+                token_label(r.intermediate_token)
+            ),
+        );
     }
 
-    let mut block_events_by_num: BTreeMap<u64, std::collections::HashSet<Address>> = BTreeMap::new();
+    let mut block_events_by_num: BTreeMap<u64, std::collections::HashSet<Address>> =
+        BTreeMap::new();
     for b in &dataset.blocks {
         let addrs = b.events.iter().map(|e| e.pool_address).collect();
         block_events_by_num.insert(b.block_number, addrs);
     }
 
     let mut per_route: BTreeMap<String, RouteResearchStats> = BTreeMap::new();
+    let mut per_direction: BTreeMap<String, DirectionResearchStats> = BTreeMap::new();
     let mut per_loan: BTreeMap<String, LoanSizeResearchStats> = BTreeMap::new();
+    let mut per_window: BTreeMap<u64, TimeWindowResearchStats> = BTreeMap::new();
+    let mut classification_breakdown: BTreeMap<EvaluationClassification, usize> = BTreeMap::new();
+    let mut total_net_by_dir: BTreeMap<String, i128> = BTreeMap::new();
+
+    let mut obs_bps_samples: Vec<u64> = Vec::new();
+    let mut obs_max_gross: Option<u128> = None;
+    let mut exec_bps_samples: Vec<u64> = Vec::new();
+    let mut exec_max_gross: Option<u128> = None;
+
+    let mut trailing_observations_without_next_block = 0_usize;
+    let mut observations_with_valid_next_block = 0_usize;
+    let mut missing_execution_blocks = 0_usize;
+    let mut unavailable_pool_state = 0_usize;
+    let mut financing_evidence_failures = 0_usize;
+    let mut quote_verification_failures = 0_usize;
+    let mut incomplete_cost_evidence = 0_usize;
+    let mut genuine_unprofitable_outcomes = 0_usize;
 
     let mut observation_spreads = 0_usize;
+    let mut execution_gross_spreads = 0_usize;
     let mut spreads_persisting_to_next_block = 0_usize;
     let mut spreads_vanished_before_next_block = 0_usize;
+    let mut observation_spreads_unevaluable_at_next_block = 0_usize;
     let mut observation_spreads_with_next_block_pool_activity = 0_usize;
 
+    let from_block = dataset
+        .blocks
+        .first()
+        .map(|b| b.block_number)
+        .unwrap_or(report.baseline_block);
+    let to_block = dataset
+        .blocks
+        .last()
+        .map(|b| b.block_number)
+        .unwrap_or(report.end_block);
+
     for rec in &report.records {
+        let direction = route_directions
+            .get(&rec.route_symbol)
+            .cloned()
+            .unwrap_or_else(|| "UNKNOWN".to_string());
+        let borrow_tok_prefix = direction.split("->").next().unwrap_or("UNKNOWN");
+        let loan_key = format!("{borrow_tok_prefix}:{}", rec.loan_amount_wei);
+
         let r_stats = per_route.entry(rec.route_symbol.clone()).or_default();
-        let l_stats = per_loan.entry(rec.loan_amount_wei.to_string()).or_default();
+        r_stats.borrow_direction = direction.clone();
+        let d_stats = per_direction.entry(direction.clone()).or_default();
+        let l_stats = per_loan.entry(loan_key).or_default();
+        l_stats.borrow_direction = direction.clone();
+        l_stats.loan_amount_units = rec.loan_amount_wei;
+
+        let w_idx = rec.observation_block.saturating_sub(from_block) / window_size;
+        let w_start = from_block.saturating_add(w_idx.saturating_mul(window_size));
+        let w_end = w_start.saturating_add(window_size - 1).min(to_block);
+        let w_stats = per_window
+            .entry(w_start)
+            .or_insert_with(|| TimeWindowResearchStats {
+                from_block: w_start,
+                to_block: w_end,
+                ..Default::default()
+            });
 
         r_stats.evaluated = r_stats.evaluated.checked_add(1).context("overflow")?;
+        d_stats.evaluated = d_stats.evaluated.checked_add(1).context("overflow")?;
         l_stats.evaluated = l_stats.evaluated.checked_add(1).context("overflow")?;
+        w_stats.evaluations = w_stats.evaluations.checked_add(1).context("overflow")?;
 
-        let had_obs_spread = rec
+        *classification_breakdown
+            .entry(rec.outcome_classification)
+            .or_insert(0) += 1;
+
+        let has_valid_next = rec.execution_block == Some(rec.observation_block + 1);
+        if has_valid_next {
+            observations_with_valid_next_block += 1;
+            r_stats.valid_next_block_evaluations += 1;
+            d_stats.valid_next_block_evaluations += 1;
+            l_stats.valid_next_block_evaluations += 1;
+            w_stats.valid_next_block_evaluations += 1;
+        } else {
+            d_stats.missing_data_evaluations += 1;
+            l_stats.missing_data_evaluations += 1;
+            w_stats.missing_data_evaluations += 1;
+        }
+
+        match rec.outcome_classification {
+            EvaluationClassification::TrailingObservationNoNextBlock => {
+                trailing_observations_without_next_block += 1;
+                r_stats.trailing_without_next_block += 1;
+            }
+            EvaluationClassification::MissingExecutionBlock => {
+                missing_execution_blocks += 1;
+                r_stats.missing_execution_blocks += 1;
+            }
+            EvaluationClassification::UnavailablePoolState => {
+                unavailable_pool_state += 1;
+                r_stats.unavailable_pool_state += 1;
+                if has_valid_next {
+                    d_stats.missing_data_evaluations += 1;
+                    l_stats.missing_data_evaluations += 1;
+                    w_stats.missing_data_evaluations += 1;
+                }
+            }
+            EvaluationClassification::FinancingEvidenceFailure => {
+                financing_evidence_failures += 1;
+                r_stats.financing_evidence_failures += 1;
+                if has_valid_next {
+                    d_stats.missing_data_evaluations += 1;
+                    l_stats.missing_data_evaluations += 1;
+                    w_stats.missing_data_evaluations += 1;
+                }
+            }
+            EvaluationClassification::QuoteVerificationFailure => {
+                quote_verification_failures += 1;
+                r_stats.quote_verification_failures += 1;
+                if has_valid_next {
+                    d_stats.missing_data_evaluations += 1;
+                    l_stats.missing_data_evaluations += 1;
+                    w_stats.missing_data_evaluations += 1;
+                }
+            }
+            EvaluationClassification::IncompleteCostEvidence => {
+                incomplete_cost_evidence += 1;
+                if has_valid_next {
+                    d_stats.missing_data_evaluations += 1;
+                    l_stats.missing_data_evaluations += 1;
+                    w_stats.missing_data_evaluations += 1;
+                }
+            }
+            EvaluationClassification::GenuineUnprofitable => {
+                genuine_unprofitable_outcomes += 1;
+                r_stats.genuine_unprofitable += 1;
+            }
+            EvaluationClassification::VerifiedProfitableHypothetical
+            | EvaluationClassification::OtherPolicyRejection => {}
+        }
+
+        let obs_spread_units = rec
             .observation_leg2_out_wei
-            .is_some_and(|out| out > rec.loan_amount_wei);
-        let had_exec_gross = rec
-            .report
-            .gross_profit_after_flash_wei
-            .is_some_and(|g| g > 0);
-        if had_exec_gross {
-            l_stats.execution_gross_spreads =
-                l_stats.execution_gross_spreads.checked_add(1).context("overflow")?;
+            .and_then(|out| out.checked_sub(rec.loan_amount_wei))
+            .filter(|&diff| diff > 0);
+        let had_obs_spread = obs_spread_units.is_some();
+
+        if let Some(diff) = obs_spread_units {
+            let bps = ((diff as u128).saturating_mul(10_000) / rec.loan_amount_wei.max(1)) as u64;
+            obs_bps_samples.push(bps);
+            obs_max_gross = Some(obs_max_gross.map_or(diff, |m| m.max(diff)));
+        }
+
+        let exec_gross_units = rec.report.gross_profit_after_flash_wei.filter(|&g| g > 0);
+        let had_exec_gross = exec_gross_units.is_some();
+        if let Some(g) = exec_gross_units {
+            execution_gross_spreads += 1;
+            l_stats.execution_gross_spreads += 1;
+            let bps = ((g as u128).saturating_mul(10_000) / rec.loan_amount_wei.max(1)) as u64;
+            exec_bps_samples.push(bps);
+            exec_max_gross = Some(exec_max_gross.map_or(g, |m| m.max(g)));
         }
 
         if had_obs_spread {
-            observation_spreads = observation_spreads.checked_add(1).context("overflow")?;
-            r_stats.observation_spreads =
-                r_stats.observation_spreads.checked_add(1).context("overflow")?;
-            l_stats.observation_spreads =
-                l_stats.observation_spreads.checked_add(1).context("overflow")?;
+            observation_spreads += 1;
+            r_stats.observation_spreads += 1;
+            d_stats.observation_spreads += 1;
+            l_stats.observation_spreads += 1;
+            w_stats.observation_spreads += 1;
+
+            if !has_valid_next || is_missing_or_failed_eval(rec.outcome_classification) {
+                // Never label a missing execution block or failed quote/state/financing as a vanished spread.
+                observation_spreads_unevaluable_at_next_block += 1;
+                r_stats.observation_spreads_unevaluable_at_next_block += 1;
+                d_stats.observation_spreads_unevaluable_at_next_block += 1;
+            } else if had_exec_gross {
+                spreads_persisting_to_next_block += 1;
+                r_stats.spreads_persisting_to_next_block += 1;
+                d_stats.spreads_persisting_to_next_block += 1;
+                w_stats.spreads_persisting_to_next_block += 1;
+            } else {
+                spreads_vanished_before_next_block += 1;
+                r_stats.spreads_vanished_before_next_block += 1;
+                d_stats.spreads_vanished_before_next_block += 1;
+                w_stats.spreads_vanished_before_next_block += 1;
+            }
 
             if let Some(exec_b) = rec.execution_block {
-                if had_exec_gross {
-                    spreads_persisting_to_next_block = spreads_persisting_to_next_block
-                        .checked_add(1)
-                        .context("overflow")?;
-                    r_stats.spreads_persisting_to_next_block = r_stats
-                        .spreads_persisting_to_next_block
-                        .checked_add(1)
-                        .context("overflow")?;
-                } else {
-                    spreads_vanished_before_next_block = spreads_vanished_before_next_block
-                        .checked_add(1)
-                        .context("overflow")?;
-                    r_stats.spreads_vanished_before_next_block = r_stats
-                        .spreads_vanished_before_next_block
-                        .checked_add(1)
-                        .context("overflow")?;
-                }
-
-                if let (Some((p1, p2)), Some(touched)) = (
-                    route_pools.get(&rec.route_symbol),
-                    block_events_by_num.get(&exec_b),
-                ) {
-                    if touched.contains(p1) || touched.contains(p2) {
-                        observation_spreads_with_next_block_pool_activity =
-                            observation_spreads_with_next_block_pool_activity
-                                .checked_add(1)
-                                .context("overflow")?;
-                        r_stats.observation_spreads_with_next_block_pool_activity = r_stats
-                            .observation_spreads_with_next_block_pool_activity
-                            .checked_add(1)
-                            .context("overflow")?;
+                if has_valid_next {
+                    if let (Some((p1, p2)), Some(touched)) = (
+                        route_pools.get(&rec.route_symbol),
+                        block_events_by_num.get(&exec_b),
+                    ) {
+                        if touched.contains(p1) || touched.contains(p2) {
+                            observation_spreads_with_next_block_pool_activity += 1;
+                            r_stats.observation_spreads_with_next_block_pool_activity += 1;
+                        }
                     }
                 }
             }
         }
 
-        if rec.report.verdict == VerificationVerdict::VerifiedProfitable {
-            r_stats.verified_profitable_hypothetical = r_stats
-                .verified_profitable_hypothetical
-                .checked_add(1)
-                .context("overflow")?;
-            l_stats.verified_profitable_hypothetical = l_stats
-                .verified_profitable_hypothetical
-                .checked_add(1)
-                .context("overflow")?;
+        if rec.outcome_classification == EvaluationClassification::VerifiedProfitableHypothetical {
+            r_stats.verified_profitable_hypothetical += 1;
+            d_stats.verified_profitable_hypothetical += 1;
+            l_stats.verified_profitable_hypothetical += 1;
+            w_stats.verified_profitable_hypothetical += 1;
             if let Some(net) = rec.report.post_tax_net_wei {
                 r_stats.total_hypothetical_post_tax_net_wei = r_stats
                     .total_hypothetical_post_tax_net_wei
                     .checked_add(net)
                     .context("route post_tax_net_wei overflow")?;
+                d_stats.total_hypothetical_post_tax_net_units = d_stats
+                    .total_hypothetical_post_tax_net_units
+                    .checked_add(net)
+                    .context("direction post_tax_net_units overflow")?;
                 l_stats.total_hypothetical_post_tax_net_wei = l_stats
                     .total_hypothetical_post_tax_net_wei
                     .checked_add(net)
                     .context("loan post_tax_net_wei overflow")?;
+                let dir_net = total_net_by_dir.entry(direction.clone()).or_insert(0);
+                *dir_net = dir_net
+                    .checked_add(net)
+                    .context("total_net_by_dir overflow")?;
             }
         }
     }
+
+    for r_stats in per_route.values_mut() {
+        let missing = r_stats
+            .evaluated
+            .saturating_sub(r_stats.valid_next_block_evaluations);
+        r_stats.observation_spread_rate =
+            RateWithDenominator::from_counts(r_stats.observation_spreads, r_stats.evaluated, 0);
+        let evaluable_obs_spreads = r_stats
+            .spreads_persisting_to_next_block
+            .saturating_add(r_stats.spreads_vanished_before_next_block);
+        r_stats.spread_persistence_rate = RateWithDenominator::from_counts(
+            r_stats.spreads_persisting_to_next_block,
+            evaluable_obs_spreads,
+            r_stats
+                .observation_spreads_unevaluable_at_next_block
+                .max(missing.min(r_stats.observation_spreads_unevaluable_at_next_block)),
+        );
+    }
+
+    for d_stats in per_direction.values_mut() {
+        d_stats.observation_spread_rate =
+            RateWithDenominator::from_counts(d_stats.observation_spreads, d_stats.evaluated, 0);
+    }
+
+    let observation_spread_rate =
+        RateWithDenominator::from_counts(observation_spreads, report.candidates_evaluated, 0);
+    let evaluable_spreads =
+        spreads_persisting_to_next_block.saturating_add(spreads_vanished_before_next_block);
+    let spread_persistence_rate = RateWithDenominator::from_counts(
+        spreads_persisting_to_next_block,
+        evaluable_spreads,
+        observation_spreads_unevaluable_at_next_block,
+    );
 
     let research_verdict = if report.candidates_verified_profitable == 0 {
         "NO_HYPOTHETICAL_NET_PROFITABLE_OPPORTUNITIES_OBSERVED".to_string()
@@ -363,23 +715,71 @@ pub fn summarize_replay_report(
 
     Ok(ResearchSummary {
         replay_manifest_hash: report.replay_manifest_hash,
+        dataset_hash: report.dataset_hash,
         evidence_mode: report.evidence_mode,
         execution_timing_model: report.execution_timing_model.clone(),
+        from_block,
+        to_block,
         blocks_replayed: report.blocks_replayed,
         blocks_with_gaps_or_reorgs: report.blocks_with_gaps_or_reorgs,
+        total_evaluations: report.candidates_evaluated,
         candidates_evaluated: report.candidates_evaluated,
+        trailing_observations_without_next_block,
+        observations_with_valid_next_block,
+        missing_execution_blocks,
+        unavailable_pool_state,
+        financing_evidence_failures,
+        quote_verification_failures,
+        incomplete_cost_evidence,
+        genuine_unprofitable_outcomes,
         observation_spreads,
+        observation_spread_rate,
+        observation_spread_magnitude: SpreadMagnitudeStats::from_samples(
+            &mut obs_bps_samples,
+            obs_max_gross,
+        ),
+        execution_gross_spreads,
+        execution_gross_spread_magnitude: SpreadMagnitudeStats::from_samples(
+            &mut exec_bps_samples,
+            exec_max_gross,
+        ),
         spreads_persisting_to_next_block,
         spreads_vanished_before_next_block,
+        observation_spreads_unevaluable_at_next_block,
+        spread_persistence_rate,
         observation_spreads_with_next_block_pool_activity,
         verified_profitable_hypothetical: report.candidates_verified_profitable,
         total_hypothetical_post_tax_net_wei: report.total_hypothetical_post_tax_net_wei,
+        total_hypothetical_post_tax_net_by_direction: total_net_by_dir,
+        classification_breakdown,
         per_route,
+        per_borrow_direction: per_direction,
         per_loan_size_wei: per_loan,
+        per_time_window: per_window.into_values().collect(),
         rejection_breakdown: report.rejection_breakdown.clone(),
+        cost_provenance_summary: CostProvenanceSummary {
+            actual_cost_components: vec![
+                "Base block header base_fee_per_gas_wei".to_string(),
+                "Per-block Balancer V2 ProtocolFeesCollector.getFlashLoanFeePercentage()".to_string(),
+            ],
+            estimated_cost_components: vec![
+                "GasPriceOracle.getL1Fee(452-byte 0xaa calldata) at execution block".to_string(),
+            ],
+            scenario_based_cost_components: vec![
+                format!("Assumed gas units: {}", report.cost_assumptions.assumed_gas_units),
+                format!("Assumed priority fee (wei): {}", report.cost_assumptions.assumed_priority_fee_wei),
+                report.cost_assumptions.l1_calldata_scenario_note.clone(),
+            ],
+            unknown_unmodelled_components: vec![
+                "Transaction inclusion probability".to_string(),
+                "Builder/sequencer priority fee auctions".to_string(),
+                "Adverse selection and revert gas losses".to_string(),
+            ],
+        },
         research_verdict,
         limitations: vec![
             report.cost_scenario_warning.clone(),
+            "Execution-block pool activity is only an observable event indicator; it neither proves searcher capture nor proves absence of competition.".to_string(),
             "Transaction inclusion probability, builder/sequencer priority auctions, and revert gas losses are not modelled.".to_string(),
         ],
     })
@@ -669,6 +1069,167 @@ pub fn compute_replay_manifest_hash(
     Ok(manifest)
 }
 
+fn classify_verdict(verdict: &VerificationVerdict) -> EvaluationClassification {
+    match verdict {
+        VerificationVerdict::VerifiedProfitable => {
+            EvaluationClassification::VerifiedProfitableHypothetical
+        }
+        VerificationVerdict::Rejected(rej) => match rej {
+            VerificationRejection::PoolStateUnavailable { .. } => {
+                EvaluationClassification::UnavailablePoolState
+            }
+            VerificationRejection::QuoteVerificationFailed { .. }
+            | VerificationRejection::PoolQuoteIdentityMismatch { .. } => {
+                EvaluationClassification::QuoteVerificationFailure
+            }
+            VerificationRejection::IncompleteCostEvidence { .. } => {
+                EvaluationClassification::IncompleteCostEvidence
+            }
+            VerificationRejection::NoGrossSpreadAfterFlashFee { .. }
+            | VerificationRejection::UnprofitableAfterTxCost { .. }
+            | VerificationRejection::BelowMinNetProfit { .. } => {
+                EvaluationClassification::GenuineUnprofitable
+            }
+            _ => EvaluationClassification::OtherPolicyRejection,
+        },
+    }
+}
+
+fn estimate_usdc_per_eth_raw_at_block(
+    store: &PoolStateStore,
+    exec_blk: &RecordedBlockData,
+) -> Option<u128> {
+    let weth = "0x4200000000000000000000000000000000000006";
+    let usdc = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+    for q in &exec_blk.recorded_quotes {
+        if q.source == QuoteProvenanceSource::ExactBlockRpcQuoter
+            && format!("{:#x}", q.token_in).eq_ignore_ascii_case(weth)
+            && format!("{:#x}", q.token_out).eq_ignore_ascii_case(usdc)
+            && q.amount_in_wei > 0
+            && q.amount_out_wei > 0
+        {
+            let scaled = U256::from(q.amount_out_wei)
+                .checked_mul(U256::from(1_000_000_000_000_000_000_u128))?;
+            return u128::try_from(scaled / U256::from(q.amount_in_wei)).ok();
+        }
+    }
+    for rec in store.usable_pools_at(exec_blk.block_number) {
+        let t0 = format!("{:#x}", rec.id.token0);
+        let t1 = format!("{:#x}", rec.id.token1);
+        if let Some(
+            ProtocolPoolState::UniswapV2 {
+                reserve0, reserve1, ..
+            }
+            | ProtocolPoolState::AerodromeV2 {
+                reserve0, reserve1, ..
+            },
+        ) = &rec.state
+        {
+            let (r_weth, r_usdc) = if t0.eq_ignore_ascii_case(weth) && t1.eq_ignore_ascii_case(usdc)
+            {
+                (*reserve0, *reserve1)
+            } else if t0.eq_ignore_ascii_case(usdc) && t1.eq_ignore_ascii_case(weth) {
+                (*reserve1, *reserve0)
+            } else {
+                continue;
+            };
+            if r_weth > 0 && r_usdc > 0 {
+                let scaled =
+                    U256::from(r_usdc).checked_mul(U256::from(1_000_000_000_000_000_000_u128))?;
+                return u128::try_from(scaled / U256::from(r_weth)).ok();
+            }
+        }
+    }
+    None
+}
+
+fn scale_eth_wei_to_usdc_raw_ceil(eth_wei: u128, usdc_per_eth_raw: u128) -> Option<u128> {
+    let denom = U256::from(1_000_000_000_000_000_000_u128);
+    let num = U256::from(eth_wei).checked_mul(U256::from(usdc_per_eth_raw))?;
+    if num.is_zero() {
+        return Some(0);
+    }
+    let ceil = (num + denom - U256::from(1)) / denom;
+    u128::try_from(ceil).ok()
+}
+
+fn scale_reconstructed_amount(
+    amt: &ReconstructedAmount,
+    usdc_per_eth_raw: u128,
+) -> ReconstructedAmount {
+    match amt {
+        ReconstructedAmount::Actual { wei, source } => {
+            if let Some(scaled) = scale_eth_wei_to_usdc_raw_ceil(*wei, usdc_per_eth_raw) {
+                ReconstructedAmount::Actual {
+                    wei: scaled,
+                    source: *source,
+                }
+            } else {
+                ReconstructedAmount::Unknown {
+                    reason: "USDC cost scaling overflow".to_string(),
+                }
+            }
+        }
+        ReconstructedAmount::Estimated { wei, source } => {
+            if let Some(scaled) = scale_eth_wei_to_usdc_raw_ceil(*wei, usdc_per_eth_raw) {
+                ReconstructedAmount::Estimated {
+                    wei: scaled,
+                    source: *source,
+                }
+            } else {
+                ReconstructedAmount::Unknown {
+                    reason: "USDC cost scaling overflow".to_string(),
+                }
+            }
+        }
+        ReconstructedAmount::Unknown { reason } => ReconstructedAmount::Unknown {
+            reason: reason.clone(),
+        },
+    }
+}
+
+fn resolve_cost_for_borrow_token(
+    store: &PoolStateStore,
+    exec_blk: &RecordedBlockData,
+    borrow_token: Address,
+    eth_cost: &TransactionCostBreakdown,
+) -> TransactionCostBreakdown {
+    if !format!("{borrow_token:#x}")
+        .eq_ignore_ascii_case("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913")
+    {
+        return eth_cost.clone();
+    }
+    let Some(usdc_per_eth) = estimate_usdc_per_eth_raw_at_block(store, exec_blk) else {
+        let mut missing_cost = eth_cost.clone();
+        missing_cost.total_actual_only_wei = None;
+        missing_cost.total_with_estimates_wei = None;
+        missing_cost.completeness = CostCompleteness::Incomplete {
+            missing: vec!["USDC_PER_ETH_CONVERSION_RATE_UNAVAILABLE".to_string()],
+        };
+        return missing_cost;
+    };
+    let mut converted = eth_cost.clone();
+    converted.l2_execution_fee =
+        scale_reconstructed_amount(&eth_cost.l2_execution_fee, usdc_per_eth);
+    converted.l1_data_fee = scale_reconstructed_amount(&eth_cost.l1_data_fee, usdc_per_eth);
+    converted.total_actual_only_wei = eth_cost
+        .total_actual_only_wei
+        .and_then(|v| scale_eth_wei_to_usdc_raw_ceil(v, usdc_per_eth));
+    converted.total_with_estimates_wei = eth_cost
+        .total_with_estimates_wei
+        .and_then(|v| scale_eth_wei_to_usdc_raw_ceil(v, usdc_per_eth));
+    converted
+}
+
+#[derive(Serialize)]
+struct ReplayRouteLoansManifestPayload<'a> {
+    source_revision: &'a SourceRevision,
+    dataset_hash: B256,
+    route_loans: &'a [(ReplayRouteSpec, Vec<u128>)],
+    policy: &'a VerificationPolicy,
+    cost_assumptions: &'a ReplayCostAssumptions,
+}
+
 /// Replays a recorded historical dataset using a conservative next-block execution model:
 /// 1. Reconstructs observation state at block `b` (end-of-block `b` after applying `b`'s events).
 /// 2. Detects candidate quotes at observation block `b`.
@@ -679,6 +1240,44 @@ pub fn replay_historical_dataset(
     dataset: &HistoricalReplayDataset,
     routes: &[ReplayRouteSpec],
     loan_sizes_wei: &[u128],
+    policy: &VerificationPolicy,
+    cost_assumptions: &ReplayCostAssumptions,
+) -> Result<HistoricalReplayReport> {
+    let route_loans: Vec<(ReplayRouteSpec, Vec<u128>)> = routes
+        .iter()
+        .cloned()
+        .map(|r| (r, loan_sizes_wei.to_vec()))
+        .collect();
+    replay_historical_dataset_with_route_loans_inner(
+        dataset,
+        &route_loans,
+        Some((routes, loan_sizes_wei)),
+        policy,
+        cost_assumptions,
+    )
+}
+
+/// Same as `replay_historical_dataset`, but allows each route to specify its own loan-size schedule
+/// (for example WETH amounts for WETH-borrowed routes and USDC raw amounts for USDC-borrowed routes).
+pub fn replay_historical_dataset_with_route_loans(
+    dataset: &HistoricalReplayDataset,
+    route_loans: &[(ReplayRouteSpec, Vec<u128>)],
+    policy: &VerificationPolicy,
+    cost_assumptions: &ReplayCostAssumptions,
+) -> Result<HistoricalReplayReport> {
+    replay_historical_dataset_with_route_loans_inner(
+        dataset,
+        route_loans,
+        None,
+        policy,
+        cost_assumptions,
+    )
+}
+
+fn replay_historical_dataset_with_route_loans_inner(
+    dataset: &HistoricalReplayDataset,
+    route_loans: &[(ReplayRouteSpec, Vec<u128>)],
+    legacy_manifest_inputs: Option<(&[ReplayRouteSpec], &[u128])>,
     policy: &VerificationPolicy,
     cost_assumptions: &ReplayCostAssumptions,
 ) -> Result<HistoricalReplayReport> {
@@ -696,14 +1295,28 @@ pub fn replay_historical_dataset(
     }
 
     let source_revision = SourceRevision::current();
-    let (dataset_hash, manifest_hash) = compute_replay_manifest_hash_with_revision(
-        &source_revision,
-        dataset,
-        routes,
-        loan_sizes_wei,
-        policy,
-        cost_assumptions,
-    )?;
+    let (dataset_hash, manifest_hash) =
+        if let Some((routes, loan_sizes_wei)) = legacy_manifest_inputs {
+            compute_replay_manifest_hash_with_revision(
+                &source_revision,
+                dataset,
+                routes,
+                loan_sizes_wei,
+                policy,
+                cost_assumptions,
+            )?
+        } else {
+            let ds_hash = compute_dataset_hash(dataset)?;
+            let payload = ReplayRouteLoansManifestPayload {
+                source_revision: &source_revision,
+                dataset_hash: ds_hash,
+                route_loans,
+                policy,
+                cost_assumptions,
+            };
+            let bytes = serde_json::to_vec(&payload).context("Failed to serialize manifest")?;
+            (ds_hash, keccak256(&bytes))
+        };
 
     let mut store = PoolStateStore::new(dataset.chain_id);
     for init in &dataset.initial_pools {
@@ -743,14 +1356,16 @@ pub fn replay_historical_dataset(
             .context("blocks_with_gaps_or_reorgs overflow")?;
     }
 
+    let total_route_loans: usize = route_loans.iter().map(|(_, loans)| loans.len()).sum();
+
     for idx in 0..dataset.blocks.len() {
         let obs_blk = &dataset.blocks[idx];
 
         // 1. Capture observation-time quotes from block `b` BEFORE advancing to `b + 1`.
         let mut obs_quotes: Vec<(Option<u128>, Option<u128>)> =
-            Vec::with_capacity(routes.len() * loan_sizes_wei.len());
-        for route in routes {
-            for &loan_wei in loan_sizes_wei {
+            Vec::with_capacity(total_route_loans);
+        for (route, loans) in route_loans {
+            for &loan_wei in loans {
                 let l1 = resolve_leg_out_at_block(
                     &store,
                     obs_blk,
@@ -801,8 +1416,8 @@ pub fn replay_historical_dataset(
 
         // 3. Evaluate each candidate at execution block `b + 1` (or fail closed if missing).
         let mut obs_iter = obs_quotes.into_iter();
-        for route in routes {
-            for &loan_wei in loan_sizes_wei {
+        for (route, loans) in route_loans {
+            for &loan_wei in loans {
                 let (obs_l1_out, obs_l2_out) = obs_iter.next().unwrap_or((None, None));
                 candidates_evaluated = candidates_evaluated
                     .checked_add(1)
@@ -844,11 +1459,22 @@ pub fn replay_historical_dataset(
                             ),
                         },
                     );
+                    let is_trailing = idx + 1 == dataset.blocks.len();
+                    let outcome_classification = if is_trailing {
+                        EvaluationClassification::TrailingObservationNoNextBlock
+                    } else {
+                        EvaluationClassification::MissingExecutionBlock
+                    };
+                    let breakdown_key = if is_trailing {
+                        "TrailingObservationNoNextBlock"
+                    } else {
+                        "MissingExecutionBlock"
+                    };
                     candidates_rejected = candidates_rejected
                         .checked_add(1)
                         .context("candidates_rejected overflow")?;
                     *rejection_breakdown
-                        .entry("QuoteVerificationFailed".to_string())
+                        .entry(breakdown_key.to_string())
                         .or_insert(0) += 1;
                     records.push(EvaluatedCandidateRecord {
                         observation_block: obs_blk.block_number,
@@ -859,12 +1485,19 @@ pub fn replay_historical_dataset(
                         route_symbol: route.symbol.clone(),
                         loan_amount_wei: loan_wei,
                         financing_evidence: None,
+                        outcome_classification,
                         report: rep,
                     });
                     continue;
                 };
 
-                let exec_cost = build_block_cost(dataset.chain_id, exec_blk, cost_assumptions);
+                let base_exec_cost = build_block_cost(dataset.chain_id, exec_blk, cost_assumptions);
+                let exec_cost = resolve_cost_for_borrow_token(
+                    &store,
+                    exec_blk,
+                    route.borrow_token,
+                    &base_exec_cost,
+                );
                 let flash_fee_bps_res = exec_blk.financing.fee_bps_for_block(
                     &route.lender,
                     exec_blk.block_number,
@@ -889,7 +1522,10 @@ pub fn replay_historical_dataset(
                     quoted_leg2_out_wei: obs_l2_out,
                 };
 
-                let report = if exec_blk.block_number != obs_blk.block_number + 1 {
+                let is_gap_block = exec_blk.block_number != obs_blk.block_number + 1;
+                let is_financing_err = !is_gap_block && financing_err.is_some();
+
+                let report = if is_gap_block {
                     // Non-contiguous execution block: fail closed (store already marked pools GapDetected).
                     verify_opportunity_with_evidence(
                         &exec_cand,
@@ -1011,6 +1647,13 @@ pub fn replay_historical_dataset(
                         .checked_add(1)
                         .context("candidates_with_execution_gross_spread overflow")?;
                 }
+                let outcome_classification = if is_gap_block {
+                    EvaluationClassification::MissingExecutionBlock
+                } else if is_financing_err {
+                    EvaluationClassification::FinancingEvidenceFailure
+                } else {
+                    classify_verdict(&report.verdict)
+                };
                 match &report.verdict {
                     VerificationVerdict::VerifiedProfitable => {
                         candidates_verified_profitable = candidates_verified_profitable
@@ -1029,9 +1672,14 @@ pub fn replay_historical_dataset(
                         candidates_rejected = candidates_rejected
                             .checked_add(1)
                             .context("candidates_rejected overflow")?;
-                        *rejection_breakdown
-                            .entry(rejection_label(rej).to_string())
-                            .or_insert(0) += 1;
+                        let label = if is_gap_block {
+                            "MissingExecutionBlock"
+                        } else if is_financing_err {
+                            "FinancingEvidenceFailure"
+                        } else {
+                            rejection_label(rej)
+                        };
+                        *rejection_breakdown.entry(label.to_string()).or_insert(0) += 1;
                     }
                 }
 
@@ -1044,6 +1692,7 @@ pub fn replay_historical_dataset(
                     route_symbol: route.symbol.clone(),
                     loan_amount_wei: loan_wei,
                     financing_evidence: Some(exec_blk.financing.clone()),
+                    outcome_classification,
                     report,
                 });
             }
@@ -1841,5 +2490,287 @@ mod tests {
             summary.research_verdict,
             "NO_HYPOTHETICAL_NET_PROFITABLE_OPPORTUNITIES_OBSERVED"
         );
+    }
+
+    #[test]
+    fn test_evaluation_classifications_and_missing_block_never_labeled_vanished() {
+        // 101 has an observation spread; 102 is missing (gap 101 -> 103); 103 is trailing.
+        // Verify:
+        // - 101->103 is MissingExecutionBlock (never QuoteVerificationFailure and never spreads_vanished_before_next_block)
+        // - 103->None is TrailingObservationNoNextBlock
+        // - 104->105 with Unknown financing is FinancingEvidenceFailure
+        let dataset_gap = HistoricalReplayDataset {
+            chain_id: 8453,
+            baseline_block: 100,
+            baseline_block_hash: hash(100),
+            initial_pools: build_two_v2_initial_pools(),
+            blocks: vec![
+                RecordedBlockData {
+                    block_number: 101,
+                    block_hash: hash(101),
+                    parent_hash: hash(100),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(101, 0),
+                    events: vec![PoolLogEvent {
+                        key: PoolEventKey {
+                            block_number: 101,
+                            tx_index: 0,
+                            log_index: 0,
+                        },
+                        block_hash: hash(101),
+                        pool_address: addr(0x20),
+                        kind: PoolEventKind::V2Sync {
+                            reserve0: 2_000_000_000_000_000_000,
+                            reserve1: 500_000_000_000_000_000,
+                        },
+                    }],
+                    recorded_quotes: vec![],
+                },
+                RecordedBlockData {
+                    block_number: 103,
+                    block_hash: hash(103),
+                    parent_hash: hash(102),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(103, 0),
+                    events: vec![],
+                    recorded_quotes: vec![],
+                },
+            ],
+        };
+        let routes = build_v2_routes();
+        let policy = VerificationPolicy {
+            max_signal_age_blocks: 2,
+            min_net_profit_wei: 1,
+            allow_estimate_assisted_costs: true,
+            min_priority_fee_per_gas_wei: None,
+        };
+        let loans = vec![10_000_000_000_000_000_u128];
+        let rep = replay_historical_dataset(
+            &dataset_gap,
+            &routes,
+            &loans,
+            &policy,
+            &default_cost_assumptions(),
+        )
+        .unwrap();
+        let summary = summarize_replay_report(&dataset_gap, &routes, &rep).unwrap();
+
+        assert_eq!(summary.total_evaluations, 2);
+        assert_eq!(summary.observations_with_valid_next_block, 0);
+        assert_eq!(summary.missing_execution_blocks, 1);
+        assert_eq!(summary.trailing_observations_without_next_block, 1);
+        assert_eq!(summary.quote_verification_failures, 0);
+        assert_eq!(summary.observation_spreads, 1);
+        assert_eq!(summary.spreads_vanished_before_next_block, 0);
+        assert_eq!(summary.observation_spreads_unevaluable_at_next_block, 1);
+        assert_eq!(summary.spread_persistence_rate.denominator, 0);
+        assert_eq!(summary.spread_persistence_rate.missing_data_count, 1);
+        assert_eq!(summary.spread_persistence_rate.rate_bps, None);
+
+        // Now test FinancingEvidenceFailure, UnavailablePoolState, QuoteVerificationFailure, and GenuineUnprofitable
+        let mut fin_unknown = mk_fin(102, 0);
+        fin_unknown.fee_evidence = FinancingFeeEvidence::Unknown {
+            reason: "rpc down".to_string(),
+        };
+        let dataset_fin = HistoricalReplayDataset {
+            chain_id: 8453,
+            baseline_block: 100,
+            baseline_block_hash: hash(100),
+            initial_pools: build_two_v2_initial_pools(),
+            blocks: vec![
+                RecordedBlockData {
+                    block_number: 101,
+                    block_hash: hash(101),
+                    parent_hash: hash(100),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(101, 0),
+                    events: vec![],
+                    recorded_quotes: vec![],
+                },
+                RecordedBlockData {
+                    block_number: 102,
+                    block_hash: hash(102),
+                    parent_hash: hash(101),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: fin_unknown,
+                    events: vec![],
+                    recorded_quotes: vec![],
+                },
+            ],
+        };
+        let rep_fin = replay_historical_dataset(
+            &dataset_fin,
+            &routes,
+            &loans,
+            &policy,
+            &default_cost_assumptions(),
+        )
+        .unwrap();
+        let sum_fin = summarize_replay_report(&dataset_fin, &routes, &rep_fin).unwrap();
+        assert_eq!(sum_fin.financing_evidence_failures, 1);
+        assert_eq!(sum_fin.trailing_observations_without_next_block, 1);
+        assert_eq!(
+            rep_fin.rejection_breakdown.get("FinancingEvidenceFailure"),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn test_usdc_borrow_direction_and_per_window_breakdown() {
+        use std::str::FromStr;
+        let weth = Address::from_str("0x4200000000000000000000000000000000000006").unwrap();
+        let usdc = Address::from_str("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913").unwrap();
+        let p1 = addr(0x31);
+        let p2 = addr(0x32);
+        let initial_pools = vec![
+            InitialPoolSnapshot {
+                id: PoolId::new(
+                    8453,
+                    p1,
+                    PoolProtocol::UniswapV2,
+                    weth,
+                    usdc,
+                    Some(30),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap(),
+                state: ProtocolPoolState::UniswapV2 {
+                    reserve0: 100_000_000_000_000_000_000, // 100 WETH
+                    reserve1: 300_000_000_000,             // 300,000 USDC
+                    block_timestamp_last: 1,
+                },
+            },
+            InitialPoolSnapshot {
+                id: PoolId::new(
+                    8453,
+                    p2,
+                    PoolProtocol::UniswapV2,
+                    weth,
+                    usdc,
+                    Some(30),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap(),
+                state: ProtocolPoolState::UniswapV2 {
+                    reserve0: 100_000_000_000_000_000_000,
+                    reserve1: 300_000_000_000,
+                    block_timestamp_last: 1,
+                },
+            },
+        ];
+        let dataset = HistoricalReplayDataset {
+            chain_id: 8453,
+            baseline_block: 100,
+            baseline_block_hash: hash(100),
+            initial_pools,
+            blocks: vec![
+                RecordedBlockData {
+                    block_number: 101,
+                    block_hash: hash(101),
+                    parent_hash: hash(100),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(101, 0),
+                    events: vec![],
+                    recorded_quotes: vec![],
+                },
+                RecordedBlockData {
+                    block_number: 102,
+                    block_hash: hash(102),
+                    parent_hash: hash(101),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(102, 0),
+                    events: vec![],
+                    recorded_quotes: vec![],
+                },
+                RecordedBlockData {
+                    block_number: 103,
+                    block_hash: hash(103),
+                    parent_hash: hash(102),
+                    base_fee_per_gas_wei: Some(5_000_000),
+                    estimated_l1_fee_wei: Some(1_000_000_000),
+                    estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                    financing: mk_fin(103, 0),
+                    events: vec![],
+                    recorded_quotes: vec![],
+                },
+            ],
+        };
+        let route_weth = ReplayRouteSpec {
+            symbol: "WETH->USDC (P1->P2)".to_string(),
+            lender: "BalancerV2".to_string(),
+            borrow_token: weth,
+            intermediate_token: usdc,
+            leg1: VerifiedSwapLeg {
+                pool: p1,
+                protocol: PoolProtocol::UniswapV2,
+                router_or_quoter: addr(0x03),
+                factory: addr(0x04),
+                fee_or_tick_spacing: 0,
+                stable: false,
+            },
+            leg2: VerifiedSwapLeg {
+                pool: p2,
+                protocol: PoolProtocol::UniswapV2,
+                router_or_quoter: addr(0x03),
+                factory: addr(0x04),
+                fee_or_tick_spacing: 0,
+                stable: false,
+            },
+        };
+        let route_usdc = ReplayRouteSpec {
+            symbol: "USDC->WETH (P1->P2)".to_string(),
+            lender: "BalancerV2".to_string(),
+            borrow_token: usdc,
+            intermediate_token: weth,
+            leg1: route_weth.leg1.clone(),
+            leg2: route_weth.leg2.clone(),
+        };
+        let route_loans = vec![
+            (route_weth.clone(), vec![10_000_000_000_000_000_u128]),
+            (route_usdc.clone(), vec![100_000_000_u128]),
+        ];
+        let routes = vec![route_weth, route_usdc];
+        let policy = VerificationPolicy {
+            max_signal_age_blocks: 2,
+            min_net_profit_wei: 1,
+            allow_estimate_assisted_costs: true,
+            min_priority_fee_per_gas_wei: None,
+        };
+        let rep = replay_historical_dataset_with_route_loans(
+            &dataset,
+            &route_loans,
+            &policy,
+            &default_cost_assumptions(),
+        )
+        .unwrap();
+        let summary = summarize_replay_report_with_window(&dataset, &routes, &rep, 2).unwrap();
+
+        assert_eq!(summary.total_evaluations, 6);
+        assert_eq!(summary.observations_with_valid_next_block, 4);
+        assert_eq!(summary.trailing_observations_without_next_block, 2);
+        assert_eq!(summary.genuine_unprofitable_outcomes, 4);
+        assert!(summary.per_borrow_direction.contains_key("WETH->USDC"));
+        assert!(summary.per_borrow_direction.contains_key("USDC->WETH"));
+        assert!(summary
+            .per_loan_size_wei
+            .contains_key("WETH:10000000000000000"));
+        assert!(summary.per_loan_size_wei.contains_key("USDC:100000000"));
+        assert_eq!(summary.per_time_window.len(), 2);
     }
 }

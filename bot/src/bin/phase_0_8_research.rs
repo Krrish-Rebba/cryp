@@ -4,22 +4,27 @@ use alloy::providers::{Provider, ProviderBuilder};
 use alloy::rpc::types::Filter;
 use alloy::sol;
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use shared::config::redact_url_credentials;
 use shared::historical_replay::{
-    quote_v2_constant_product_out, replay_historical_dataset, summarize_replay_report,
+    compute_dataset_hash, quote_v2_constant_product_out,
+    replay_historical_dataset_with_route_loans, summarize_replay_report_with_window,
     BlockFinancingEvidence, FinancingFeeEvidence, HistoricalReplayDataset, InitialPoolSnapshot,
     QuoteProvenanceSource, RecordedBlockData, RecordedPairQuote, ReplayCostAssumptions,
-    ReplayRouteSpec,
+    ReplayRouteSpec, ResearchSummary,
 };
 use shared::opportunity_verifier::{quote_leg_at_block, VerificationPolicy, VerifiedSwapLeg};
 use shared::pool_state::{
-    decode_pool_log, fetch_pool_state_at_block, IAerodromeCLPoolState, IUniswapV2PairState,
-    IUniswapV3PoolState, PoolId, PoolLogEvent, PoolProtocol, PoolStateStore,
+    decode_pool_log, fetch_pool_state_at_block, IAerodromeCLPoolState, IAerodromeV2PoolState,
+    IUniswapV2PairState, IUniswapV3PoolState, PoolId, PoolLogEvent, PoolProtocol, PoolStateStore,
+    ProtocolPoolState, TickMapCompleteness,
 };
 use shared::tx_cost::{CostSource, IGasPriceOracleCost, BASE_GAS_PRICE_ORACLE_ADDRESS};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use tracing::info;
+use tracing::{info, warn};
 
 const BASE_CHAIN_ID: u64 = 8453;
 const DEFAULT_RPC_URL: &str = "https://base-rpc.publicnode.com";
@@ -27,17 +32,20 @@ const BALANCER_V2_VAULT: &str = "0xBA12222222228d8Ba445958a75a0704d566BF2C8";
 const WETH_BASE: &str = "0x4200000000000000000000000000000000000006";
 const USDC_BASE: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 
-const UNI_V2_POOL_WETH_USDC: &str = "0x88a43bbdf9d098eec7bceda4e2494615dfd9bb9c";
 const UNI_V2_ROUTER: &str = "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24";
 const UNI_V2_FACTORY: &str = "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6";
 
-const UNI_V3_POOL_WETH_USDC: &str = "0xd0b53d9277642d899df5c87a3966a349a798f224";
+const AERO_V2_ROUTER: &str = "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43";
+const AERO_V2_FACTORY: &str = "0x420DD381b31aEf6683db6B902084cB0FFECe40Da";
+
 const UNI_V3_QUOTER_V2: &str = "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a";
 const UNI_V3_FACTORY: &str = "0x33128a8fc17869897dce68ed026d694621f6fdfd";
 
-const AERO_CL_POOL_WETH_USDC: &str = "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59";
 const AERO_CL_QUOTER: &str = "0x254cF9E1E6e233aa1AC962CB9B05b2cfeAaE15b0";
 const AERO_CL_FACTORY: &str = "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a";
+
+const MIN_V2_WETH_RESERVE_WEI: u128 = 50_000_000_000_000_000; // 0.05 WETH
+const MIN_V2_USDC_RESERVE_RAW: u128 = 100_000_000; // 100 USDC
 
 sol! {
     #[sol(rpc)]
@@ -49,15 +57,42 @@ sol! {
     interface IProtocolFeesCollectorResearch {
         function getFlashLoanFeePercentage() external view returns (uint256);
     }
+
+    #[sol(rpc)]
+    interface IUniV2FactoryResearch {
+        function getPair(address tokenA, address tokenB) external view returns (address pair);
+    }
+
+    #[sol(rpc)]
+    interface IAeroV2FactoryResearch {
+        function getPool(address tokenA, address tokenB, bool stable) external view returns (address pool);
+    }
+
+    #[sol(rpc)]
+    interface IUniV3FactoryResearch {
+        function getPool(address tokenA, address tokenB, uint24 fee) external view returns (address pool);
+    }
+
+    #[sol(rpc)]
+    interface IAeroClFactoryResearch {
+        function getPool(address tokenA, address tokenB, int24 tickSpacing) external view returns (address pool);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliArgs {
     rpc_url: String,
+    from_block: Option<u64>,
+    to_block: Option<u64>,
     blocks: u64,
     pace_ms: u64,
-    dataset_out: Option<String>,
-    summary_out: Option<String>,
+    max_retries: usize,
+    chunk_size: u64,
+    window_blocks: u64,
+    checkpoint_dir: Option<PathBuf>,
+    resume: bool,
+    dataset_out: Option<PathBuf>,
+    summary_out: Option<PathBuf>,
 }
 
 fn parse_cli_args<I, S>(args: I) -> Result<CliArgs>
@@ -66,8 +101,15 @@ where
     S: AsRef<str>,
 {
     let mut rpc_url = std::env::var("RPC_URL").unwrap_or_else(|_| DEFAULT_RPC_URL.to_string());
+    let mut from_block = None;
+    let mut to_block = None;
     let mut blocks = 10_u64;
-    let mut pace_ms = 200_u64;
+    let mut pace_ms = 100_u64;
+    let mut max_retries = 4_usize;
+    let mut chunk_size = 10_u64;
+    let mut window_blocks = 25_u64;
+    let mut checkpoint_dir = None;
+    let mut resume = false;
     let mut dataset_out = None;
     let mut summary_out = None;
 
@@ -78,6 +120,24 @@ where
             "--rpc-url" => {
                 i += 1;
                 rpc_url = items.get(i).context("--rpc-url requires a value")?.clone();
+            }
+            "--from-block" => {
+                i += 1;
+                from_block = Some(
+                    items
+                        .get(i)
+                        .context("--from-block requires a value")?
+                        .parse()?,
+                );
+            }
+            "--to-block" => {
+                i += 1;
+                to_block = Some(
+                    items
+                        .get(i)
+                        .context("--to-block requires a value")?
+                        .parse()?,
+                );
             }
             "--blocks" => {
                 i += 1;
@@ -90,91 +150,653 @@ where
                     .context("--pace-ms requires a value")?
                     .parse()?;
             }
+            "--max-retries" => {
+                i += 1;
+                max_retries = items
+                    .get(i)
+                    .context("--max-retries requires a value")?
+                    .parse()?;
+            }
+            "--chunk-size" => {
+                i += 1;
+                chunk_size = items
+                    .get(i)
+                    .context("--chunk-size requires a value")?
+                    .parse()?;
+            }
+            "--window-blocks" => {
+                i += 1;
+                window_blocks = items
+                    .get(i)
+                    .context("--window-blocks requires a value")?
+                    .parse()?;
+            }
+            "--checkpoint-dir" => {
+                i += 1;
+                checkpoint_dir = Some(PathBuf::from(
+                    items.get(i).context("--checkpoint-dir requires a path")?,
+                ));
+            }
+            "--resume" => {
+                resume = true;
+            }
             "--dataset-out" => {
                 i += 1;
-                dataset_out = Some(
-                    items
-                        .get(i)
-                        .context("--dataset-out requires a path")?
-                        .clone(),
-                );
+                dataset_out = Some(PathBuf::from(
+                    items.get(i).context("--dataset-out requires a path")?,
+                ));
             }
             "--summary-out" => {
                 i += 1;
-                summary_out = Some(
-                    items
-                        .get(i)
-                        .context("--summary-out requires a path")?
-                        .clone(),
-                );
+                summary_out = Some(PathBuf::from(
+                    items.get(i).context("--summary-out requires a path")?,
+                ));
             }
             other => bail!("Unknown argument '{other}'"),
         }
         i += 1;
     }
 
+    if let (Some(f), Some(t)) = (from_block, to_block) {
+        if t <= f {
+            bail!("--to-block ({t}) must be strictly greater than --from-block ({f})");
+        }
+    }
+
     Ok(CliArgs {
         rpc_url,
+        from_block,
+        to_block,
         blocks: blocks.max(2),
         pace_ms,
+        max_retries,
+        chunk_size: chunk_size.max(1),
+        window_blocks: window_blocks.max(1),
+        checkpoint_dir,
+        resume,
         dataset_out,
         summary_out,
     })
 }
 
-fn research_routes() -> Result<Vec<ReplayRouteSpec>> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DiscoveredPoolEntry {
+    label: String,
+    pool_id: PoolId,
+    leg: VerifiedSwapLeg,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ExcludedPoolRecord {
+    protocol: String,
+    descriptor: String,
+    pool: Option<Address>,
+    reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RouteRegistryReport {
+    chain_id: u64,
+    baseline_block: u64,
+    registry_discovery_complete: bool,
+    attempted_factory_lookups: usize,
+    failed_factory_lookups: usize,
+    validated_pools: Vec<DiscoveredPoolEntry>,
+    excluded_pools: Vec<ExcludedPoolRecord>,
+    total_routes: usize,
+    weth_borrowed_routes: usize,
+    usdc_borrowed_routes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CollectionCompletenessReport {
+    requested_from_block: u64,
+    requested_to_block: u64,
+    expected_execution_blocks: usize,
+    collected_execution_blocks: usize,
+    missing_blocks: BTreeMap<u64, String>,
+    resumed_from_checkpoint: bool,
+    dataset_complete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CheckpointBaseline {
+    chain_id: u64,
+    baseline_block: u64,
+    baseline_block_hash: B256,
+    requested_to_block: u64,
+    initial_pools: Vec<InitialPoolSnapshot>,
+    registry_report: RouteRegistryReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ResearchArtifact {
+    dataset_hash: B256,
+    replay_manifest_hash: B256,
+    collection_completeness: CollectionCompletenessReport,
+    route_registry: RouteRegistryReport,
+    summary: ResearchSummary,
+}
+
+fn is_deterministic_revert(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("execution reverted")
+        || msg.contains("revert")
+        || msg.contains("insufficient liquidity")
+        || msg.contains("spl")
+}
+
+async fn retry_async<F, Fut, T>(max_retries: usize, op_name: &str, mut f: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut attempt = 0_usize;
+    loop {
+        match f().await {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                if attempt >= max_retries || is_deterministic_revert(&err) {
+                    return Err(err).with_context(|| {
+                        format!("{op_name} failed after {} attempts", attempt + 1)
+                    });
+                }
+                let backoff_ms = 400_u64.saturating_mul(1_u64 << attempt.min(5));
+                warn!(
+                    op = op_name,
+                    attempt = attempt + 1,
+                    backoff_ms,
+                    error = %err,
+                    "Transient RPC error, retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+fn validate_pool_state_for_research(
+    id: &PoolId,
+    state: &ProtocolPoolState,
+    weth: Address,
+    usdc: Address,
+) -> std::result::Result<(), String> {
+    if !((id.token0 == weth && id.token1 == usdc) || (id.token0 == usdc && id.token1 == weth)) {
+        return Err(format!(
+            "Unexpected token pair {:?}/{:?}",
+            id.token0, id.token1
+        ));
+    }
+    match state {
+        ProtocolPoolState::UniswapV2 {
+            reserve0, reserve1, ..
+        }
+        | ProtocolPoolState::AerodromeV2 {
+            reserve0, reserve1, ..
+        } => {
+            if *reserve0 == 0 || *reserve1 == 0 {
+                return Err("Zero reserve in V2 pool".to_string());
+            }
+            let (r_weth, r_usdc) = if id.token0 == weth {
+                (*reserve0, *reserve1)
+            } else {
+                (*reserve1, *reserve0)
+            };
+            if r_weth < MIN_V2_WETH_RESERVE_WEI || r_usdc < MIN_V2_USDC_RESERVE_RAW {
+                return Err(format!(
+                    "Insufficient V2 liquidity (weth_wei={r_weth}, usdc_raw={r_usdc})"
+                ));
+            }
+            Ok(())
+        }
+        ProtocolPoolState::UniswapV3 {
+            liquidity,
+            tick_completeness,
+            ..
+        }
+        | ProtocolPoolState::AerodromeCL {
+            liquidity,
+            tick_completeness,
+            ..
+        } => {
+            if *liquidity == 0 {
+                return Err("Zero active liquidity in CL pool".to_string());
+            }
+            if !matches!(tick_completeness, TickMapCompleteness::Complete { .. }) {
+                return Err(format!("Incomplete CL tick map: {tick_completeness:?}"));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn build_directional_routes(
+    entries: &[DiscoveredPoolEntry],
+    weth: Address,
+    usdc: Address,
+) -> Vec<(ReplayRouteSpec, Vec<u128>)> {
+    let weth_loans = vec![
+        10_000_000_000_000_000_u128,  // 0.01 WETH
+        50_000_000_000_000_000_u128,  // 0.05 WETH
+        100_000_000_000_000_000_u128, // 0.10 WETH
+        500_000_000_000_000_000_u128, // 0.50 WETH
+    ];
+    let usdc_loans = vec![
+        25_000_000_u128,    // 25 USDC
+        100_000_000_u128,   // 100 USDC
+        500_000_000_u128,   // 500 USDC
+        1_500_000_000_u128, // 1500 USDC
+    ];
+
+    let mut out = Vec::new();
+    for a in entries {
+        for b in entries {
+            if a.leg.pool == b.leg.pool {
+                continue;
+            }
+            out.push((
+                ReplayRouteSpec {
+                    symbol: format!("WETH->USDC ({}->{})", a.label, b.label),
+                    lender: "BalancerV2".to_string(),
+                    borrow_token: weth,
+                    intermediate_token: usdc,
+                    leg1: a.leg.clone(),
+                    leg2: b.leg.clone(),
+                },
+                weth_loans.clone(),
+            ));
+            out.push((
+                ReplayRouteSpec {
+                    symbol: format!("USDC->WETH ({}->{})", a.label, b.label),
+                    lender: "BalancerV2".to_string(),
+                    borrow_token: usdc,
+                    intermediate_token: weth,
+                    leg1: a.leg.clone(),
+                    leg2: b.leg.clone(),
+                },
+                usdc_loans.clone(),
+            ));
+        }
+    }
+    out
+}
+
+async fn discover_and_validate_pools<P, T>(
+    provider: &P,
+    baseline_block: u64,
+    max_retries: usize,
+) -> Result<(
+    Vec<DiscoveredPoolEntry>,
+    Vec<InitialPoolSnapshot>,
+    RouteRegistryReport,
+)>
+where
+    P: Provider<T>,
+    T: alloy::transports::Transport + Clone,
+{
+    let bid = BlockId::number(baseline_block);
     let weth = Address::from_str(WETH_BASE)?;
     let usdc = Address::from_str(USDC_BASE)?;
 
-    let v2 = VerifiedSwapLeg {
-        pool: Address::from_str(UNI_V2_POOL_WETH_USDC)?,
-        protocol: PoolProtocol::UniswapV2,
-        router_or_quoter: Address::from_str(UNI_V2_ROUTER)?,
-        factory: Address::from_str(UNI_V2_FACTORY)?,
-        fee_or_tick_spacing: 0,
-        stable: false,
-    };
-    let v3 = VerifiedSwapLeg {
-        pool: Address::from_str(UNI_V3_POOL_WETH_USDC)?,
-        protocol: PoolProtocol::UniswapV3,
-        router_or_quoter: Address::from_str(UNI_V3_QUOTER_V2)?,
-        factory: Address::from_str(UNI_V3_FACTORY)?,
-        fee_or_tick_spacing: 500,
-        stable: false,
-    };
-    let aero_cl = VerifiedSwapLeg {
-        pool: Address::from_str(AERO_CL_POOL_WETH_USDC)?,
-        protocol: PoolProtocol::AerodromeCL,
-        router_or_quoter: Address::from_str(AERO_CL_QUOTER)?,
-        factory: Address::from_str(AERO_CL_FACTORY)?,
-        fee_or_tick_spacing: 100,
-        stable: false,
-    };
+    let mut excluded = Vec::new();
+    let mut validated = Vec::new();
+    let mut snapshots = Vec::new();
+    let mut seen_pools = HashSet::new();
+    let mut attempted = 0_usize;
+    let mut failed_lookups = 0_usize;
 
-    let legs = [("V2", v2), ("V3(500)", v3), ("AeroCL(100)", aero_cl)];
-    let mut routes = Vec::new();
-    for (n1, l1) in &legs {
-        for (n2, l2) in &legs {
-            if n1 == n2 {
-                continue;
-            }
-            routes.push(ReplayRouteSpec {
-                symbol: format!("WETH/USDC ({n1}->{n2})"),
-                lender: "BalancerV2".to_string(),
-                borrow_token: weth,
-                intermediate_token: usdc,
-                leg1: l1.clone(),
-                leg2: l2.clone(),
+    struct CandidatePoolSpec {
+        label: String,
+        protocol_name: &'static str,
+        descriptor: String,
+        protocol: PoolProtocol,
+        pool: Address,
+        router_or_quoter: Address,
+        factory: Address,
+        fee_or_tick_spacing: i32,
+        stable: bool,
+    }
+    let mut candidates: Vec<CandidatePoolSpec> = Vec::new();
+
+    // 1. Uniswap V2
+    let v2_factory_addr = Address::from_str(UNI_V2_FACTORY)?;
+    let v2_router_addr = Address::from_str(UNI_V2_ROUTER)?;
+    let v2_factory = IUniV2FactoryResearch::new(v2_factory_addr, provider);
+    attempted += 1;
+    match retry_async(max_retries, "UniV2.getPair", || async {
+        Ok(v2_factory.getPair(weth, usdc).block(bid).call().await?.pair)
+    })
+    .await
+    {
+        Ok(addr) if addr == Address::ZERO => excluded.push(ExcludedPoolRecord {
+            protocol: "UniswapV2".to_string(),
+            descriptor: "WETH/USDC".to_string(),
+            pool: None,
+            reason: "Factory returned zero address".to_string(),
+        }),
+        Ok(addr) => candidates.push(CandidatePoolSpec {
+            label: "UniV2".to_string(),
+            protocol_name: "UniswapV2",
+            descriptor: "WETH/USDC".to_string(),
+            protocol: PoolProtocol::UniswapV2,
+            pool: addr,
+            router_or_quoter: v2_router_addr,
+            factory: v2_factory_addr,
+            fee_or_tick_spacing: 0,
+            stable: false,
+        }),
+        Err(e) => {
+            failed_lookups += 1;
+            excluded.push(ExcludedPoolRecord {
+                protocol: "UniswapV2".to_string(),
+                descriptor: "WETH/USDC".to_string(),
+                pool: None,
+                reason: format!("Factory lookup failed: {e}"),
             });
         }
     }
-    Ok(routes)
+
+    // 2. Aerodrome V2 (volatile and stable)
+    let aero_v2_factory_addr = Address::from_str(AERO_V2_FACTORY)?;
+    let aero_v2_router_addr = Address::from_str(AERO_V2_ROUTER)?;
+    let aero_v2_factory = IAeroV2FactoryResearch::new(aero_v2_factory_addr, provider);
+    for stable in [false, true] {
+        attempted += 1;
+        let desc = format!("stable={stable}");
+        match retry_async(max_retries, "AeroV2.getPool", || async {
+            Ok(aero_v2_factory
+                .getPool(weth, usdc, stable)
+                .block(bid)
+                .call()
+                .await?
+                .pool)
+        })
+        .await
+        {
+            Ok(addr) if addr == Address::ZERO => excluded.push(ExcludedPoolRecord {
+                protocol: "AerodromeV2".to_string(),
+                descriptor: desc,
+                pool: None,
+                reason: "Factory returned zero address".to_string(),
+            }),
+            Ok(addr) => candidates.push(CandidatePoolSpec {
+                label: if stable {
+                    "AeroV2(stable)".to_string()
+                } else {
+                    "AeroV2(volatile)".to_string()
+                },
+                protocol_name: "AerodromeV2",
+                descriptor: desc,
+                protocol: PoolProtocol::AerodromeV2,
+                pool: addr,
+                router_or_quoter: aero_v2_router_addr,
+                factory: aero_v2_factory_addr,
+                fee_or_tick_spacing: 0,
+                stable,
+            }),
+            Err(e) => {
+                failed_lookups += 1;
+                excluded.push(ExcludedPoolRecord {
+                    protocol: "AerodromeV2".to_string(),
+                    descriptor: desc,
+                    pool: None,
+                    reason: format!("Factory lookup failed: {e}"),
+                });
+            }
+        }
+    }
+
+    // 3. Uniswap V3 across fee tiers
+    let v3_factory_addr = Address::from_str(UNI_V3_FACTORY)?;
+    let v3_quoter_addr = Address::from_str(UNI_V3_QUOTER_V2)?;
+    let v3_factory = IUniV3FactoryResearch::new(v3_factory_addr, provider);
+    for fee in [100_u32, 500_u32, 3000_u32, 10000_u32] {
+        attempted += 1;
+        let desc = format!("fee={fee}");
+        let fee_u24 = alloy::primitives::Uint::<24, 1>::from(fee);
+        match retry_async(max_retries, "UniV3.getPool", || async {
+            Ok(v3_factory
+                .getPool(weth, usdc, fee_u24)
+                .block(bid)
+                .call()
+                .await?
+                .pool)
+        })
+        .await
+        {
+            Ok(addr) if addr == Address::ZERO => excluded.push(ExcludedPoolRecord {
+                protocol: "UniswapV3".to_string(),
+                descriptor: desc,
+                pool: None,
+                reason: "Factory returned zero address".to_string(),
+            }),
+            Ok(addr) => candidates.push(CandidatePoolSpec {
+                label: format!("UniV3({fee})"),
+                protocol_name: "UniswapV3",
+                descriptor: desc,
+                protocol: PoolProtocol::UniswapV3,
+                pool: addr,
+                router_or_quoter: v3_quoter_addr,
+                factory: v3_factory_addr,
+                fee_or_tick_spacing: fee as i32,
+                stable: false,
+            }),
+            Err(e) => {
+                failed_lookups += 1;
+                excluded.push(ExcludedPoolRecord {
+                    protocol: "UniswapV3".to_string(),
+                    descriptor: desc,
+                    pool: None,
+                    reason: format!("Factory lookup failed: {e}"),
+                });
+            }
+        }
+    }
+
+    // 4. Aerodrome Slipstream CL across tick spacings
+    let aero_cl_factory_addr = Address::from_str(AERO_CL_FACTORY)?;
+    let aero_cl_quoter_addr = Address::from_str(AERO_CL_QUOTER)?;
+    let aero_cl_factory = IAeroClFactoryResearch::new(aero_cl_factory_addr, provider);
+    for ts in [1_i32, 50_i32, 100_i32, 200_i32, 2000_i32] {
+        attempted += 1;
+        let desc = format!("tickSpacing={ts}");
+        let ts_i24: alloy::primitives::Signed<24, 1> = ts.try_into().expect("valid i24");
+        match retry_async(max_retries, "AeroCL.getPool", || async {
+            Ok(aero_cl_factory
+                .getPool(weth, usdc, ts_i24)
+                .block(bid)
+                .call()
+                .await?
+                .pool)
+        })
+        .await
+        {
+            Ok(addr) if addr == Address::ZERO => excluded.push(ExcludedPoolRecord {
+                protocol: "AerodromeCL".to_string(),
+                descriptor: desc,
+                pool: None,
+                reason: "Factory returned zero address".to_string(),
+            }),
+            Ok(addr) => candidates.push(CandidatePoolSpec {
+                label: format!("AeroCL({ts})"),
+                protocol_name: "AerodromeCL",
+                descriptor: desc,
+                protocol: PoolProtocol::AerodromeCL,
+                pool: addr,
+                router_or_quoter: aero_cl_quoter_addr,
+                factory: aero_cl_factory_addr,
+                fee_or_tick_spacing: ts,
+                stable: false,
+            }),
+            Err(e) => {
+                failed_lookups += 1;
+                excluded.push(ExcludedPoolRecord {
+                    protocol: "AerodromeCL".to_string(),
+                    descriptor: desc,
+                    pool: None,
+                    reason: format!("Factory lookup failed: {e}"),
+                });
+            }
+        }
+    }
+
+    // Validate each discovered pool's on-chain metadata and baseline state
+    for cand in candidates {
+        if !seen_pools.insert(cand.pool) {
+            continue;
+        }
+        let pool_id_res: Result<PoolId> = retry_async(max_retries, "PoolMetadata", || async {
+            match cand.protocol {
+                PoolProtocol::UniswapV2 => {
+                    let c = IUniswapV2PairState::new(cand.pool, provider);
+                    PoolId::new(
+                        BASE_CHAIN_ID,
+                        cand.pool,
+                        PoolProtocol::UniswapV2,
+                        c.token0().block(bid).call().await?._0,
+                        c.token1().block(bid).call().await?._0,
+                        Some(30),
+                        None,
+                        None,
+                        None,
+                    )
+                }
+                PoolProtocol::AerodromeV2 => {
+                    let c = IAerodromeV2PoolState::new(cand.pool, provider);
+                    let t0 = c.token0().block(bid).call().await?._0;
+                    let t1 = c.token1().block(bid).call().await?._0;
+                    let stable = c.stable().block(bid).call().await?._0;
+                    PoolId::new(
+                        BASE_CHAIN_ID,
+                        cand.pool,
+                        PoolProtocol::AerodromeV2,
+                        t0,
+                        t1,
+                        None,
+                        None,
+                        Some(stable),
+                        None,
+                    )
+                }
+                PoolProtocol::UniswapV3 => {
+                    let c = IUniswapV3PoolState::new(cand.pool, provider);
+                    PoolId::new(
+                        BASE_CHAIN_ID,
+                        cand.pool,
+                        PoolProtocol::UniswapV3,
+                        c.token0().block(bid).call().await?._0,
+                        c.token1().block(bid).call().await?._0,
+                        None,
+                        Some(c.fee().block(bid).call().await?._0.to::<u32>()),
+                        None,
+                        Some(c.tickSpacing().block(bid).call().await?._0.as_i32()),
+                    )
+                }
+                PoolProtocol::AerodromeCL => {
+                    let c = IAerodromeCLPoolState::new(cand.pool, provider);
+                    PoolId::new(
+                        BASE_CHAIN_ID,
+                        cand.pool,
+                        PoolProtocol::AerodromeCL,
+                        c.token0().block(bid).call().await?._0,
+                        c.token1().block(bid).call().await?._0,
+                        None,
+                        None,
+                        None,
+                        Some(c.tickSpacing().block(bid).call().await?._0.as_i32()),
+                    )
+                }
+            }
+        })
+        .await;
+
+        let pool_id = match pool_id_res {
+            Ok(id) => id,
+            Err(e) => {
+                excluded.push(ExcludedPoolRecord {
+                    protocol: cand.protocol_name.to_string(),
+                    descriptor: cand.descriptor,
+                    pool: Some(cand.pool),
+                    reason: format!("Pool metadata fetch failed: {e}"),
+                });
+                continue;
+            }
+        };
+
+        let state = match retry_async(max_retries, "fetch_pool_state_at_block", || {
+            fetch_pool_state_at_block(provider, &pool_id, bid)
+        })
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                excluded.push(ExcludedPoolRecord {
+                    protocol: cand.protocol_name.to_string(),
+                    descriptor: cand.descriptor,
+                    pool: Some(cand.pool),
+                    reason: format!("Baseline pool state fetch failed: {e}"),
+                });
+                continue;
+            }
+        };
+
+        if let Err(reason) = validate_pool_state_for_research(&pool_id, &state, weth, usdc) {
+            excluded.push(ExcludedPoolRecord {
+                protocol: cand.protocol_name.to_string(),
+                descriptor: cand.descriptor,
+                pool: Some(cand.pool),
+                reason,
+            });
+            continue;
+        }
+
+        validated.push(DiscoveredPoolEntry {
+            label: cand.label,
+            pool_id: pool_id.clone(),
+            leg: VerifiedSwapLeg {
+                pool: cand.pool,
+                protocol: cand.protocol,
+                router_or_quoter: cand.router_or_quoter,
+                factory: cand.factory,
+                fee_or_tick_spacing: cand.fee_or_tick_spacing,
+                stable: cand.stable,
+            },
+        });
+        snapshots.push(InitialPoolSnapshot { id: pool_id, state });
+    }
+
+    let route_preview = build_directional_routes(&validated, weth, usdc);
+    let weth_borrowed_routes = route_preview
+        .iter()
+        .filter(|(r, _)| r.borrow_token == weth)
+        .count();
+    let usdc_borrowed_routes = route_preview
+        .iter()
+        .filter(|(r, _)| r.borrow_token == usdc)
+        .count();
+
+    let registry_report = RouteRegistryReport {
+        chain_id: BASE_CHAIN_ID,
+        baseline_block,
+        registry_discovery_complete: failed_lookups == 0,
+        attempted_factory_lookups: attempted,
+        failed_factory_lookups: failed_lookups,
+        validated_pools: validated.clone(),
+        excluded_pools: excluded,
+        total_routes: route_preview.len(),
+        weth_borrowed_routes,
+        usdc_borrowed_routes,
+    };
+
+    Ok((validated, snapshots, registry_report))
 }
 
 async fn resolve_balancer_financing<P, T>(
     provider: &P,
     block_number: u64,
     block_hash: B256,
+    max_retries: usize,
 ) -> BlockFinancingEvidence
 where
     P: Provider<T>,
@@ -183,30 +805,43 @@ where
     let bid = BlockId::number(block_number);
     let vault_addr = Address::from_str(BALANCER_V2_VAULT).expect("valid vault");
     let vault = IBalancerVaultResearch::new(vault_addr, provider);
-    let collector_addr = match vault.getProtocolFeesCollector().block(bid).call().await {
-        Ok(r) => r._0,
-        Err(e) => {
-            return BlockFinancingEvidence {
-                lender: "BalancerV2".to_string(),
-                block_number,
-                block_hash,
-                source_contract: vault_addr,
-                fee_evidence: FinancingFeeEvidence::Unknown {
-                    reason: format!("getProtocolFeesCollector failed: {e}"),
-                },
-            };
-        }
-    };
-    let collector = IProtocolFeesCollectorResearch::new(collector_addr, provider);
-    match collector
-        .getFlashLoanFeePercentage()
-        .block(bid)
-        .call()
+    let collector_addr =
+        match retry_async(max_retries, "Balancer.getProtocolFeesCollector", || async {
+            Ok(vault.getProtocolFeesCollector().block(bid).call().await?._0)
+        })
         .await
+        {
+            Ok(addr) => addr,
+            Err(e) => {
+                return BlockFinancingEvidence {
+                    lender: "BalancerV2".to_string(),
+                    block_number,
+                    block_hash,
+                    source_contract: vault_addr,
+                    fee_evidence: FinancingFeeEvidence::Unknown {
+                        reason: format!("getProtocolFeesCollector failed: {e}"),
+                    },
+                };
+            }
+        };
+    let collector = IProtocolFeesCollectorResearch::new(collector_addr, provider);
+    match retry_async(
+        max_retries,
+        "Balancer.getFlashLoanFeePercentage",
+        || async {
+            Ok(collector
+                .getFlashLoanFeePercentage()
+                .block(bid)
+                .call()
+                .await?
+                ._0)
+        },
+    )
+    .await
     {
-        Ok(r) => {
+        Ok(raw_fee) => {
             let unit = U256::from(100_000_000_000_000_u128);
-            let bps_u256 = (r._0 + unit - U256::from(1)) / unit;
+            let bps_u256 = (raw_fee + unit - U256::from(1)) / unit;
             let fee_bps = u128::try_from(bps_u256).unwrap_or(u128::MAX);
             BlockFinancingEvidence {
                 lender: "BalancerV2".to_string(),
@@ -232,6 +867,56 @@ where
     }
 }
 
+fn checkpoint_baseline_path(dir: &Path) -> PathBuf {
+    dir.join("baseline.json")
+}
+
+fn checkpoint_block_path(dir: &Path, block_number: u64) -> PathBuf {
+    dir.join("blocks")
+        .join(format!("block_{block_number}.json"))
+}
+
+fn save_checkpoint_baseline(dir: &Path, baseline: &CheckpointBaseline) -> Result<()> {
+    std::fs::create_dir_all(dir.join("blocks"))?;
+    std::fs::write(
+        checkpoint_baseline_path(dir),
+        serde_json::to_string_pretty(baseline)?,
+    )?;
+    Ok(())
+}
+
+fn load_checkpoint_baseline(dir: &Path) -> Result<CheckpointBaseline> {
+    let raw = std::fs::read_to_string(checkpoint_baseline_path(dir))
+        .with_context(|| format!("Missing checkpoint baseline in {}", dir.display()))?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn save_checkpoint_block(dir: &Path, blk: &RecordedBlockData) -> Result<()> {
+    std::fs::create_dir_all(dir.join("blocks"))?;
+    std::fs::write(
+        checkpoint_block_path(dir, blk.block_number),
+        serde_json::to_string(blk)?,
+    )?;
+    Ok(())
+}
+
+fn load_checkpoint_blocks(
+    dir: &Path,
+    from_block: u64,
+    to_block: u64,
+) -> Result<BTreeMap<u64, RecordedBlockData>> {
+    let mut map = BTreeMap::new();
+    for b in (from_block + 1)..=to_block {
+        let p = checkpoint_block_path(dir, b);
+        if p.exists() {
+            let raw = std::fs::read_to_string(&p)?;
+            let blk: RecordedBlockData = serde_json::from_str(&raw)?;
+            map.insert(b, blk);
+        }
+    }
+    Ok(map)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
@@ -245,137 +930,202 @@ async fn main() -> Result<()> {
     let cli = parse_cli_args(std::env::args())?;
     let url = cli.rpc_url.parse().context("Invalid --rpc-url")?;
     let provider = ProviderBuilder::new().on_http(url);
-    let chain_id = provider.get_chain_id().await?;
+    let chain_id = retry_async(cli.max_retries, "get_chain_id", || async {
+        Ok(provider.get_chain_id().await?)
+    })
+    .await?;
     if chain_id != BASE_CHAIN_ID {
         bail!("Expected Base Mainnet chain_id {BASE_CHAIN_ID}, got {chain_id}");
     }
 
-    let to_block = provider.get_block_number().await?;
-    let from_block = to_block.saturating_sub(cli.blocks);
-    let routes = research_routes()?;
-    let loan_sizes_wei = vec![
-        10_000_000_000_000_000_u128,  // 0.01 WETH
-        50_000_000_000_000_000_u128,  // 0.05 WETH
-        100_000_000_000_000_000_u128, // 0.10 WETH
-        500_000_000_000_000_000_u128, // 0.50 WETH
-    ];
+    let (from_block, to_block) = match (cli.from_block, cli.to_block) {
+        (Some(f), Some(t)) => (f, t),
+        (Some(f), None) => (f, f.saturating_add(cli.blocks)),
+        (None, Some(t)) => (t.saturating_sub(cli.blocks), t),
+        (None, None) => {
+            let head = retry_async(cli.max_retries, "get_block_number", || async {
+                Ok(provider.get_block_number().await?)
+            })
+            .await?;
+            (head.saturating_sub(cli.blocks), head)
+        }
+    };
+
+    let mut resumed_from_checkpoint = false;
+    let baseline = if cli.resume {
+        let dir = cli
+            .checkpoint_dir
+            .as_ref()
+            .context("--resume requires --checkpoint-dir")?;
+        if checkpoint_baseline_path(dir).exists() {
+            let loaded = load_checkpoint_baseline(dir)?;
+            if loaded.chain_id != BASE_CHAIN_ID || loaded.baseline_block != from_block {
+                bail!(
+                    "Checkpoint baseline mismatch: expected chain {} block {}, found chain {} block {}",
+                    BASE_CHAIN_ID,
+                    from_block,
+                    loaded.chain_id,
+                    loaded.baseline_block
+                );
+            }
+            resumed_from_checkpoint = true;
+            loaded
+        } else {
+            let base_blk = retry_async(cli.max_retries, "get_baseline_block", || async {
+                provider
+                    .get_block_by_number(from_block.into(), false.into())
+                    .await?
+                    .with_context(|| format!("Baseline block {from_block} not found"))
+            })
+            .await?;
+            let (_, snapshots, reg_report) =
+                discover_and_validate_pools(&provider, from_block, cli.max_retries).await?;
+            let b = CheckpointBaseline {
+                chain_id: BASE_CHAIN_ID,
+                baseline_block: from_block,
+                baseline_block_hash: base_blk.header.hash,
+                requested_to_block: to_block,
+                initial_pools: snapshots,
+                registry_report: reg_report,
+            };
+            save_checkpoint_baseline(dir, &b)?;
+            b
+        }
+    } else {
+        let base_blk = retry_async(cli.max_retries, "get_baseline_block", || async {
+            provider
+                .get_block_by_number(from_block.into(), false.into())
+                .await?
+                .with_context(|| format!("Baseline block {from_block} not found"))
+        })
+        .await?;
+        let (_, snapshots, reg_report) =
+            discover_and_validate_pools(&provider, from_block, cli.max_retries).await?;
+        let b = CheckpointBaseline {
+            chain_id: BASE_CHAIN_ID,
+            baseline_block: from_block,
+            baseline_block_hash: base_blk.header.hash,
+            requested_to_block: to_block,
+            initial_pools: snapshots,
+            registry_report: reg_report,
+        };
+        if let Some(dir) = &cli.checkpoint_dir {
+            save_checkpoint_baseline(dir, &b)?;
+        }
+        b
+    };
+
+    if baseline.registry_report.validated_pools.is_empty() {
+        bail!("No validated WETH/USDC pools discovered at baseline block {from_block}");
+    }
+
+    let weth = Address::from_str(WETH_BASE)?;
+    let usdc = Address::from_str(USDC_BASE)?;
+    let route_loans =
+        build_directional_routes(&baseline.registry_report.validated_pools, weth, usdc);
+    let routes: Vec<ReplayRouteSpec> = route_loans.iter().map(|(r, _)| r.clone()).collect();
 
     info!(
         rpc = %redact_url_credentials(&cli.rpc_url),
         from_block,
         to_block,
+        validated_pools = baseline.registry_report.validated_pools.len(),
+        excluded_pools = baseline.registry_report.excluded_pools.len(),
         routes = routes.len(),
-        loan_sizes = loan_sizes_wei.len(),
-        "Starting read-only Phase 0.8.0 multi-route multi-size arbitrage research"
+        resumed_from_checkpoint,
+        "Starting read-only Phase 0.8.0.1 multi-route multi-direction research"
     );
 
-    let base_blk = provider
-        .get_block_by_number(from_block.into(), false.into())
-        .await?
-        .with_context(|| format!("Baseline block {from_block} not found"))?;
-    let base_bid = BlockId::number(from_block);
-
-    let v2_addr = Address::from_str(UNI_V2_POOL_WETH_USDC)?;
-    let v3_addr = Address::from_str(UNI_V3_POOL_WETH_USDC)?;
-    let aero_addr = Address::from_str(AERO_CL_POOL_WETH_USDC)?;
-
-    let v2_c = IUniswapV2PairState::new(v2_addr, &provider);
-    let v2_id = PoolId::new(
-        BASE_CHAIN_ID,
-        v2_addr,
-        PoolProtocol::UniswapV2,
-        v2_c.token0().block(base_bid).call().await?._0,
-        v2_c.token1().block(base_bid).call().await?._0,
-        Some(30),
-        None,
-        None,
-        None,
-    )?;
-
-    let v3_c = IUniswapV3PoolState::new(v3_addr, &provider);
-    let v3_id = PoolId::new(
-        BASE_CHAIN_ID,
-        v3_addr,
-        PoolProtocol::UniswapV3,
-        v3_c.token0().block(base_bid).call().await?._0,
-        v3_c.token1().block(base_bid).call().await?._0,
-        None,
-        Some(v3_c.fee().block(base_bid).call().await?._0.to::<u32>()),
-        None,
-        Some(v3_c.tickSpacing().block(base_bid).call().await?._0.as_i32()),
-    )?;
-
-    let aero_c = IAerodromeCLPoolState::new(aero_addr, &provider);
-    let aero_id = PoolId::new(
-        BASE_CHAIN_ID,
-        aero_addr,
-        PoolProtocol::AerodromeCL,
-        aero_c.token0().block(base_bid).call().await?._0,
-        aero_c.token1().block(base_bid).call().await?._0,
-        None,
-        None,
-        None,
-        Some(
-            aero_c
-                .tickSpacing()
-                .block(base_bid)
-                .call()
-                .await?
-                ._0
-                .as_i32(),
-        ),
-    )?;
-
-    let initial_pools = vec![
-        InitialPoolSnapshot {
-            id: v2_id.clone(),
-            state: fetch_pool_state_at_block(&provider, &v2_id, base_bid).await?,
-        },
-        InitialPoolSnapshot {
-            id: v3_id.clone(),
-            state: fetch_pool_state_at_block(&provider, &v3_id, base_bid).await?,
-        },
-        InitialPoolSnapshot {
-            id: aero_id.clone(),
-            state: fetch_pool_state_at_block(&provider, &aero_id, base_bid).await?,
-        },
-    ];
-
     let mut local_store = PoolStateStore::new(BASE_CHAIN_ID);
-    for init in &initial_pools {
+    for init in &baseline.initial_pools {
         local_store.initialize_pool(
             init.id.clone(),
             init.state.clone(),
             from_block,
-            base_blk.header.hash,
+            baseline.baseline_block_hash,
         )?;
     }
 
     let mut proto_map = HashMap::new();
-    proto_map.insert(v2_addr, PoolProtocol::UniswapV2);
-    proto_map.insert(v3_addr, PoolProtocol::UniswapV3);
-    proto_map.insert(aero_addr, PoolProtocol::AerodromeCL);
-    let addrs = vec![v2_addr, v3_addr, aero_addr];
+    let mut addrs = Vec::new();
+    for entry in &baseline.registry_report.validated_pools {
+        proto_map.insert(entry.pool_id.address, entry.leg.protocol);
+        addrs.push(entry.pool_id.address);
+    }
+
+    let mut existing_blocks = if let Some(dir) = &cli.checkpoint_dir {
+        if resumed_from_checkpoint {
+            load_checkpoint_blocks(dir, from_block, to_block)?
+        } else {
+            BTreeMap::new()
+        }
+    } else {
+        BTreeMap::new()
+    };
+
     let oracle_addr = Address::from_str(BASE_GAS_PRICE_ORACLE_ADDRESS)?;
     let oracle = IGasPriceOracleCost::new(oracle_addr, &provider);
     let sample_calldata = Bytes::from(vec![0xaa_u8; 452]);
+    let mut missing_blocks: BTreeMap<u64, String> = BTreeMap::new();
+    let mut blocks: Vec<RecordedBlockData> = Vec::new();
 
-    let mut blocks = Vec::new();
     for b in (from_block + 1)..=to_block {
+        if let Some(cached_blk) = existing_blocks.remove(&b) {
+            local_store.apply_block_logs(
+                cached_blk.block_number,
+                cached_blk.block_hash,
+                cached_blk.parent_hash,
+                cached_blk.events.clone(),
+            )?;
+            blocks.push(cached_blk);
+            continue;
+        }
+
         if cli.pace_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(cli.pace_ms)).await;
         }
-        let blk = provider
-            .get_block_by_number(b.into(), false.into())
-            .await?
-            .with_context(|| format!("Block {b} not found"))?;
+
+        let blk = match retry_async(cli.max_retries, "get_block_by_number", || async {
+            provider
+                .get_block_by_number(b.into(), false.into())
+                .await?
+                .with_context(|| format!("Block {b} not found"))
+        })
+        .await
+        {
+            Ok(blk) => blk,
+            Err(e) => {
+                missing_blocks.insert(b, format!("Block header fetch failed: {e}"));
+                continue;
+            }
+        };
         let bid = BlockId::number(b);
 
-        let filter = Filter::new()
-            .address(addrs.clone())
-            .from_block(b)
-            .to_block(b);
-        let raw_logs = provider.get_logs(&filter).await?;
+        let mut raw_logs = Vec::new();
+        let mut logs_err: Option<anyhow::Error> = None;
+        for addr_chunk in addrs.chunks(10) {
+            let filter = Filter::new()
+                .address(addr_chunk.to_vec())
+                .from_block(b)
+                .to_block(b);
+            match retry_async(cli.max_retries, "get_logs", || async {
+                Ok(provider.get_logs(&filter).await?)
+            })
+            .await
+            {
+                Ok(mut chunk_logs) => raw_logs.append(&mut chunk_logs),
+                Err(e) => {
+                    logs_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = logs_err {
+            missing_blocks.insert(b, format!("get_logs failed: {e}"));
+            continue;
+        }
+        raw_logs.sort_by_key(|l| (l.transaction_index.unwrap_or(0), l.log_index.unwrap_or(0)));
+
         let mut events: Vec<PoolLogEvent> = Vec::new();
         for log in &raw_logs {
             if let Some(&proto) = proto_map.get(&log.address()) {
@@ -386,108 +1136,175 @@ async fn main() -> Result<()> {
         }
         local_store.apply_block_logs(b, blk.header.hash, blk.header.parent_hash, events.clone())?;
 
-        let l1_est = u128::try_from(
-            oracle
-                .getL1Fee(sample_calldata.clone())
-                .block(bid)
-                .call()
-                .await?
-                ._0,
-        )?;
-        let financing = resolve_balancer_financing(&provider, b, blk.header.hash).await;
+        let l1_est = retry_async(cli.max_retries, "GasPriceOracle.getL1Fee", || async {
+            Ok(u128::try_from(
+                oracle
+                    .getL1Fee(sample_calldata.clone())
+                    .block(bid)
+                    .call()
+                    .await?
+                    ._0,
+            )?)
+        })
+        .await
+        .ok();
+        let l1_src = l1_est.map(|_| CostSource::EstimatedGasPriceOracleCalldataOnly);
+        let financing =
+            resolve_balancer_financing(&provider, b, blk.header.hash, cli.max_retries).await;
 
         let mut recorded_quotes = Vec::new();
-        let mut seen_quote_keys = std::collections::HashSet::new();
-        for route in &routes {
-            for &loan_wei in &loan_sizes_wei {
+        let mut quote_cache: HashMap<(Address, Address, u128), u128> = HashMap::new();
+        for (route, loans) in &route_loans {
+            for &loan_wei in loans {
                 let l1_out = if route.leg1.protocol == PoolProtocol::UniswapV2 {
-                    let rec = local_store
-                        .usable_pool_state(&route.leg1.pool, b)
-                        .map_err(|r| anyhow::anyhow!("V2 unavailable at {b}: {r:?}"))?;
-                    quote_v2_constant_product_out(
-                        &rec.id,
-                        rec.state.as_ref().unwrap(),
-                        route.borrow_token,
-                        route.intermediate_token,
-                        loan_wei,
-                    )?
-                } else {
-                    let out = quote_leg_at_block(
-                        &provider,
-                        &route.leg1,
-                        route.borrow_token,
-                        route.intermediate_token,
-                        loan_wei,
-                        bid,
-                    )
-                    .await?;
-                    if seen_quote_keys.insert((route.leg1.pool, route.borrow_token, loan_wei)) {
-                        recorded_quotes.push(RecordedPairQuote {
-                            chain_id: BASE_CHAIN_ID,
-                            block_number: b,
-                            block_hash: blk.header.hash,
-                            pool: route.leg1.pool,
-                            protocol: route.leg1.protocol,
-                            token_in: route.borrow_token,
-                            token_out: route.intermediate_token,
-                            amount_in_wei: loan_wei,
-                            amount_out_wei: out,
-                            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-                        });
+                    match local_store.usable_pool_state(&route.leg1.pool, b) {
+                        Ok(rec) => quote_v2_constant_product_out(
+                            &rec.id,
+                            rec.state.as_ref().unwrap(),
+                            route.borrow_token,
+                            route.intermediate_token,
+                            loan_wei,
+                        )
+                        .unwrap_or(0),
+                        Err(_) => 0,
                     }
-                    out
+                } else if let Some(&cached) =
+                    quote_cache.get(&(route.leg1.pool, route.borrow_token, loan_wei))
+                {
+                    cached
+                } else {
+                    match retry_async(cli.max_retries, "quote_leg1", || {
+                        quote_leg_at_block(
+                            &provider,
+                            &route.leg1,
+                            route.borrow_token,
+                            route.intermediate_token,
+                            loan_wei,
+                            bid,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(out) => {
+                            quote_cache
+                                .insert((route.leg1.pool, route.borrow_token, loan_wei), out);
+                            recorded_quotes.push(RecordedPairQuote {
+                                chain_id: BASE_CHAIN_ID,
+                                block_number: b,
+                                block_hash: blk.header.hash,
+                                pool: route.leg1.pool,
+                                protocol: route.leg1.protocol,
+                                token_in: route.borrow_token,
+                                token_out: route.intermediate_token,
+                                amount_in_wei: loan_wei,
+                                amount_out_wei: out,
+                                source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+                            });
+                            out
+                        }
+                        Err(e) => {
+                            warn!(block = b, route = %route.symbol, error = %e, "Leg 1 quote failed");
+                            0
+                        }
+                    }
                 };
 
-                if route.leg2.protocol != PoolProtocol::UniswapV2
-                    && seen_quote_keys.insert((route.leg2.pool, route.intermediate_token, l1_out))
-                {
-                    let l2_out = quote_leg_at_block(
-                        &provider,
-                        &route.leg2,
+                if l1_out > 0
+                    && route.leg2.protocol != PoolProtocol::UniswapV2
+                    && !quote_cache.contains_key(&(
+                        route.leg2.pool,
                         route.intermediate_token,
-                        route.borrow_token,
                         l1_out,
-                        bid,
-                    )
-                    .await?;
-                    recorded_quotes.push(RecordedPairQuote {
-                        chain_id: BASE_CHAIN_ID,
-                        block_number: b,
-                        block_hash: blk.header.hash,
-                        pool: route.leg2.pool,
-                        protocol: route.leg2.protocol,
-                        token_in: route.intermediate_token,
-                        token_out: route.borrow_token,
-                        amount_in_wei: l1_out,
-                        amount_out_wei: l2_out,
-                        source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-                    });
+                    ))
+                {
+                    match retry_async(cli.max_retries, "quote_leg2", || {
+                        quote_leg_at_block(
+                            &provider,
+                            &route.leg2,
+                            route.intermediate_token,
+                            route.borrow_token,
+                            l1_out,
+                            bid,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(l2_out) => {
+                            quote_cache.insert(
+                                (route.leg2.pool, route.intermediate_token, l1_out),
+                                l2_out,
+                            );
+                            recorded_quotes.push(RecordedPairQuote {
+                                chain_id: BASE_CHAIN_ID,
+                                block_number: b,
+                                block_hash: blk.header.hash,
+                                pool: route.leg2.pool,
+                                protocol: route.leg2.protocol,
+                                token_in: route.intermediate_token,
+                                token_out: route.borrow_token,
+                                amount_in_wei: l1_out,
+                                amount_out_wei: l2_out,
+                                source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+                            });
+                        }
+                        Err(e) => {
+                            warn!(block = b, route = %route.symbol, error = %e, "Leg 2 quote failed");
+                        }
+                    }
                 }
             }
         }
 
-        blocks.push(RecordedBlockData {
+        let rec_blk = RecordedBlockData {
             block_number: b,
             block_hash: blk.header.hash,
             parent_hash: blk.header.parent_hash,
             base_fee_per_gas_wei: blk.header.base_fee_per_gas.map(|x| x as u128),
-            estimated_l1_fee_wei: Some(l1_est),
-            estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+            estimated_l1_fee_wei: l1_est,
+            estimated_l1_fee_source: l1_src,
             financing,
             events,
             recorded_quotes,
-        });
+        };
+        if let Some(dir) = &cli.checkpoint_dir {
+            save_checkpoint_block(dir, &rec_blk)?;
+            if (b - from_block) % cli.chunk_size == 0 {
+                info!(
+                    block = b,
+                    collected = blocks.len() + 1,
+                    expected = (to_block - from_block),
+                    "Chunk checkpoint persisted"
+                );
+            }
+        }
+        blocks.push(rec_blk);
     }
+
+    let expected_execution_blocks = to_block.saturating_sub(from_block) as usize;
+    let collection_completeness = CollectionCompletenessReport {
+        requested_from_block: from_block,
+        requested_to_block: to_block,
+        expected_execution_blocks,
+        collected_execution_blocks: blocks.len(),
+        missing_blocks,
+        resumed_from_checkpoint,
+        dataset_complete: blocks.len() == expected_execution_blocks
+            && baseline.registry_report.registry_discovery_complete,
+    };
 
     let dataset = HistoricalReplayDataset {
         chain_id: BASE_CHAIN_ID,
         baseline_block: from_block,
-        baseline_block_hash: base_blk.header.hash,
-        initial_pools,
+        baseline_block_hash: baseline.baseline_block_hash,
+        initial_pools: baseline.initial_pools.clone(),
         blocks,
     };
+    let dataset_hash = compute_dataset_hash(&dataset)?;
 
     if let Some(ds_path) = &cli.dataset_out {
+        if let Some(parent) = ds_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         std::fs::write(ds_path, serde_json::to_string_pretty(&dataset)?)?;
     }
 
@@ -505,19 +1322,30 @@ async fn main() -> Result<()> {
                 .to_string(),
     };
 
-    let report = replay_historical_dataset(
+    let report = replay_historical_dataset_with_route_loans(
         &dataset,
-        &routes,
-        &loan_sizes_wei,
+        &route_loans,
         &policy,
         &cost_assumptions,
     )?;
-    let summary = summarize_replay_report(&dataset, &routes, &report)?;
-    let summary_json = serde_json::to_string_pretty(&summary)?;
+    let summary =
+        summarize_replay_report_with_window(&dataset, &routes, &report, cli.window_blocks)?;
+
+    let artifact = ResearchArtifact {
+        dataset_hash,
+        replay_manifest_hash: summary.replay_manifest_hash,
+        collection_completeness,
+        route_registry: baseline.registry_report,
+        summary,
+    };
+    let artifact_json = serde_json::to_string_pretty(&artifact)?;
     if let Some(s_path) = &cli.summary_out {
-        std::fs::write(s_path, &summary_json)?;
+        if let Some(parent) = s_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(s_path, &artifact_json)?;
     }
-    println!("{summary_json}");
+    println!("{artifact_json}");
 
     Ok(())
 }
@@ -527,12 +1355,178 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_cli_args_and_research_routes() {
-        let cli =
-            parse_cli_args(["phase_0_8_research", "--blocks", "15", "--pace-ms", "200"]).unwrap();
-        assert_eq!(cli.blocks, 15);
-        assert_eq!(cli.pace_ms, 200);
-        let routes = research_routes().unwrap();
-        assert_eq!(routes.len(), 6);
+    fn test_parse_cli_args_range_and_resume() {
+        let cli = parse_cli_args([
+            "phase_0_8_research",
+            "--from-block",
+            "1000",
+            "--to-block",
+            "1050",
+            "--pace-ms",
+            "100",
+            "--chunk-size",
+            "10",
+            "--window-blocks",
+            "25",
+            "--checkpoint-dir",
+            "./cp",
+            "--resume",
+        ])
+        .unwrap();
+        assert_eq!(cli.from_block, Some(1000));
+        assert_eq!(cli.to_block, Some(1050));
+        assert_eq!(cli.chunk_size, 10);
+        assert_eq!(cli.window_blocks, 25);
+        assert!(cli.resume);
+        assert!(parse_cli_args([
+            "phase_0_8_research",
+            "--from-block",
+            "1050",
+            "--to-block",
+            "1000"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn test_directional_routes_and_pool_validation() {
+        let weth = Address::from_str(WETH_BASE).unwrap();
+        let usdc = Address::from_str(USDC_BASE).unwrap();
+
+        let p1 = DiscoveredPoolEntry {
+            label: "UniV2".to_string(),
+            pool_id: PoolId::new(
+                BASE_CHAIN_ID,
+                Address::repeat_byte(0x11),
+                PoolProtocol::UniswapV2,
+                weth,
+                usdc,
+                Some(30),
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+            leg: VerifiedSwapLeg {
+                pool: Address::repeat_byte(0x11),
+                protocol: PoolProtocol::UniswapV2,
+                router_or_quoter: Address::repeat_byte(0x21),
+                factory: Address::repeat_byte(0x31),
+                fee_or_tick_spacing: 0,
+                stable: false,
+            },
+        };
+        let p2 = DiscoveredPoolEntry {
+            label: "UniV3(500)".to_string(),
+            pool_id: PoolId::new(
+                BASE_CHAIN_ID,
+                Address::repeat_byte(0x12),
+                PoolProtocol::UniswapV3,
+                weth,
+                usdc,
+                None,
+                Some(500),
+                None,
+                Some(10),
+            )
+            .unwrap(),
+            leg: VerifiedSwapLeg {
+                pool: Address::repeat_byte(0x12),
+                protocol: PoolProtocol::UniswapV3,
+                router_or_quoter: Address::repeat_byte(0x22),
+                factory: Address::repeat_byte(0x32),
+                fee_or_tick_spacing: 500,
+                stable: false,
+            },
+        };
+
+        let routes = build_directional_routes(&[p1.clone(), p2], weth, usdc);
+        assert_eq!(routes.len(), 4);
+        assert_eq!(
+            routes
+                .iter()
+                .filter(|(r, _)| r.borrow_token == weth)
+                .count(),
+            2
+        );
+        assert_eq!(
+            routes
+                .iter()
+                .filter(|(r, _)| r.borrow_token == usdc)
+                .count(),
+            2
+        );
+
+        let dust_v2 = ProtocolPoolState::UniswapV2 {
+            reserve0: 1_000,
+            reserve1: 1_000,
+            block_timestamp_last: 1,
+        };
+        assert!(validate_pool_state_for_research(&p1.pool_id, &dust_v2, weth, usdc).is_err());
+
+        let healthy_v2 = ProtocolPoolState::UniswapV2 {
+            reserve0: 1_000_000_000_000_000_000,
+            reserve1: 3_000_000_000,
+            block_timestamp_last: 1,
+        };
+        assert!(validate_pool_state_for_research(&p1.pool_id, &healthy_v2, weth, usdc).is_ok());
+    }
+
+    #[test]
+    fn test_checkpoint_save_and_resume_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("cryp_phase_0_8_0_1_cp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let baseline = CheckpointBaseline {
+            chain_id: BASE_CHAIN_ID,
+            baseline_block: 100,
+            baseline_block_hash: B256::repeat_byte(0xaa),
+            requested_to_block: 103,
+            initial_pools: vec![],
+            registry_report: RouteRegistryReport {
+                chain_id: BASE_CHAIN_ID,
+                baseline_block: 100,
+                registry_discovery_complete: true,
+                attempted_factory_lookups: 12,
+                failed_factory_lookups: 0,
+                validated_pools: vec![],
+                excluded_pools: vec![],
+                total_routes: 0,
+                weth_borrowed_routes: 0,
+                usdc_borrowed_routes: 0,
+            },
+        };
+        save_checkpoint_baseline(&dir, &baseline).unwrap();
+
+        let blk_101 = RecordedBlockData {
+            block_number: 101,
+            block_hash: B256::repeat_byte(0x01),
+            parent_hash: B256::repeat_byte(0xaa),
+            base_fee_per_gas_wei: Some(1_000_000),
+            estimated_l1_fee_wei: Some(500_000),
+            estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+            financing: BlockFinancingEvidence {
+                lender: "BalancerV2".to_string(),
+                block_number: 101,
+                block_hash: B256::repeat_byte(0x01),
+                source_contract: Address::ZERO,
+                fee_evidence: FinancingFeeEvidence::VerifiedOnChain {
+                    fee_bps: 0,
+                    source: "test".to_string(),
+                },
+            },
+            events: vec![],
+            recorded_quotes: vec![],
+        };
+        save_checkpoint_block(&dir, &blk_101).unwrap();
+
+        let loaded_base = load_checkpoint_baseline(&dir).unwrap();
+        assert_eq!(loaded_base, baseline);
+        let loaded_blocks = load_checkpoint_blocks(&dir, 100, 103).unwrap();
+        assert_eq!(loaded_blocks.len(), 1);
+        assert_eq!(loaded_blocks.get(&101), Some(&blk_101));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
