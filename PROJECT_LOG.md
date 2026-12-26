@@ -1309,3 +1309,13 @@
   - `cargo build --release --workspace --locked --offline`: exited `0` (zero warnings).
   - GitHub Actions CI run `51970831759` on commit `e5414a0cb81394b4277b8f54025f7df5df55efa7`: both `Rust Test Suite` (ID `160685119397`) and `Foundry Test Suite` (ID `160685119757`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 111: Phase 0.8.0.2.1 — Extended Historical Base Mainnet Collection Design (`docs/PHASE_0_8_0_2_1_COLLECTION_DESIGN.md`)
+- **Objective:** Produce an auditable design and implementation plan for a 30-day contiguous Base Mainnet historical collection without repeating the `task-4433` sequential RPC bottleneck (~17 min/block).
+- **Verified Findings:**
+  - **Codebase Gap:** `quote_v2_constant_product_out()` in `crates/shared/src/historical_replay.rs` only supports `UniswapV2`; `AerodromeV2`, `UniswapV3`, and `AerodromeCL` currently lack local swap prefilter math in `crates/shared/`, and `quote_leg_at_block()` in `crates/shared/src/opportunity_verifier.rs` issues 3 `eth_call`s per quote (`factory()`, `getPool()`, and `quoteExactInputSingle()`).
+  - **PublicNode Capability Probe (`https://base-rpc.publicnode.com`):** Verified 2-call JSON-RPC batching (`[eth_chainId, eth_blockNumber]` returned 2 responses) and 30-day historical depth at `head - 1_296_000` (`74256061`: `eth_getBlockByNumber` and historical `eth_call` succeeded).
+- **Deliverable:** Created `docs/PHASE_0_8_0_2_1_COLLECTION_DESIGN.md` covering dynamic 30-day range resolution, Stage A/B separation (contiguous market-state vs prefiltered exact-block RPC quote verification), JSON-RPC batching + bounded concurrency (`4–8`) + backpressure, request-volume estimates (~1.3M headers, ~1.3k–2.6k `getLogs`, `K` candidate-block quotes), checkpoint/manifest specs, failure-mode recovery, and a staged 0.8.0.2.2 plan.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, no extended collection started.
