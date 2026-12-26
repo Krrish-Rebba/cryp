@@ -1274,3 +1274,22 @@
   - `cargo build --release --workspace --locked --offline`: exited `0`.
   - GitHub Actions CI run `51967876033` on commit `46ee2c37b6575817a1e322803cd4f9b69a609888`: both `Rust Test Suite` (ID `160675752713`) and `Foundry Test Suite` (ID `160675753169`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 109: Phase 0.8.0.1.3.1 — Ambiguous `-32000` Provider-Error Classification Fix (`fa235f3`)
+- **Objective:** Eliminate the edge case where a provider-specific JSON-RPC error (`code: -32000`) with `"execution reverted"` in its message was classified as `EvmExecutionRevert` instead of `Unknown`.
+- **Changes Implemented:**
+  - `bot/src/bin/phase_0_8_research.rs`:
+    - Updated `classify_rpc_error_payload()` so `EvmExecutionRevert` is assigned only for standard JSON-RPC `code == 3`; ambiguous provider-specific codes (including `-32000`) remain `RpcErrorClass::Unknown` even when `message` contains `"execution reverted"`, preserving `json_rpc_code` and `message` in `RpcErrorDetails`.
+    - Updated the fallback string classifier in `classify_rpc_error_details()` so wrapped errors mentioning a `-320xx` provider code are never reclassified as `EvmExecutionRevert`.
+    - Marked `classify_rpc_error` `#[cfg(test)]` (removing the dead-code compiler warning).
+    - Added regression tests in `test_retry_classification_deterministic_vs_transient`:
+      - Exact `code: -32000` + `"execution reverted"` -> `RpcErrorClass::Unknown` (`json_rpc_code: Some(-32000)`), and follows the bounded retry path (`2` attempts).
+      - Positive control `code: 3` + `"execution reverted"` -> `RpcErrorClass::EvmExecutionRevert`, NOT retried (`1` attempt).
+- **Verification:**
+  - `cargo fmt --all -- --check`: passed (`0` exit code).
+  - `cargo test --workspace --locked --offline`: `158` tests passed, `0` failed.
+  - `cargo build --release --workspace --locked --offline`: exited `0` (zero warnings).
+  - GitHub Actions CI run `51969278846` on commit `fa235f3565d505f65f401d7b6bf4d2bd7a22e870`: both `Rust Test Suite` (ID `160680204434`) and `Foundry Test Suite` (ID `160680204792`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
