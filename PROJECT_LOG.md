@@ -1235,3 +1235,23 @@
   - `cargo build --release --workspace --locked --offline`: exited `0`.
   - GitHub Actions CI run `51964228675` on commit `2e73541a98ae0f6f87fb7122b15b303517708196`: both `Rust Test Suite` (ID `160664178263`) and `Foundry Test Suite` (ID `160664178545`) passed (`conclusion: success`).
 - **Safety State & Limitations:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting. Longer historical dataset collection across the expanded universe remains the next step before any strategy conclusions.
+
+---
+
+## Step 107: Phase 0.8.0.1.2 — Reference Price, Coverage Semantics, & Checkpoint Identity Hardening (`e206cbf`)
+- **Objective:** Close the four remaining research-integrity qualifications from the review of `2e73541` before running a longer Base Mainnet historical collection.
+- **Changes Implemented:**
+  - `crates/shared/src/historical_replay.rs`:
+    - **Multi-Pool USDC/ETH Reference Pricing (`select_execution_block_usdc_eth_reference_price`):** Now requires `&PoolStateStore` validation (`usable_pool_state`, matching `PoolId.protocol` and `(WETH, USDC)` tokens), at least `2` independently validated pools (`MIN_REFERENCE_PRICE_POOLS = 2`), intra-pool price impact `<= 200 bps` across `[0.001..=0.10 WETH]`, and cross-pool dispersion `<= 500 bps`. Records `independent_pool_count`, `min_pool_rate_raw`, `max_pool_rate_raw`, and `dispersion_bps` in `ReferencePriceEvidence`, failing closed as `IncompleteCostEvidence` (`USDC_ETH_REFERENCE_PRICE_INSUFFICIENT_POOLS`, `USDC_ETH_REFERENCE_PRICE_INCONSISTENT`, or `USDC_COST_CONVERSION_OVERFLOW`) without reserve-ratio fallback.
+    - **Tests:** Expanded `test_usdc_reference_price_order_independence_invalid_and_rounding` to cover 1-pool rejection, 2-pool evidence, 3-pool median selection, quote-order invariance, 499 vs 501 bps divergence boundaries, invalid pool identity/provenance, and integer ceiling rounding/overflow; updated `test_usdc_borrow_direction_and_per_window_breakdown` with 2 validated reference pools.
+  - `bot/src/bin/phase_0_8_research.rs`:
+    - **Split Quote-Coverage Semantics:** Split `QuoteCoverageBucket` and `QuoteCoverageReport` into `successful_exact_block_rpc_quotes`, `successful_local_state_quotes` (Uniswap V2), `failed_quotes`, `missing_quotes`, `quote_coverage_rate`, and `rpc_only_coverage_rate`.
+    - **Structured RPC Error Classification (`classify_rpc_error`):** Inspects `alloy::contract::Error`, `alloy::transports::RpcError<TransportErrorKind>`, `serde_json::Error`, and `std::io::Error` downcasts into `EvmExecutionRevert`, `RateLimited`, `ServerFailure`, `NetworkTimeoutOrConnection`, `MalformedResponse`, and `Unknown` (retrying unknown errors with explicit `error_class = Unknown` and never retrying `EvmExecutionRevert`).
+    - **Full Checkpoint Configuration Fingerprint (`CollectionConfigSnapshot`):** Added `route_generation_version`, `chain_id`, token/vault/factory/router/quoter addresses, fee tiers, tick spacings, stable flags, loan schedules, reserve thresholds, and `config_fingerprint` (`keccak256`), rejecting incompatible checkpoint resumes.
+    - **Tests:** Updated `test_checkpoint_save_and_resume_roundtrip`, `test_retry_classification_deterministic_vs_transient`, and `test_quote_coverage_report_accounting`.
+- **Verification:**
+  - `cargo fmt --all -- --check`: passed (`0` exit code).
+  - `cargo test --workspace --locked --offline`: `157` tests passed, `0` failed.
+  - `cargo build --release --workspace --locked --offline`: exited `0`.
+  - GitHub Actions CI run `51965729145` on commit `e206cbf7da485c341407c7012b1f606a2eac9d99`: both `Rust Test Suite` (ID `160668925090`) and `Foundry Test Suite` (ID `160668925407`) passed (`conclusion: success`).
+- **Safety State & Scope Note:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting. No larger dataset was collected in this targeted hardening phase; completeness applies within the declared WETH/USDC Base collection universe.
