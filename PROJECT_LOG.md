@@ -1293,3 +1293,19 @@
   - `cargo build --release --workspace --locked --offline`: exited `0` (zero warnings).
   - GitHub Actions CI run `51969278846` on commit `fa235f3565d505f65f401d7b6bf4d2bd7a22e870`: both `Rust Test Suite` (ID `160680204434`) and `Foundry Test Suite` (ID `160680204792`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 110: Phase 0.8.0.1.3.1 Final Closure — Typed Code `3` Only for `EvmExecutionRevert` (`e5414a0`)
+- **Objective:** Enforce strict evidence-based RPC error classification so only a typed JSON-RPC error with `code == 3` produces `EvmExecutionRevert`, while untyped string errors remain `Unknown`.
+- **Changes Implemented:**
+  - `bot/src/bin/phase_0_8_research.rs`:
+    - Removed the fallback string-matching path in `classify_rpc_error_details()` so errors without a typed JSON-RPC / transport / IO cause always classify as `RpcErrorClass::Unknown` (even if the string contains `"execution reverted"` or `"getAmountsOut failed"`).
+    - **Typed deterministic reverts vs unclassified string errors:** Only a typed JSON-RPC `ErrorResp` (or JSON HTTP error body) with `code == 3` classifies as `EvmExecutionRevert` and skips retries; untyped string errors and ambiguous provider codes (`-32000`) remain `Unknown` and follow the bounded retry path.
+    - Updated `test_retry_classification_deterministic_vs_transient`: retained the `code == 3` no-retry positive control (`1` attempt) and added tests proving untyped `"execution reverted"` and `"AerodromeV2 getAmountsOut failed"` classify as `Unknown` and follow bounded retries (`2` attempts).
+- **Verification:**
+  - `cargo fmt --all -- --check`: passed (`0` exit code).
+  - `cargo test --workspace --locked --offline`: `158` tests passed, `0` failed.
+  - `cargo build --release --workspace --locked --offline`: exited `0` (zero warnings).
+  - GitHub Actions CI run `51970831759` on commit `e5414a0cb81394b4277b8f54025f7df5df55efa7`: both `Rust Test Suite` (ID `160685119397`) and `Foundry Test Suite` (ID `160685119757`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
