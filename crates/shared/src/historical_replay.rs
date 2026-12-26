@@ -190,6 +190,10 @@ pub struct ReferencePriceEvidence {
     pub sample_amount_in_wei: u128,
     pub sample_amount_out_units: u128,
     pub derived_usdc_per_eth_raw: u128,
+    pub independent_pool_count: usize,
+    pub min_pool_rate_raw: u128,
+    pub max_pool_rate_raw: u128,
+    pub dispersion_bps: u64,
     pub provenance: QuoteProvenanceSource,
     pub method: String,
 }
@@ -1144,19 +1148,22 @@ fn classify_verdict(verdict: &VerificationVerdict) -> EvaluationClassification {
 const REF_WETH_MIN_IN_WEI: u128 = 1_000_000_000_000_000; // 0.001 WETH
 const REF_WETH_MAX_IN_WEI: u128 = 100_000_000_000_000_000; // 0.10 WETH
 const REF_PRICE_MAX_DIVERGENCE_BPS: u128 = 500; // 5% max cross-pool spread
+const REF_PRICE_MAX_INTRA_POOL_IMPACT_BPS: u128 = 200; // 2% max intra-pool price impact
+const MIN_REFERENCE_PRICE_POOLS: usize = 2;
 
 /// Deterministically selects an execution-block USDC/ETH reference price from recorded
-/// `ExactBlockRpcQuoter` WETH->USDC quotes at `exec_blk`, independent of quote ordering.
-/// Rejects stale, synthetic, slippage-heavy (>0.10 WETH), or cross-pool inconsistent (>5%) prices.
+/// `ExactBlockRpcQuoter` WETH->USDC quotes across at least 2 independently validated pools
+/// in `store`, independent of quote ordering. Rejects single-pool evidence, invalid pool
+/// identity, non-quoter provenance, intra-pool price impact >2%, or cross-pool divergence >5%.
 pub fn select_execution_block_usdc_eth_reference_price(
-    chain_id: u64,
+    store: &PoolStateStore,
     exec_blk: &RecordedBlockData,
 ) -> std::result::Result<ReferencePriceEvidence, String> {
     let weth = "0x4200000000000000000000000000000000000006";
     let usdc = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+    let chain_id = store.chain_id();
 
-    // Pick each pool's smallest valid reference quote (least slippage), keyed by pool address.
-    let mut best_per_pool: BTreeMap<Address, (&RecordedPairQuote, u128)> = BTreeMap::new();
+    let mut quotes_per_pool: BTreeMap<Address, Vec<(&RecordedPairQuote, u128)>> = BTreeMap::new();
     for q in &exec_blk.recorded_quotes {
         if q.chain_id != chain_id
             || q.block_number != exec_blk.block_number
@@ -1170,6 +1177,21 @@ pub fn select_execution_block_usdc_eth_reference_price(
         {
             continue;
         }
+        // Validate pool identity and usability against PoolStateStore at exec_blk.
+        let Ok(rec) = store.usable_pool_state(&q.pool, exec_blk.block_number) else {
+            continue;
+        };
+        if rec.id.protocol != q.protocol {
+            continue;
+        }
+        let t0 = format!("{:#x}", rec.id.token0);
+        let t1 = format!("{:#x}", rec.id.token1);
+        if !((t0.eq_ignore_ascii_case(weth) && t1.eq_ignore_ascii_case(usdc))
+            || (t0.eq_ignore_ascii_case(usdc) && t1.eq_ignore_ascii_case(weth)))
+        {
+            continue;
+        }
+
         let Some(scaled) =
             U256::from(q.amount_out_wei).checked_mul(U256::from(1_000_000_000_000_000_000_u128))
         else {
@@ -1181,21 +1203,35 @@ pub fn select_execution_block_usdc_eth_reference_price(
         if rate == 0 {
             continue;
         }
-        best_per_pool
-            .entry(q.pool)
-            .and_modify(|existing| {
-                if (q.amount_in_wei, rate) < (existing.0.amount_in_wei, existing.1) {
-                    *existing = (q, rate);
-                }
-            })
-            .or_insert((q, rate));
+        quotes_per_pool.entry(q.pool).or_default().push((q, rate));
     }
 
-    if best_per_pool.is_empty() {
-        return Err("USDC_ETH_REFERENCE_PRICE_UNAVAILABLE".to_string());
+    let mut candidates: Vec<(&RecordedPairQuote, u128)> = Vec::new();
+    for (_pool, mut pool_quotes) in quotes_per_pool {
+        pool_quotes.sort_by_key(|(q, rate)| (q.amount_in_wei, *rate));
+        let min_pool_rate = pool_quotes.iter().map(|(_, r)| *r).min().unwrap_or(0);
+        let max_pool_rate = pool_quotes.iter().map(|(_, r)| *r).max().unwrap_or(0);
+        if min_pool_rate == 0 {
+            continue;
+        }
+        let lhs = U256::from(max_pool_rate).checked_mul(U256::from(10_000_u128));
+        let rhs = U256::from(min_pool_rate).checked_mul(U256::from(
+            10_000_u128 + REF_PRICE_MAX_INTRA_POOL_IMPACT_BPS,
+        ));
+        if !matches!((lhs, rhs), (Some(l), Some(r)) if l <= r) {
+            continue;
+        }
+        candidates.push(pool_quotes[0]);
     }
 
-    let mut candidates: Vec<(&RecordedPairQuote, u128)> = best_per_pool.into_values().collect();
+    if candidates.len() < MIN_REFERENCE_PRICE_POOLS {
+        return Err(format!(
+            "USDC_ETH_REFERENCE_PRICE_INSUFFICIENT_POOLS(found={},required={})",
+            candidates.len(),
+            MIN_REFERENCE_PRICE_POOLS
+        ));
+    }
+
     candidates.sort_by_key(|(q, rate)| (*rate, q.pool));
 
     let min_rate = candidates[0].1;
@@ -1212,6 +1248,11 @@ pub fn select_execution_block_usdc_eth_reference_price(
         }
     }
 
+    let dispersion_bps = U256::from(max_rate.saturating_sub(min_rate))
+        .checked_mul(U256::from(10_000_u128))
+        .and_then(|num| u64::try_from(num / U256::from(min_rate)).ok())
+        .unwrap_or(u64::MAX);
+
     let (chosen_q, chosen_rate) = candidates[candidates.len() / 2];
     Ok(ReferencePriceEvidence {
         chain_id,
@@ -1224,10 +1265,15 @@ pub fn select_execution_block_usdc_eth_reference_price(
         sample_amount_in_wei: chosen_q.amount_in_wei,
         sample_amount_out_units: chosen_q.amount_out_wei,
         derived_usdc_per_eth_raw: chosen_rate,
+        independent_pool_count: candidates.len(),
+        min_pool_rate_raw: min_rate,
+        max_pool_rate_raw: max_rate,
+        dispersion_bps,
         provenance: chosen_q.source,
         method: format!(
-            "MedianExactBlockRpcQuoter(pools={},in_range=0.001..=0.10WETH)",
-            candidates.len()
+            "MedianExactBlockRpcQuoter(pools={},in_range=0.001..=0.10WETH,dispersion_bps={})",
+            candidates.len(),
+            dispersion_bps
         ),
     })
 }
@@ -1278,7 +1324,7 @@ fn scale_reconstructed_amount(
 }
 
 fn resolve_cost_for_borrow_token(
-    chain_id: u64,
+    store: &PoolStateStore,
     exec_blk: &RecordedBlockData,
     borrow_token: Address,
     eth_cost: &TransactionCostBreakdown,
@@ -1288,7 +1334,7 @@ fn resolve_cost_for_borrow_token(
     {
         return (eth_cost.clone(), None);
     }
-    let ref_ev = match select_execution_block_usdc_eth_reference_price(chain_id, exec_blk) {
+    let ref_ev = match select_execution_block_usdc_eth_reference_price(store, exec_blk) {
         Ok(ev) => ev,
         Err(reason) => {
             let mut missing_cost = eth_cost.clone();
@@ -1311,6 +1357,11 @@ fn resolve_cost_for_borrow_token(
     converted.total_with_estimates_wei = eth_cost
         .total_with_estimates_wei
         .and_then(|v| scale_eth_wei_to_usdc_raw_ceil(v, usdc_per_eth));
+    if eth_cost.total_with_estimates_wei.is_some() && converted.total_with_estimates_wei.is_none() {
+        converted.completeness = CostCompleteness::Incomplete {
+            missing: vec!["USDC_COST_CONVERSION_OVERFLOW".to_string()],
+        };
+    }
     (converted, Some(ref_ev))
 }
 
@@ -1587,7 +1638,7 @@ fn replay_historical_dataset_with_route_loans_inner(
 
                 let base_exec_cost = build_block_cost(dataset.chain_id, exec_blk, cost_assumptions);
                 let (exec_cost, usdc_eth_reference_price) = resolve_cost_for_borrow_token(
-                    dataset.chain_id,
+                    &store,
                     exec_blk,
                     route.borrow_token,
                     &base_exec_cost,
@@ -2780,18 +2831,32 @@ mod tests {
                     estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
                     financing: mk_fin(101, 0),
                     events: vec![],
-                    recorded_quotes: vec![RecordedPairQuote {
-                        chain_id: 8453,
-                        block_number: 101,
-                        block_hash: hash(101),
-                        pool: addr(0x99),
-                        protocol: PoolProtocol::UniswapV3,
-                        token_in: weth,
-                        token_out: usdc,
-                        amount_in_wei: 10_000_000_000_000_000,
-                        amount_out_wei: 30_000_000,
-                        source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-                    }],
+                    recorded_quotes: vec![
+                        RecordedPairQuote {
+                            chain_id: 8453,
+                            block_number: 101,
+                            block_hash: hash(101),
+                            pool: p1,
+                            protocol: PoolProtocol::UniswapV2,
+                            token_in: weth,
+                            token_out: usdc,
+                            amount_in_wei: 10_000_000_000_000_000,
+                            amount_out_wei: 30_000_000,
+                            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+                        },
+                        RecordedPairQuote {
+                            chain_id: 8453,
+                            block_number: 101,
+                            block_hash: hash(101),
+                            pool: p2,
+                            protocol: PoolProtocol::UniswapV2,
+                            token_in: weth,
+                            token_out: usdc,
+                            amount_in_wei: 10_000_000_000_000_000,
+                            amount_out_wei: 30_000_000,
+                            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+                        },
+                    ],
                 },
                 RecordedBlockData {
                     block_number: 102,
@@ -2802,18 +2867,32 @@ mod tests {
                     estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
                     financing: mk_fin(102, 0),
                     events: vec![],
-                    recorded_quotes: vec![RecordedPairQuote {
-                        chain_id: 8453,
-                        block_number: 102,
-                        block_hash: hash(102),
-                        pool: addr(0x99),
-                        protocol: PoolProtocol::UniswapV3,
-                        token_in: weth,
-                        token_out: usdc,
-                        amount_in_wei: 10_000_000_000_000_000,
-                        amount_out_wei: 30_000_000,
-                        source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-                    }],
+                    recorded_quotes: vec![
+                        RecordedPairQuote {
+                            chain_id: 8453,
+                            block_number: 102,
+                            block_hash: hash(102),
+                            pool: p1,
+                            protocol: PoolProtocol::UniswapV2,
+                            token_in: weth,
+                            token_out: usdc,
+                            amount_in_wei: 10_000_000_000_000_000,
+                            amount_out_wei: 30_000_000,
+                            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+                        },
+                        RecordedPairQuote {
+                            chain_id: 8453,
+                            block_number: 102,
+                            block_hash: hash(102),
+                            pool: p2,
+                            protocol: PoolProtocol::UniswapV2,
+                            token_in: weth,
+                            token_out: usdc,
+                            amount_in_wei: 10_000_000_000_000_000,
+                            amount_out_wei: 30_000_000,
+                            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+                        },
+                    ],
                 },
                 RecordedBlockData {
                     block_number: 103,
@@ -2824,18 +2903,32 @@ mod tests {
                     estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
                     financing: mk_fin(103, 0),
                     events: vec![],
-                    recorded_quotes: vec![RecordedPairQuote {
-                        chain_id: 8453,
-                        block_number: 103,
-                        block_hash: hash(103),
-                        pool: addr(0x99),
-                        protocol: PoolProtocol::UniswapV3,
-                        token_in: weth,
-                        token_out: usdc,
-                        amount_in_wei: 10_000_000_000_000_000,
-                        amount_out_wei: 30_000_000,
-                        source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-                    }],
+                    recorded_quotes: vec![
+                        RecordedPairQuote {
+                            chain_id: 8453,
+                            block_number: 103,
+                            block_hash: hash(103),
+                            pool: p1,
+                            protocol: PoolProtocol::UniswapV2,
+                            token_in: weth,
+                            token_out: usdc,
+                            amount_in_wei: 10_000_000_000_000_000,
+                            amount_out_wei: 30_000_000,
+                            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+                        },
+                        RecordedPairQuote {
+                            chain_id: 8453,
+                            block_number: 103,
+                            block_hash: hash(103),
+                            pool: p2,
+                            protocol: PoolProtocol::UniswapV2,
+                            token_in: weth,
+                            token_out: usdc,
+                            amount_in_wei: 10_000_000_000_000_000,
+                            amount_out_wei: 30_000_000,
+                            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+                        },
+                    ],
                 },
             ],
         };
@@ -2909,57 +3002,100 @@ mod tests {
         let usdc = Address::from_str("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913").unwrap();
         let p_a = addr(0x41);
         let p_b = addr(0x42);
+        let p_c = addr(0x43);
+        let p_uninit = addr(0x44);
 
-        let q_a = RecordedPairQuote {
+        let mut store = PoolStateStore::new(8453);
+        for (p, proto) in [
+            (p_a, PoolProtocol::UniswapV3),
+            (p_b, PoolProtocol::AerodromeCL),
+            (p_c, PoolProtocol::UniswapV2),
+        ] {
+            let id = match proto {
+                PoolProtocol::UniswapV2 => {
+                    PoolId::new(8453, p, proto, weth, usdc, Some(30), None, None, None).unwrap()
+                }
+                PoolProtocol::UniswapV3 => {
+                    PoolId::new(8453, p, proto, weth, usdc, None, Some(500), None, Some(10))
+                        .unwrap()
+                }
+                PoolProtocol::AerodromeCL => {
+                    PoolId::new(8453, p, proto, weth, usdc, None, None, None, Some(100)).unwrap()
+                }
+                _ => unreachable!(),
+            };
+            let st = match proto {
+                PoolProtocol::UniswapV2 => ProtocolPoolState::UniswapV2 {
+                    reserve0: 100_000_000_000_000_000_000,
+                    reserve1: 300_000_000_000,
+                    block_timestamp_last: 1,
+                },
+                PoolProtocol::UniswapV3 => ProtocolPoolState::UniswapV3 {
+                    sqrt_price_x96: U256::from(1_u128 << 96),
+                    tick: 0,
+                    liquidity: 1_000_000,
+                    tick_completeness: crate::pool_state::TickMapCompleteness::Complete {
+                        word_min: 0,
+                        word_max: 0,
+                        initialized_ticks: 0,
+                    },
+                    tick_spacing: 10,
+                    ticks: BTreeMap::new(),
+                },
+                PoolProtocol::AerodromeCL => ProtocolPoolState::AerodromeCL {
+                    sqrt_price_x96: U256::from(1_u128 << 96),
+                    tick: 0,
+                    liquidity: 1_000_000,
+                    tick_completeness: crate::pool_state::TickMapCompleteness::Complete {
+                        word_min: 0,
+                        word_max: 0,
+                        initialized_ticks: 0,
+                    },
+                    tick_spacing: 100,
+                    ticks: BTreeMap::new(),
+                },
+                _ => unreachable!(),
+            };
+            store.initialize_pool(id, st, 200, hash(200)).unwrap();
+        }
+
+        let mk_q = |pool: Address,
+                    proto: PoolProtocol,
+                    amount_out: u128,
+                    src: QuoteProvenanceSource| RecordedPairQuote {
             chain_id: 8453,
             block_number: 200,
             block_hash: hash(200),
-            pool: p_a,
-            protocol: PoolProtocol::UniswapV3,
+            pool,
+            protocol: proto,
             token_in: weth,
             token_out: usdc,
             amount_in_wei: 10_000_000_000_000_000, // 0.01 WETH
-            amount_out_wei: 30_000_000,            // 3000 USDC/ETH
-            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-        };
-        let q_b = RecordedPairQuote {
-            chain_id: 8453,
-            block_number: 200,
-            block_hash: hash(200),
-            pool: p_b,
-            protocol: PoolProtocol::AerodromeCL,
-            token_in: weth,
-            token_out: usdc,
-            amount_in_wei: 10_000_000_000_000_000,
-            amount_out_wei: 30_100_000, // 3010 USDC/ETH (within 5%)
-            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-        };
-        let q_slippage = RecordedPairQuote {
-            chain_id: 8453,
-            block_number: 200,
-            block_hash: hash(200),
-            pool: addr(0x43),
-            protocol: PoolProtocol::UniswapV3,
-            token_in: weth,
-            token_out: usdc,
-            amount_in_wei: 500_000_000_000_000_000, // 0.50 WETH -> excluded
-            amount_out_wei: 1_000_000_000,
-            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-        };
-        let q_synthetic = RecordedPairQuote {
-            chain_id: 8453,
-            block_number: 200,
-            block_hash: hash(200),
-            pool: addr(0x44),
-            protocol: PoolProtocol::UniswapV3,
-            token_in: weth,
-            token_out: usdc,
-            amount_in_wei: 10_000_000_000_000_000,
-            amount_out_wei: 99_000_000,
-            source: QuoteProvenanceSource::SyntheticOrUnverified, // excluded
+            amount_out_wei: amount_out,
+            source: src,
         };
 
-        let mut blk1 = RecordedBlockData {
+        let q_a = mk_q(
+            p_a,
+            PoolProtocol::UniswapV3,
+            30_000_000,
+            QuoteProvenanceSource::ExactBlockRpcQuoter,
+        );
+        let q_b = mk_q(
+            p_b,
+            PoolProtocol::AerodromeCL,
+            30_100_000,
+            QuoteProvenanceSource::ExactBlockRpcQuoter,
+        );
+        let q_c = mk_q(
+            p_c,
+            PoolProtocol::UniswapV2,
+            30_200_000,
+            QuoteProvenanceSource::ExactBlockRpcQuoter,
+        );
+
+        // 1. One-pool evidence MUST be rejected (minimum 2 independent pools required)
+        let mut blk = RecordedBlockData {
             block_number: 200,
             block_hash: hash(200),
             parent_hash: hash(199),
@@ -2968,49 +3104,85 @@ mod tests {
             estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
             financing: mk_fin(200, 0),
             events: vec![],
-            recorded_quotes: vec![
-                q_a.clone(),
-                q_b.clone(),
-                q_slippage.clone(),
-                q_synthetic.clone(),
-            ],
+            recorded_quotes: vec![q_a.clone()],
         };
-        let mut blk2 = blk1.clone();
-        blk2.recorded_quotes = vec![q_synthetic, q_b.clone(), q_slippage, q_a.clone()];
-
-        let ev1 = select_execution_block_usdc_eth_reference_price(8453, &blk1).unwrap();
-        let ev2 = select_execution_block_usdc_eth_reference_price(8453, &blk2).unwrap();
-        assert_eq!(ev1, ev2);
-        assert_eq!(ev1.derived_usdc_per_eth_raw, 3_010_000_000);
-        assert_eq!(ev1.source_pool, p_b);
-
-        // Missing quotes -> error
-        blk1.recorded_quotes.clear();
-        assert_eq!(
-            select_execution_block_usdc_eth_reference_price(8453, &blk1).unwrap_err(),
-            "USDC_ETH_REFERENCE_PRICE_UNAVAILABLE"
+        assert!(
+            select_execution_block_usdc_eth_reference_price(&store, &blk)
+                .unwrap_err()
+                .contains("USDC_ETH_REFERENCE_PRICE_INSUFFICIENT_POOLS")
         );
 
-        // Cross-pool >5% divergence -> error
-        let q_outlier = RecordedPairQuote {
-            chain_id: 8453,
-            block_number: 200,
-            block_hash: hash(200),
-            pool: addr(0x45),
-            protocol: PoolProtocol::AerodromeCL,
-            token_in: weth,
-            token_out: usdc,
-            amount_in_wei: 10_000_000_000_000_000,
-            amount_out_wei: 40_000_000, // 4000 USDC/ETH (>5% vs 3000)
-            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
-        };
-        blk1.recorded_quotes = vec![q_a, q_outlier];
-        assert!(select_execution_block_usdc_eth_reference_price(8453, &blk1)
-            .unwrap_err()
-            .contains("USDC_ETH_REFERENCE_PRICE_INCONSISTENT"));
+        // 2. Two-pool evidence succeeds with independent_pool_count == 2
+        blk.recorded_quotes = vec![q_a.clone(), q_b.clone()];
+        let ev_two = select_execution_block_usdc_eth_reference_price(&store, &blk).unwrap();
+        assert_eq!(ev_two.independent_pool_count, 2);
+        assert_eq!(ev_two.min_pool_rate_raw, 3_000_000_000);
+        assert_eq!(ev_two.max_pool_rate_raw, 3_010_000_000);
+        assert_eq!(ev_two.dispersion_bps, 33);
 
-        // Conservative ceiling rounding: 1 wei * 3_000_000_000 / 1e18 -> rounds up to 1 raw unit
+        // 3. Three-pool median selection & 4. Quote-order invariance
+        blk.recorded_quotes = vec![q_c.clone(), q_a.clone(), q_b.clone()];
+        let ev_three_1 = select_execution_block_usdc_eth_reference_price(&store, &blk).unwrap();
+        blk.recorded_quotes = vec![q_b.clone(), q_c.clone(), q_a.clone()];
+        let ev_three_2 = select_execution_block_usdc_eth_reference_price(&store, &blk).unwrap();
+        assert_eq!(ev_three_1, ev_three_2);
+        assert_eq!(ev_three_1.independent_pool_count, 3);
+        assert_eq!(ev_three_1.derived_usdc_per_eth_raw, 3_010_000_000);
+        assert_eq!(ev_three_1.source_pool, p_b);
+
+        // 5. Divergence just below 5% (499 bps -> accepted) and just above 5% (501 bps -> rejected)
+        let q_below_5pct = mk_q(
+            p_b,
+            PoolProtocol::AerodromeCL,
+            31_497_000,
+            QuoteProvenanceSource::ExactBlockRpcQuoter,
+        );
+        blk.recorded_quotes = vec![q_a.clone(), q_below_5pct];
+        let ev_below = select_execution_block_usdc_eth_reference_price(&store, &blk).unwrap();
+        assert_eq!(ev_below.dispersion_bps, 499);
+
+        let q_above_5pct = mk_q(
+            p_b,
+            PoolProtocol::AerodromeCL,
+            31_503_000,
+            QuoteProvenanceSource::ExactBlockRpcQuoter,
+        );
+        blk.recorded_quotes = vec![q_a.clone(), q_above_5pct];
+        assert!(
+            select_execution_block_usdc_eth_reference_price(&store, &blk)
+                .unwrap_err()
+                .contains("USDC_ETH_REFERENCE_PRICE_INCONSISTENT")
+        );
+
+        // 6. Invalid pool identity & invalid quote provenance rejected
+        let q_wrong_proto = mk_q(
+            p_b,
+            PoolProtocol::UniswapV3,
+            30_100_000,
+            QuoteProvenanceSource::ExactBlockRpcQuoter,
+        );
+        let q_uninit_pool = mk_q(
+            p_uninit,
+            PoolProtocol::UniswapV3,
+            30_100_000,
+            QuoteProvenanceSource::ExactBlockRpcQuoter,
+        );
+        let q_synthetic = mk_q(
+            p_c,
+            PoolProtocol::UniswapV2,
+            30_100_000,
+            QuoteProvenanceSource::SyntheticOrUnverified,
+        );
+        blk.recorded_quotes = vec![q_a.clone(), q_wrong_proto, q_uninit_pool, q_synthetic];
+        assert!(
+            select_execution_block_usdc_eth_reference_price(&store, &blk)
+                .unwrap_err()
+                .contains("USDC_ETH_REFERENCE_PRICE_INSUFFICIENT_POOLS(found=1,required=2)")
+        );
+
+        // 7. Integer rounding & conversion overflow
         assert_eq!(scale_eth_wei_to_usdc_raw_ceil(1, 3_000_000_000), Some(1));
         assert_eq!(scale_eth_wei_to_usdc_raw_ceil(0, 3_000_000_000), Some(0));
+        assert_eq!(scale_eth_wei_to_usdc_raw_ceil(u128::MAX, u128::MAX), None);
     }
 }

@@ -281,19 +281,32 @@ struct CollectionCompletenessReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct QuoteCoverageBucket {
     expected_quote_evaluations: usize,
-    successful_exact_block_quotes: usize,
+    successful_exact_block_rpc_quotes: usize,
+    successful_local_state_quotes: usize,
     failed_quotes: usize,
     missing_quotes: usize,
     coverage_rate: shared::historical_replay::RateWithDenominator,
+    rpc_only_coverage_rate: shared::historical_replay::RateWithDenominator,
 }
 
 impl QuoteCoverageBucket {
     fn finalize(&mut self) {
+        let total_successful = self
+            .successful_exact_block_rpc_quotes
+            .saturating_add(self.successful_local_state_quotes);
         let missing_or_failed = self.failed_quotes.saturating_add(self.missing_quotes);
         self.coverage_rate = shared::historical_replay::RateWithDenominator::from_counts(
-            self.successful_exact_block_quotes,
+            total_successful,
             self.expected_quote_evaluations,
             missing_or_failed,
+        );
+        let non_rpc = self
+            .expected_quote_evaluations
+            .saturating_sub(self.successful_exact_block_rpc_quotes);
+        self.rpc_only_coverage_rate = shared::historical_replay::RateWithDenominator::from_counts(
+            self.successful_exact_block_rpc_quotes,
+            self.expected_quote_evaluations,
+            non_rpc,
         );
     }
 }
@@ -301,10 +314,12 @@ impl QuoteCoverageBucket {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct QuoteCoverageReport {
     expected_quote_evaluations: usize,
-    successful_exact_block_quotes: usize,
+    successful_exact_block_rpc_quotes: usize,
+    successful_local_state_quotes: usize,
     failed_quotes: usize,
     missing_quotes: usize,
     quote_coverage_rate: shared::historical_replay::RateWithDenominator,
+    rpc_only_coverage_rate: shared::historical_replay::RateWithDenominator,
     by_protocol: BTreeMap<String, QuoteCoverageBucket>,
     by_borrow_direction: BTreeMap<String, QuoteCoverageBucket>,
     by_route: BTreeMap<String, QuoteCoverageBucket>,
@@ -313,16 +328,111 @@ struct QuoteCoverageReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CollectionConfigSnapshot {
+    route_generation_version: String,
+    chain_id: u64,
+    weth_address: String,
+    usdc_address: String,
+    balancer_vault: String,
+    uniswap_v2_factory: String,
+    uniswap_v2_router: String,
+    aerodrome_v2_factory: String,
+    aerodrome_v2_router: String,
+    aerodrome_v2_stable_flags: Vec<bool>,
+    uniswap_v3_factory: String,
+    uniswap_v3_quoter: String,
+    uniswap_v3_fee_tiers: Vec<u32>,
+    aerodrome_cl_factory: String,
+    aerodrome_cl_quoter: String,
+    aerodrome_cl_tick_spacings: Vec<i32>,
+    weth_loan_sizes_wei: Vec<u128>,
+    usdc_loan_sizes_raw: Vec<u128>,
     min_v2_weth_reserve_wei: u128,
     min_v2_usdc_reserve_raw: u128,
+    config_fingerprint: B256,
 }
 
 impl CollectionConfigSnapshot {
+    fn compute_fingerprint(&self) -> B256 {
+        #[derive(Serialize)]
+        struct FingerprintPayload<'a> {
+            route_generation_version: &'a str,
+            chain_id: u64,
+            weth_address: &'a str,
+            usdc_address: &'a str,
+            balancer_vault: &'a str,
+            uniswap_v2_factory: &'a str,
+            uniswap_v2_router: &'a str,
+            aerodrome_v2_factory: &'a str,
+            aerodrome_v2_router: &'a str,
+            aerodrome_v2_stable_flags: &'a [bool],
+            uniswap_v3_factory: &'a str,
+            uniswap_v3_quoter: &'a str,
+            uniswap_v3_fee_tiers: &'a [u32],
+            aerodrome_cl_factory: &'a str,
+            aerodrome_cl_quoter: &'a str,
+            aerodrome_cl_tick_spacings: &'a [i32],
+            weth_loan_sizes_wei: &'a [u128],
+            usdc_loan_sizes_raw: &'a [u128],
+            min_v2_weth_reserve_wei: u128,
+            min_v2_usdc_reserve_raw: u128,
+        }
+        let payload = FingerprintPayload {
+            route_generation_version: &self.route_generation_version,
+            chain_id: self.chain_id,
+            weth_address: &self.weth_address,
+            usdc_address: &self.usdc_address,
+            balancer_vault: &self.balancer_vault,
+            uniswap_v2_factory: &self.uniswap_v2_factory,
+            uniswap_v2_router: &self.uniswap_v2_router,
+            aerodrome_v2_factory: &self.aerodrome_v2_factory,
+            aerodrome_v2_router: &self.aerodrome_v2_router,
+            aerodrome_v2_stable_flags: &self.aerodrome_v2_stable_flags,
+            uniswap_v3_factory: &self.uniswap_v3_factory,
+            uniswap_v3_quoter: &self.uniswap_v3_quoter,
+            uniswap_v3_fee_tiers: &self.uniswap_v3_fee_tiers,
+            aerodrome_cl_factory: &self.aerodrome_cl_factory,
+            aerodrome_cl_quoter: &self.aerodrome_cl_quoter,
+            aerodrome_cl_tick_spacings: &self.aerodrome_cl_tick_spacings,
+            weth_loan_sizes_wei: &self.weth_loan_sizes_wei,
+            usdc_loan_sizes_raw: &self.usdc_loan_sizes_raw,
+            min_v2_weth_reserve_wei: self.min_v2_weth_reserve_wei,
+            min_v2_usdc_reserve_raw: self.min_v2_usdc_reserve_raw,
+        };
+        let bytes = serde_json::to_vec(&payload).expect("serializable config");
+        alloy::primitives::keccak256(&bytes)
+    }
+
     fn current() -> Self {
-        Self {
+        let mut cfg = Self {
+            route_generation_version: "phase_0_8_0_1_2_weth_usdc_bidirectional_v1".to_string(),
+            chain_id: BASE_CHAIN_ID,
+            weth_address: WETH_BASE.to_string(),
+            usdc_address: USDC_BASE.to_string(),
+            balancer_vault: BALANCER_V2_VAULT.to_string(),
+            uniswap_v2_factory: UNI_V2_FACTORY.to_string(),
+            uniswap_v2_router: UNI_V2_ROUTER.to_string(),
+            aerodrome_v2_factory: AERO_V2_FACTORY.to_string(),
+            aerodrome_v2_router: AERO_V2_ROUTER.to_string(),
+            aerodrome_v2_stable_flags: vec![false, true],
+            uniswap_v3_factory: UNI_V3_FACTORY.to_string(),
+            uniswap_v3_quoter: UNI_V3_QUOTER_V2.to_string(),
+            uniswap_v3_fee_tiers: vec![100, 500, 3000, 10000],
+            aerodrome_cl_factory: AERO_CL_FACTORY.to_string(),
+            aerodrome_cl_quoter: AERO_CL_QUOTER.to_string(),
+            aerodrome_cl_tick_spacings: vec![1, 50, 100, 200, 2000],
+            weth_loan_sizes_wei: vec![
+                10_000_000_000_000_000,
+                50_000_000_000_000_000,
+                100_000_000_000_000_000,
+                500_000_000_000_000_000,
+            ],
+            usdc_loan_sizes_raw: vec![25_000_000, 100_000_000, 500_000_000, 1_500_000_000],
             min_v2_weth_reserve_wei: MIN_V2_WETH_RESERVE_WEI,
             min_v2_usdc_reserve_raw: MIN_V2_USDC_RESERVE_RAW,
-        }
+            config_fingerprint: B256::ZERO,
+        };
+        cfg.config_fingerprint = cfg.compute_fingerprint();
+        cfg
     }
 }
 
@@ -349,27 +459,138 @@ struct ResearchArtifact {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RpcErrorClass {
-    DeterministicRevert,
-    Transient,
+    EvmExecutionRevert,
+    RateLimited,
+    ServerFailure,
+    NetworkTimeoutOrConnection,
+    MalformedResponse,
+    Unknown,
+}
+
+fn classify_rpc_error_payload(code: i64, message: &str) -> RpcErrorClass {
+    let msg_lower = message.to_ascii_lowercase();
+    if code == 3
+        || (code == -32015 && msg_lower.contains("revert"))
+        || msg_lower.contains("execution reverted")
+    {
+        RpcErrorClass::EvmExecutionRevert
+    } else if code == 429
+        || code == -32005
+        || code == -32016
+        || msg_lower.contains("rate limit")
+        || msg_lower.contains("too many requests")
+    {
+        RpcErrorClass::RateLimited
+    } else if (-32099..=-32000).contains(&code) || code == -32603 {
+        if msg_lower.contains("revert") {
+            RpcErrorClass::EvmExecutionRevert
+        } else {
+            RpcErrorClass::ServerFailure
+        }
+    } else {
+        RpcErrorClass::Unknown
+    }
+}
+
+fn classify_transport_rpc_error(
+    rpc_err: &alloy::transports::RpcError<alloy::transports::TransportErrorKind>,
+) -> RpcErrorClass {
+    match rpc_err {
+        alloy::transports::RpcError::ErrorResp(payload) => {
+            classify_rpc_error_payload(payload.code, &payload.message)
+        }
+        alloy::transports::RpcError::SerError(_)
+        | alloy::transports::RpcError::DeserError { .. } => RpcErrorClass::MalformedResponse,
+        alloy::transports::RpcError::Transport(kind) => match kind {
+            alloy::transports::TransportErrorKind::HttpError(http_err) => {
+                if http_err.status == 429 {
+                    RpcErrorClass::RateLimited
+                } else if (500..=599).contains(&http_err.status) {
+                    RpcErrorClass::ServerFailure
+                } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&http_err.body) {
+                    if let (Some(code), Some(msg)) = (
+                        v.get("error")
+                            .and_then(|e| e.get("code"))
+                            .and_then(|c| c.as_i64()),
+                        v.get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(|m| m.as_str()),
+                    ) {
+                        classify_rpc_error_payload(code, msg)
+                    } else {
+                        RpcErrorClass::Unknown
+                    }
+                } else {
+                    RpcErrorClass::Unknown
+                }
+            }
+            _ => {
+                let s = format!("{kind:?}").to_ascii_lowercase();
+                if s.contains("timeout")
+                    || s.contains("connect")
+                    || s.contains("reset")
+                    || s.contains("broken pipe")
+                {
+                    RpcErrorClass::NetworkTimeoutOrConnection
+                } else {
+                    RpcErrorClass::Unknown
+                }
+            }
+        },
+        _ => RpcErrorClass::Unknown,
+    }
 }
 
 fn classify_rpc_error(err: &anyhow::Error) -> RpcErrorClass {
+    for cause in err.chain() {
+        if let Some(contract_err) = cause.downcast_ref::<alloy::contract::Error>() {
+            if let alloy::contract::Error::TransportError(rpc_err) = contract_err {
+                return classify_transport_rpc_error(rpc_err);
+            }
+        }
+        if let Some(rpc_err) = cause
+            .downcast_ref::<alloy::transports::RpcError<alloy::transports::TransportErrorKind>>()
+        {
+            return classify_transport_rpc_error(rpc_err);
+        }
+        if cause.downcast_ref::<serde_json::Error>().is_some() {
+            return RpcErrorClass::MalformedResponse;
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind;
+            return match io_err.kind() {
+                ErrorKind::TimedOut
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof => RpcErrorClass::NetworkTimeoutOrConnection,
+                _ => RpcErrorClass::Unknown,
+            };
+        }
+    }
+
+    // Fallback for wrapped string errors where typed causes are absent:
+    // keep unknown errors explicitly classified as Unknown.
     let msg = format!("{err:#}").to_ascii_lowercase();
-    // Explicit EVM revert indicators and JSON-RPC execution revert codes only.
-    // Never match broad substrings like "spl" or unknown errors.
-    let is_revert = msg.contains("execution reverted")
-        || msg.contains("vm execution error")
-        || msg.contains("call exception")
-        || msg.contains("invalid opcode")
-        || msg.contains("revert:")
-        || (msg.contains("reverted") && !msg.contains("non-reverted"))
-        || msg.contains("getamountsout failed")
-        || msg.contains("\"code\":3")
-        || msg.contains("\"code\":-32015");
-    if is_revert {
-        RpcErrorClass::DeterministicRevert
+    if msg.contains("execution reverted") || msg.contains("getamountsout failed") {
+        RpcErrorClass::EvmExecutionRevert
+    } else if msg.contains("http error 429") || msg.contains("rate limit") {
+        RpcErrorClass::RateLimited
+    } else if msg.contains("http error 500")
+        || msg.contains("http error 502")
+        || msg.contains("http error 503")
+        || msg.contains("http error 504")
+    {
+        RpcErrorClass::ServerFailure
+    } else if msg.contains("timed out")
+        || msg.contains("connection reset")
+        || msg.contains("connection refused")
+        || msg.contains("os error 10054")
+    {
+        RpcErrorClass::NetworkTimeoutOrConnection
     } else {
-        RpcErrorClass::Transient
+        RpcErrorClass::Unknown
     }
 }
 
@@ -383,11 +604,13 @@ where
         match f().await {
             Ok(val) => return Ok(val),
             Err(err) => {
-                if attempt >= max_retries
-                    || classify_rpc_error(&err) == RpcErrorClass::DeterministicRevert
-                {
+                let err_class = classify_rpc_error(&err);
+                if attempt >= max_retries || err_class == RpcErrorClass::EvmExecutionRevert {
                     return Err(err).with_context(|| {
-                        format!("{op_name} failed after {} attempts", attempt + 1)
+                        format!(
+                            "{op_name} failed after {} attempts (class={err_class:?})",
+                            attempt + 1
+                        )
                     });
                 }
                 let backoff_ms = 400_u64.saturating_mul(1_u64 << attempt.min(5));
@@ -395,8 +618,9 @@ where
                     op = op_name,
                     attempt = attempt + 1,
                     backoff_ms,
+                    error_class = ?err_class,
                     error = %err,
-                    "Transient RPC error, retrying"
+                    "Retryable or unknown RPC error, retrying"
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                 attempt += 1;
@@ -1068,11 +1292,13 @@ fn validate_checkpoint_resume(
             loaded.baseline_block_hash
         );
     }
-    if &loaded.collection_config != expected_config {
+    if &loaded.collection_config != expected_config
+        || loaded.collection_config.config_fingerprint != expected_config.config_fingerprint
+    {
         bail!(
-            "Checkpoint collection_config mismatch: expected {:?}, found {:?}",
-            expected_config,
-            loaded.collection_config
+            "Checkpoint collection_config/fingerprint mismatch: expected {:?}, found {:?}",
+            expected_config.config_fingerprint,
+            loaded.collection_config.config_fingerprint
         );
     }
     if loaded.requested_to_block != requested_to_block {
@@ -1150,27 +1376,37 @@ fn compute_quote_coverage_report(
         )?;
     }
 
+    #[derive(Clone, Copy)]
+    enum QuoteLegOutcome {
+        RpcQuoterOk,
+        LocalStateOk,
+        Failed,
+        Missing,
+    }
+
     let mut report = QuoteCoverageReport::default();
 
     let mut record_leg = |proto: PoolProtocol,
                           dir: &str,
                           route_sym: &str,
                           loan_key: &str,
-                          outcome: std::result::Result<(), bool>| {
+                          outcome: QuoteLegOutcome| {
         let p_key = protocol_label(proto).to_string();
         let bump = |b: &mut QuoteCoverageBucket| {
             b.expected_quote_evaluations += 1;
             match outcome {
-                Ok(()) => b.successful_exact_block_quotes += 1,
-                Err(true) => b.failed_quotes += 1,
-                Err(false) => b.missing_quotes += 1,
+                QuoteLegOutcome::RpcQuoterOk => b.successful_exact_block_rpc_quotes += 1,
+                QuoteLegOutcome::LocalStateOk => b.successful_local_state_quotes += 1,
+                QuoteLegOutcome::Failed => b.failed_quotes += 1,
+                QuoteLegOutcome::Missing => b.missing_quotes += 1,
             }
         };
         report.expected_quote_evaluations += 1;
         match outcome {
-            Ok(()) => report.successful_exact_block_quotes += 1,
-            Err(true) => report.failed_quotes += 1,
-            Err(false) => report.missing_quotes += 1,
+            QuoteLegOutcome::RpcQuoterOk => report.successful_exact_block_rpc_quotes += 1,
+            QuoteLegOutcome::LocalStateOk => report.successful_local_state_quotes += 1,
+            QuoteLegOutcome::Failed => report.failed_quotes += 1,
+            QuoteLegOutcome::Missing => report.missing_quotes += 1,
         }
         bump(report.by_protocol.entry(p_key).or_default());
         bump(
@@ -1212,8 +1448,8 @@ fn compute_quote_coverage_report(
             let borrow_prefix = dir.split("->").next().unwrap_or("UNKNOWN");
             for &loan_wei in loans {
                 let loan_key = format!("{borrow_prefix}:{loan_wei}");
-                let l1_res: Option<u128> = if route.leg1.protocol == PoolProtocol::UniswapV2 {
-                    store
+                let (l1_res, l1_outcome) = if route.leg1.protocol == PoolProtocol::UniswapV2 {
+                    let v = store
                         .usable_pool_state(&route.leg1.pool, blk.block_number)
                         .ok()
                         .and_then(|rec| {
@@ -1226,9 +1462,17 @@ fn compute_quote_coverage_report(
                             )
                             .ok()
                         })
-                        .filter(|&v| v > 0)
+                        .filter(|&v| v > 0);
+                    (
+                        v,
+                        if v.is_some() {
+                            QuoteLegOutcome::LocalStateOk
+                        } else {
+                            QuoteLegOutcome::Failed
+                        },
+                    )
                 } else {
-                    quote_map
+                    let v = quote_map
                         .get(&(
                             route.leg1.pool,
                             route.borrow_token,
@@ -1236,7 +1480,15 @@ fn compute_quote_coverage_report(
                             loan_wei,
                         ))
                         .copied()
-                        .filter(|&v| v > 0)
+                        .filter(|&v| v > 0);
+                    (
+                        v,
+                        if v.is_some() {
+                            QuoteLegOutcome::RpcQuoterOk
+                        } else {
+                            QuoteLegOutcome::Failed
+                        },
+                    )
                 };
 
                 record_leg(
@@ -1244,12 +1496,12 @@ fn compute_quote_coverage_report(
                     &dir,
                     &route.symbol,
                     &loan_key,
-                    if l1_res.is_some() { Ok(()) } else { Err(true) },
+                    l1_outcome,
                 );
 
                 if let Some(l1_out) = l1_res {
-                    let l2_ok = if route.leg2.protocol == PoolProtocol::UniswapV2 {
-                        store
+                    let l2_outcome = if route.leg2.protocol == PoolProtocol::UniswapV2 {
+                        let ok = store
                             .usable_pool_state(&route.leg2.pool, blk.block_number)
                             .ok()
                             .and_then(|rec| {
@@ -1262,9 +1514,14 @@ fn compute_quote_coverage_report(
                                 )
                                 .ok()
                             })
-                            .is_some_and(|v| v > 0)
+                            .is_some_and(|v| v > 0);
+                        if ok {
+                            QuoteLegOutcome::LocalStateOk
+                        } else {
+                            QuoteLegOutcome::Failed
+                        }
                     } else {
-                        quote_map
+                        let ok = quote_map
                             .get(&(
                                 route.leg2.pool,
                                 route.intermediate_token,
@@ -1272,14 +1529,19 @@ fn compute_quote_coverage_report(
                                 l1_out,
                             ))
                             .copied()
-                            .is_some_and(|v| v > 0)
+                            .is_some_and(|v| v > 0);
+                        if ok {
+                            QuoteLegOutcome::RpcQuoterOk
+                        } else {
+                            QuoteLegOutcome::Failed
+                        }
                     };
                     record_leg(
                         route.leg2.protocol,
                         &dir,
                         &route.symbol,
                         &loan_key,
-                        if l2_ok { Ok(()) } else { Err(true) },
+                        l2_outcome,
                     );
                 } else {
                     record_leg(
@@ -1287,7 +1549,7 @@ fn compute_quote_coverage_report(
                         &dir,
                         &route.symbol,
                         &loan_key,
-                        Err(false),
+                        QuoteLegOutcome::Missing,
                     );
                 }
             }
@@ -1306,24 +1568,35 @@ fn compute_quote_coverage_report(
                     &dir,
                     &route.symbol,
                     &loan_key,
-                    Err(false),
+                    QuoteLegOutcome::Missing,
                 );
                 record_leg(
                     route.leg2.protocol,
                     &dir,
                     &route.symbol,
                     &loan_key,
-                    Err(false),
+                    QuoteLegOutcome::Missing,
                 );
             }
         }
     }
 
+    let total_successful = report
+        .successful_exact_block_rpc_quotes
+        .saturating_add(report.successful_local_state_quotes);
     let missing_or_failed = report.failed_quotes.saturating_add(report.missing_quotes);
     report.quote_coverage_rate = shared::historical_replay::RateWithDenominator::from_counts(
-        report.successful_exact_block_quotes,
+        total_successful,
         report.expected_quote_evaluations,
         missing_or_failed,
+    );
+    let non_rpc = report
+        .expected_quote_evaluations
+        .saturating_sub(report.successful_exact_block_rpc_quotes);
+    report.rpc_only_coverage_rate = shared::historical_replay::RateWithDenominator::from_counts(
+        report.successful_exact_block_rpc_quotes,
+        report.expected_quote_evaluations,
+        non_rpc,
     );
     for b in report.by_protocol.values_mut() {
         b.finalize();
@@ -2020,6 +2293,21 @@ mod tests {
         )
         .is_err());
 
+        // Mismatched config fingerprint fails
+        let mut altered_cfg = CollectionConfigSnapshot::current();
+        altered_cfg.uniswap_v3_fee_tiers.push(50);
+        altered_cfg.config_fingerprint = altered_cfg.compute_fingerprint();
+        assert!(validate_checkpoint_resume(
+            &mut loaded_base,
+            BASE_CHAIN_ID,
+            100,
+            B256::repeat_byte(0xaa),
+            103,
+            false,
+            &altered_cfg,
+        )
+        .is_err());
+
         // Deliberate range extension succeeds when --allow-extend-range is true
         validate_checkpoint_resume(
             &mut loaded_base,
@@ -2044,24 +2332,51 @@ mod tests {
 
     #[tokio::test]
     async fn test_retry_classification_deterministic_vs_transient() {
-        // "spl" must NOT be treated as a deterministic revert
+        use alloy::transports::{RpcError, TransportErrorKind};
+        // Structured alloy RpcError::ErrorResp classification
+        let revert_rpc: RpcError<TransportErrorKind> = RpcError::ErrorResp(
+            serde_json::from_value(serde_json::json!({
+                "code": 3,
+                "message": "execution reverted"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            classify_rpc_error(&anyhow::Error::new(revert_rpc)),
+            RpcErrorClass::EvmExecutionRevert
+        );
+
+        let rate_limit_rpc: RpcError<TransportErrorKind> = RpcError::ErrorResp(
+            serde_json::from_value(serde_json::json!({
+                "code": -32005,
+                "message": "limit exceeded"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            classify_rpc_error(&anyhow::Error::new(rate_limit_rpc)),
+            RpcErrorClass::RateLimited
+        );
+
+        let http_503: RpcError<TransportErrorKind> = RpcError::Transport(
+            TransportErrorKind::HttpError(alloy::transports::HttpError {
+                status: 503,
+                body: "service unavailable".to_string(),
+            }),
+        );
+        assert_eq!(
+            classify_rpc_error(&anyhow::Error::new(http_503)),
+            RpcErrorClass::ServerFailure
+        );
+
+        // Unknown errors remain explicitly Unknown (and are NOT treated as reverts)
         assert_eq!(
             classify_rpc_error(&anyhow::anyhow!("display error from split stream")),
-            RpcErrorClass::Transient
+            RpcErrorClass::Unknown
         );
         assert_eq!(
-            classify_rpc_error(&anyhow::anyhow!("HTTP 429 rate limit exceeded")),
-            RpcErrorClass::Transient
-        );
-        assert_eq!(
-            classify_rpc_error(&anyhow::anyhow!("execution reverted: STF")),
-            RpcErrorClass::DeterministicRevert
-        );
-        assert_eq!(
-            classify_rpc_error(&anyhow::Error::msg(
-                "server returned {\"code\":3,\"message\":\"reverted\"}"
-            )),
-            RpcErrorClass::DeterministicRevert
+            classify_rpc_error(&anyhow::anyhow!("HTTP error 429 rate limit exceeded")),
+            RpcErrorClass::RateLimited
         );
 
         let mut revert_calls = 0_usize;
@@ -2073,19 +2388,19 @@ mod tests {
         assert!(revert_res.is_err());
         assert_eq!(revert_calls, 1);
 
-        let mut transient_calls = 0_usize;
-        let transient_res: Result<u64> = retry_async(2, "test_transient", || {
-            transient_calls += 1;
+        let mut unknown_calls = 0_usize;
+        let unknown_res: Result<u64> = retry_async(2, "test_unknown", || {
+            unknown_calls += 1;
             async move {
-                if transient_calls < 2 {
-                    bail!("HTTP 503 service unavailable");
+                if unknown_calls < 2 {
+                    bail!("unexpected provider glitch");
                 }
                 Ok(42)
             }
         })
         .await;
-        assert_eq!(transient_res.unwrap(), 42);
-        assert_eq!(transient_calls, 2);
+        assert_eq!(unknown_res.unwrap(), 42);
+        assert_eq!(unknown_calls, 2);
     }
 
     #[test]
@@ -2197,12 +2512,15 @@ mod tests {
 
         let cov = compute_quote_coverage_report(&ds, &route_loans, &missing_blocks).unwrap();
         assert_eq!(cov.expected_quote_evaluations, 4);
-        assert_eq!(cov.successful_exact_block_quotes, 1);
+        assert_eq!(cov.successful_exact_block_rpc_quotes, 0);
+        assert_eq!(cov.successful_local_state_quotes, 1);
         assert_eq!(cov.failed_quotes, 1);
         assert_eq!(cov.missing_quotes, 2);
         assert_eq!(cov.quote_coverage_rate.denominator, 4);
         assert_eq!(cov.quote_coverage_rate.missing_data_count, 3);
         assert_eq!(cov.quote_coverage_rate.rate_bps, Some(2500));
+        assert_eq!(cov.rpc_only_coverage_rate.numerator, 0);
+        assert_eq!(cov.rpc_only_coverage_rate.rate_bps, Some(0));
         assert!(cov.by_protocol.contains_key("UniswapV2"));
         assert!(cov.by_protocol.contains_key("UniswapV3"));
         assert!(cov.by_borrow_direction.contains_key("WETH->USDC"));
