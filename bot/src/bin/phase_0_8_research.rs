@@ -505,15 +505,15 @@ struct RpcErrorDetails {
 }
 
 fn classify_rpc_error_payload(code: i64, message: &str) -> RpcErrorDetails {
-    let msg_lower = message.to_ascii_lowercase();
-    let class = if code == 3 || msg_lower.contains("execution reverted") {
+    let class = if code == 3 {
         RpcErrorClass::EvmExecutionRevert
     } else if code == 429 || code == -32005 || code == -32016 {
         RpcErrorClass::RateLimited
     } else if code == -32603 {
         RpcErrorClass::ServerFailure
     } else {
-        // Ambiguous provider-specific codes (-32099..=-32000) remain Unknown.
+        // Ambiguous provider-specific codes (e.g. -32000..-32099) remain Unknown
+        // even if message contains "execution reverted".
         RpcErrorClass::Unknown
     };
     RpcErrorDetails {
@@ -672,15 +672,17 @@ fn classify_rpc_error_details(err: &anyhow::Error) -> RpcErrorDetails {
     }
 
     // Fallback for wrapped string errors where typed causes are absent:
-    // only match explicit EVM execution revert messages; keep everything else Unknown.
+    // never classify a provider-specific -320xx error as an EVM revert; keep Unknown.
     let msg = format!("{err:#}");
     let msg_lower = msg.to_ascii_lowercase();
-    let class =
-        if msg_lower.contains("execution reverted") || msg_lower.contains("getamountsout failed") {
-            RpcErrorClass::EvmExecutionRevert
-        } else {
-            RpcErrorClass::Unknown
-        };
+    let has_provider_code = msg_lower.contains("-320");
+    let class = if !has_provider_code
+        && (msg_lower.contains("execution reverted") || msg_lower.contains("getamountsout failed"))
+    {
+        RpcErrorClass::EvmExecutionRevert
+    } else {
+        RpcErrorClass::Unknown
+    };
     RpcErrorDetails {
         class,
         json_rpc_code: None,
@@ -689,6 +691,7 @@ fn classify_rpc_error_details(err: &anyhow::Error) -> RpcErrorDetails {
     }
 }
 
+#[cfg(test)]
 fn classify_rpc_error(err: &anyhow::Error) -> RpcErrorClass {
     classify_rpc_error_details(err).class
 }
@@ -2548,17 +2551,18 @@ mod tests {
             RpcErrorClass::ServerFailure
         );
 
-        // Ambiguous -32000 provider error (even with "revert" in message) MUST remain Unknown
+        // Ambiguous -32000 provider error with exact "execution reverted" message MUST remain Unknown
         let ambiguous_provider_rpc: RpcError<TransportErrorKind> = RpcError::ErrorResp(
             serde_json::from_value(serde_json::json!({
                 "code": -32000,
-                "message": "provider internal revert simulation state unavailable"
+                "message": "execution reverted"
             }))
             .unwrap(),
         );
         let amb_details = classify_rpc_error_details(&anyhow::Error::new(ambiguous_provider_rpc));
         assert_eq!(amb_details.class, RpcErrorClass::Unknown);
         assert_eq!(amb_details.json_rpc_code, Some(-32000));
+        assert_eq!(amb_details.message, "execution reverted");
 
         // JSON-RPC -32603 Internal Error -> ServerFailure
         let internal_rpc: RpcError<TransportErrorKind> = RpcError::ErrorResp(
@@ -2601,6 +2605,47 @@ mod tests {
             classify_rpc_error(&anyhow::anyhow!("HTTP error 429 rate limit exceeded")),
             RpcErrorClass::Unknown
         );
+
+        // Positive control: standard JSON-RPC code 3 -> EvmExecutionRevert, NOT retried
+        let mut code3_calls = 0_usize;
+        let code3_res: Result<()> = retry_async(3, "test_code3_revert", || {
+            code3_calls += 1;
+            async {
+                let err: RpcError<TransportErrorKind> = RpcError::ErrorResp(
+                    serde_json::from_value(serde_json::json!({
+                        "code": 3,
+                        "message": "execution reverted"
+                    }))
+                    .unwrap(),
+                );
+                Err(anyhow::Error::new(err))
+            }
+        })
+        .await;
+        assert!(code3_res.is_err());
+        assert_eq!(code3_calls, 1);
+
+        // Ambiguous -32000 with "execution reverted" MUST follow bounded retry path
+        let mut amb_retry_calls = 0_usize;
+        let amb_retry_res: Result<u64> = retry_async(2, "test_ambiguous_32000_retry", || {
+            amb_retry_calls += 1;
+            async move {
+                if amb_retry_calls < 2 {
+                    let err: RpcError<TransportErrorKind> = RpcError::ErrorResp(
+                        serde_json::from_value(serde_json::json!({
+                            "code": -32000,
+                            "message": "execution reverted"
+                        }))
+                        .unwrap(),
+                    );
+                    return Err(anyhow::Error::new(err));
+                }
+                Ok(77)
+            }
+        })
+        .await;
+        assert_eq!(amb_retry_res.unwrap(), 77);
+        assert_eq!(amb_retry_calls, 2);
 
         let mut revert_calls = 0_usize;
         let revert_res: Result<()> = retry_async(3, "test_revert", || {
