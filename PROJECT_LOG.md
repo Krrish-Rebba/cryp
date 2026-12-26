@@ -1255,3 +1255,22 @@
   - `cargo build --release --workspace --locked --offline`: exited `0`.
   - GitHub Actions CI run `51965729145` on commit `e206cbf7da485c341407c7012b1f606a2eac9d99`: both `Rust Test Suite` (ID `160668925090`) and `Foundry Test Suite` (ID `160668925407`) passed (`conclusion: success`).
 - **Safety State & Scope Note:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting. No larger dataset was collected in this targeted hardening phase; completeness applies within the declared WETH/USDC Base collection universe.
+
+---
+
+## Step 108: Phase 0.8.0.1.3 — `SkippedDependency` Quote Coverage, Intra-Pool Impact Tests, Typed Alloy RPC Diagnostics, & Checkpoint Versioning (`46ee2c3`)
+- **Objective:** Close the remaining semantic and edge-case items from the Phase 0.8.0.1.2 review before running a longer Base Mainnet historical collection.
+- **Changes Implemented:**
+  - `crates/shared/src/historical_replay.rs`:
+    - **Fee-Inclusive Executable-Quote Documentation:** Documented `select_execution_block_usdc_eth_reference_price`, `ReferencePriceEvidence.method` (`MedianFeeInclusiveExecutableQuotes(...)`), `CostProvenanceSummary.estimated_cost_components`, and `ResearchSummary.limitations` to state explicitly that USDC/ETH cost conversion uses a median of fee-inclusive executable DEX quotes (including pool fees and trade-size effects), not an independent neutral market oracle.
+    - **Multi-Size Intra-Pool Impact Tests:** Added `test_usdc_reference_price_intra_pool_impact_bounds` with multiple input sizes per pool (`0.01` and `0.05` WETH), verifying acceptance at `199 bps` and pool exclusion/rejection at `204 bps` (`> 200 bps`).
+  - `bot/src/bin/phase_0_8_research.rs`:
+    - **`SkippedDependency` Quote-Coverage Separation:** Added `QuoteLegOutcome::SkippedDependency`, `skipped_dependency_quotes`, `attempted_quote_evaluations`, `quote_attempt_success_rate`, `total_route_leg_completion_rate`, `quote_attempts_complete`, and `all_route_legs_evaluated` so Leg 2 skips caused by Leg 1 failures are never conflated with missing or failed quotes.
+    - **Structured Alloy RPC Diagnostics (`RpcErrorDetails`):** Preserves raw `json_rpc_code`, `http_status`, `message`, and `RpcErrorClass`. Ambiguous `-32000..-32099` provider errors remain explicitly `Unknown` (even if the message mentions `"revert"`). Added tests constructing actual `alloy::transports::RpcError` (`ErrorResp`, `DeserError`, `HttpError`, `TransportErrorKind::custom(io::Error)`).
+    - **Checkpoint Versioning Safeguard:** Added release-controlled constants `CHECKPOINT_SCHEMA_VERSION`, `ROUTE_GENERATION_VERSION`, and `QUOTE_COLLECTION_POLICY_VERSION` to `CollectionConfigSnapshot` and its `keccak256` `config_fingerprint`, with regression tests proving any version change invalidates incompatible resume.
+- **Verification:**
+  - `cargo fmt --all -- --check`: passed (`0` exit code).
+  - `cargo test --workspace --locked --offline`: `158` tests passed, `0` failed.
+  - `cargo build --release --workspace --locked --offline`: exited `0`.
+  - GitHub Actions CI run `51967876033` on commit `46ee2c37b6575817a1e322803cd4f9b69a609888`: both `Rust Test Suite` (ID `160675752713`) and `Foundry Test Suite` (ID `160675753169`) passed (`conclusion: success`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
