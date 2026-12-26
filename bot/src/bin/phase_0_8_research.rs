@@ -91,6 +91,7 @@ struct CliArgs {
     window_blocks: u64,
     checkpoint_dir: Option<PathBuf>,
     resume: bool,
+    allow_extend_range: bool,
     dataset_out: Option<PathBuf>,
     summary_out: Option<PathBuf>,
 }
@@ -110,6 +111,7 @@ where
     let mut window_blocks = 25_u64;
     let mut checkpoint_dir = None;
     let mut resume = false;
+    let mut allow_extend_range = false;
     let mut dataset_out = None;
     let mut summary_out = None;
 
@@ -180,6 +182,9 @@ where
             "--resume" => {
                 resume = true;
             }
+            "--allow-extend-range" => {
+                allow_extend_range = true;
+            }
             "--dataset-out" => {
                 i += 1;
                 dataset_out = Some(PathBuf::from(
@@ -214,6 +219,7 @@ where
         window_blocks: window_blocks.max(1),
         checkpoint_dir,
         resume,
+        allow_extend_range,
         dataset_out,
         summary_out,
     })
@@ -238,9 +244,19 @@ struct ExcludedPoolRecord {
 struct RouteRegistryReport {
     chain_id: u64,
     baseline_block: u64,
-    registry_discovery_complete: bool,
     attempted_factory_lookups: usize,
     failed_factory_lookups: usize,
+    factory_lookup_complete: bool,
+    discovered_nonzero_pools: usize,
+    identity_validation_passed: usize,
+    identity_validation_failed: usize,
+    identity_validation_complete: bool,
+    baseline_state_fetch_passed: usize,
+    baseline_state_fetch_failed: usize,
+    baseline_state_fetch_complete: bool,
+    liquidity_and_tick_validation_passed: usize,
+    liquidity_and_tick_validation_excluded: usize,
+    registry_fully_complete: bool,
     validated_pools: Vec<DiscoveredPoolEntry>,
     excluded_pools: Vec<ExcludedPoolRecord>,
     total_routes: usize,
@@ -256,7 +272,58 @@ struct CollectionCompletenessReport {
     collected_execution_blocks: usize,
     missing_blocks: BTreeMap<u64, String>,
     resumed_from_checkpoint: bool,
-    dataset_complete: bool,
+    block_collection_complete: bool,
+    registry_fully_complete: bool,
+    quote_coverage_complete: bool,
+    overall_dataset_complete: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct QuoteCoverageBucket {
+    expected_quote_evaluations: usize,
+    successful_exact_block_quotes: usize,
+    failed_quotes: usize,
+    missing_quotes: usize,
+    coverage_rate: shared::historical_replay::RateWithDenominator,
+}
+
+impl QuoteCoverageBucket {
+    fn finalize(&mut self) {
+        let missing_or_failed = self.failed_quotes.saturating_add(self.missing_quotes);
+        self.coverage_rate = shared::historical_replay::RateWithDenominator::from_counts(
+            self.successful_exact_block_quotes,
+            self.expected_quote_evaluations,
+            missing_or_failed,
+        );
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct QuoteCoverageReport {
+    expected_quote_evaluations: usize,
+    successful_exact_block_quotes: usize,
+    failed_quotes: usize,
+    missing_quotes: usize,
+    quote_coverage_rate: shared::historical_replay::RateWithDenominator,
+    by_protocol: BTreeMap<String, QuoteCoverageBucket>,
+    by_borrow_direction: BTreeMap<String, QuoteCoverageBucket>,
+    by_route: BTreeMap<String, QuoteCoverageBucket>,
+    by_loan_size: BTreeMap<String, QuoteCoverageBucket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CollectionConfigSnapshot {
+    min_v2_weth_reserve_wei: u128,
+    min_v2_usdc_reserve_raw: u128,
+}
+
+impl CollectionConfigSnapshot {
+    fn current() -> Self {
+        Self {
+            min_v2_weth_reserve_wei: MIN_V2_WETH_RESERVE_WEI,
+            min_v2_usdc_reserve_raw: MIN_V2_USDC_RESERVE_RAW,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +332,7 @@ struct CheckpointBaseline {
     baseline_block: u64,
     baseline_block_hash: B256,
     requested_to_block: u64,
+    collection_config: CollectionConfigSnapshot,
     initial_pools: Vec<InitialPoolSnapshot>,
     registry_report: RouteRegistryReport,
 }
@@ -274,16 +342,35 @@ struct ResearchArtifact {
     dataset_hash: B256,
     replay_manifest_hash: B256,
     collection_completeness: CollectionCompletenessReport,
+    quote_coverage: QuoteCoverageReport,
     route_registry: RouteRegistryReport,
     summary: ResearchSummary,
 }
 
-fn is_deterministic_revert(err: &anyhow::Error) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RpcErrorClass {
+    DeterministicRevert,
+    Transient,
+}
+
+fn classify_rpc_error(err: &anyhow::Error) -> RpcErrorClass {
     let msg = format!("{err:#}").to_ascii_lowercase();
-    msg.contains("execution reverted")
-        || msg.contains("revert")
-        || msg.contains("insufficient liquidity")
-        || msg.contains("spl")
+    // Explicit EVM revert indicators and JSON-RPC execution revert codes only.
+    // Never match broad substrings like "spl" or unknown errors.
+    let is_revert = msg.contains("execution reverted")
+        || msg.contains("vm execution error")
+        || msg.contains("call exception")
+        || msg.contains("invalid opcode")
+        || msg.contains("revert:")
+        || (msg.contains("reverted") && !msg.contains("non-reverted"))
+        || msg.contains("getamountsout failed")
+        || msg.contains("\"code\":3")
+        || msg.contains("\"code\":-32015");
+    if is_revert {
+        RpcErrorClass::DeterministicRevert
+    } else {
+        RpcErrorClass::Transient
+    }
 }
 
 async fn retry_async<F, Fut, T>(max_retries: usize, op_name: &str, mut f: F) -> Result<T>
@@ -296,7 +383,9 @@ where
         match f().await {
             Ok(val) => return Ok(val),
             Err(err) => {
-                if attempt >= max_retries || is_deterministic_revert(&err) {
+                if attempt >= max_retries
+                    || classify_rpc_error(&err) == RpcErrorClass::DeterministicRevert
+                {
                     return Err(err).with_context(|| {
                         format!("{op_name} failed after {} attempts", attempt + 1)
                     });
@@ -641,11 +730,20 @@ where
         }
     }
 
+    let mut discovered_nonzero_pools = 0_usize;
+    let mut identity_validation_passed = 0_usize;
+    let mut identity_validation_failed = 0_usize;
+    let mut baseline_state_fetch_passed = 0_usize;
+    let mut baseline_state_fetch_failed = 0_usize;
+    let mut liquidity_and_tick_validation_passed = 0_usize;
+    let mut liquidity_and_tick_validation_excluded = 0_usize;
+
     // Validate each discovered pool's on-chain metadata and baseline state
     for cand in candidates {
         if !seen_pools.insert(cand.pool) {
             continue;
         }
+        discovered_nonzero_pools += 1;
         let pool_id_res: Result<PoolId> = retry_async(max_retries, "PoolMetadata", || async {
             match cand.protocol {
                 PoolProtocol::UniswapV2 => {
@@ -712,8 +810,12 @@ where
         .await;
 
         let pool_id = match pool_id_res {
-            Ok(id) => id,
+            Ok(id) => {
+                identity_validation_passed += 1;
+                id
+            }
             Err(e) => {
+                identity_validation_failed += 1;
                 excluded.push(ExcludedPoolRecord {
                     protocol: cand.protocol_name.to_string(),
                     descriptor: cand.descriptor,
@@ -729,8 +831,12 @@ where
         })
         .await
         {
-            Ok(s) => s,
+            Ok(s) => {
+                baseline_state_fetch_passed += 1;
+                s
+            }
             Err(e) => {
+                baseline_state_fetch_failed += 1;
                 excluded.push(ExcludedPoolRecord {
                     protocol: cand.protocol_name.to_string(),
                     descriptor: cand.descriptor,
@@ -742,6 +848,7 @@ where
         };
 
         if let Err(reason) = validate_pool_state_for_research(&pool_id, &state, weth, usdc) {
+            liquidity_and_tick_validation_excluded += 1;
             excluded.push(ExcludedPoolRecord {
                 protocol: cand.protocol_name.to_string(),
                 descriptor: cand.descriptor,
@@ -750,6 +857,7 @@ where
             });
             continue;
         }
+        liquidity_and_tick_validation_passed += 1;
 
         validated.push(DiscoveredPoolEntry {
             label: cand.label,
@@ -776,12 +884,28 @@ where
         .filter(|(r, _)| r.borrow_token == usdc)
         .count();
 
+    let factory_lookup_complete = failed_lookups == 0;
+    let identity_validation_complete = identity_validation_failed == 0;
+    let baseline_state_fetch_complete = baseline_state_fetch_failed == 0;
+    let registry_fully_complete =
+        factory_lookup_complete && identity_validation_complete && baseline_state_fetch_complete;
+
     let registry_report = RouteRegistryReport {
         chain_id: BASE_CHAIN_ID,
         baseline_block,
-        registry_discovery_complete: failed_lookups == 0,
         attempted_factory_lookups: attempted,
         failed_factory_lookups: failed_lookups,
+        factory_lookup_complete,
+        discovered_nonzero_pools,
+        identity_validation_passed,
+        identity_validation_failed,
+        identity_validation_complete,
+        baseline_state_fetch_passed,
+        baseline_state_fetch_failed,
+        baseline_state_fetch_complete,
+        liquidity_and_tick_validation_passed,
+        liquidity_and_tick_validation_excluded,
+        registry_fully_complete,
         validated_pools: validated.clone(),
         excluded_pools: excluded,
         total_routes: route_preview.len(),
@@ -917,6 +1041,305 @@ fn load_checkpoint_blocks(
     Ok(map)
 }
 
+fn validate_checkpoint_resume(
+    loaded: &mut CheckpointBaseline,
+    expected_chain_id: u64,
+    expected_from_block: u64,
+    expected_baseline_hash: B256,
+    requested_to_block: u64,
+    allow_extend_range: bool,
+    expected_config: &CollectionConfigSnapshot,
+) -> Result<()> {
+    if loaded.chain_id != expected_chain_id {
+        bail!(
+            "Checkpoint chain_id mismatch: expected {expected_chain_id}, found {}",
+            loaded.chain_id
+        );
+    }
+    if loaded.baseline_block != expected_from_block {
+        bail!(
+            "Checkpoint baseline_block mismatch: expected {expected_from_block}, found {}",
+            loaded.baseline_block
+        );
+    }
+    if loaded.baseline_block_hash != expected_baseline_hash {
+        bail!(
+            "Checkpoint baseline_block_hash mismatch: expected {expected_baseline_hash:?}, found {:?}",
+            loaded.baseline_block_hash
+        );
+    }
+    if &loaded.collection_config != expected_config {
+        bail!(
+            "Checkpoint collection_config mismatch: expected {:?}, found {:?}",
+            expected_config,
+            loaded.collection_config
+        );
+    }
+    if loaded.requested_to_block != requested_to_block {
+        if allow_extend_range && requested_to_block > loaded.requested_to_block {
+            loaded.requested_to_block = requested_to_block;
+        } else {
+            bail!(
+                "Checkpoint requested_to_block mismatch: checkpoint has {}, requested {} (pass --allow-extend-range to extend)",
+                loaded.requested_to_block,
+                requested_to_block
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_cached_block_continuity(
+    blk: &RecordedBlockData,
+    expected_block_number: u64,
+    expected_parent_hash: Option<B256>,
+) -> Result<()> {
+    if blk.block_number != expected_block_number {
+        bail!(
+            "Cached block number mismatch: expected {expected_block_number}, found {}",
+            blk.block_number
+        );
+    }
+    if let Some(exp_parent) = expected_parent_hash {
+        if blk.parent_hash != exp_parent {
+            bail!(
+                "Cached block {} parent_hash mismatch: expected {exp_parent:?}, found {:?}",
+                blk.block_number,
+                blk.parent_hash
+            );
+        }
+    }
+    Ok(())
+}
+
+fn token_dir_label(borrow: Address, intermediate: Address) -> String {
+    let label = |a: Address| {
+        let s = format!("{a:#x}");
+        if s.eq_ignore_ascii_case(WETH_BASE) {
+            "WETH".to_string()
+        } else if s.eq_ignore_ascii_case(USDC_BASE) {
+            "USDC".to_string()
+        } else {
+            s
+        }
+    };
+    format!("{}->{}", label(borrow), label(intermediate))
+}
+
+fn protocol_label(p: PoolProtocol) -> &'static str {
+    match p {
+        PoolProtocol::UniswapV2 => "UniswapV2",
+        PoolProtocol::AerodromeV2 => "AerodromeV2",
+        PoolProtocol::UniswapV3 => "UniswapV3",
+        PoolProtocol::AerodromeCL => "AerodromeCL",
+    }
+}
+
+fn compute_quote_coverage_report(
+    dataset: &HistoricalReplayDataset,
+    route_loans: &[(ReplayRouteSpec, Vec<u128>)],
+    missing_blocks: &BTreeMap<u64, String>,
+) -> Result<QuoteCoverageReport> {
+    let mut store = PoolStateStore::new(dataset.chain_id);
+    for init in &dataset.initial_pools {
+        store.initialize_pool(
+            init.id.clone(),
+            init.state.clone(),
+            dataset.baseline_block,
+            dataset.baseline_block_hash,
+        )?;
+    }
+
+    let mut report = QuoteCoverageReport::default();
+
+    let mut record_leg = |proto: PoolProtocol,
+                          dir: &str,
+                          route_sym: &str,
+                          loan_key: &str,
+                          outcome: std::result::Result<(), bool>| {
+        let p_key = protocol_label(proto).to_string();
+        let bump = |b: &mut QuoteCoverageBucket| {
+            b.expected_quote_evaluations += 1;
+            match outcome {
+                Ok(()) => b.successful_exact_block_quotes += 1,
+                Err(true) => b.failed_quotes += 1,
+                Err(false) => b.missing_quotes += 1,
+            }
+        };
+        report.expected_quote_evaluations += 1;
+        match outcome {
+            Ok(()) => report.successful_exact_block_quotes += 1,
+            Err(true) => report.failed_quotes += 1,
+            Err(false) => report.missing_quotes += 1,
+        }
+        bump(report.by_protocol.entry(p_key).or_default());
+        bump(
+            report
+                .by_borrow_direction
+                .entry(dir.to_string())
+                .or_default(),
+        );
+        bump(report.by_route.entry(route_sym.to_string()).or_default());
+        bump(report.by_loan_size.entry(loan_key.to_string()).or_default());
+    };
+
+    for blk in &dataset.blocks {
+        store.apply_block_logs(
+            blk.block_number,
+            blk.block_hash,
+            blk.parent_hash,
+            blk.events.clone(),
+        )?;
+        let quote_map: HashMap<(Address, Address, Address, u128), u128> = blk
+            .recorded_quotes
+            .iter()
+            .filter(|q| {
+                q.chain_id == dataset.chain_id
+                    && q.block_number == blk.block_number
+                    && q.block_hash == blk.block_hash
+                    && q.source == QuoteProvenanceSource::ExactBlockRpcQuoter
+            })
+            .map(|q| {
+                (
+                    (q.pool, q.token_in, q.token_out, q.amount_in_wei),
+                    q.amount_out_wei,
+                )
+            })
+            .collect();
+
+        for (route, loans) in route_loans {
+            let dir = token_dir_label(route.borrow_token, route.intermediate_token);
+            let borrow_prefix = dir.split("->").next().unwrap_or("UNKNOWN");
+            for &loan_wei in loans {
+                let loan_key = format!("{borrow_prefix}:{loan_wei}");
+                let l1_res: Option<u128> = if route.leg1.protocol == PoolProtocol::UniswapV2 {
+                    store
+                        .usable_pool_state(&route.leg1.pool, blk.block_number)
+                        .ok()
+                        .and_then(|rec| {
+                            quote_v2_constant_product_out(
+                                &rec.id,
+                                rec.state.as_ref()?,
+                                route.borrow_token,
+                                route.intermediate_token,
+                                loan_wei,
+                            )
+                            .ok()
+                        })
+                        .filter(|&v| v > 0)
+                } else {
+                    quote_map
+                        .get(&(
+                            route.leg1.pool,
+                            route.borrow_token,
+                            route.intermediate_token,
+                            loan_wei,
+                        ))
+                        .copied()
+                        .filter(|&v| v > 0)
+                };
+
+                record_leg(
+                    route.leg1.protocol,
+                    &dir,
+                    &route.symbol,
+                    &loan_key,
+                    if l1_res.is_some() { Ok(()) } else { Err(true) },
+                );
+
+                if let Some(l1_out) = l1_res {
+                    let l2_ok = if route.leg2.protocol == PoolProtocol::UniswapV2 {
+                        store
+                            .usable_pool_state(&route.leg2.pool, blk.block_number)
+                            .ok()
+                            .and_then(|rec| {
+                                quote_v2_constant_product_out(
+                                    &rec.id,
+                                    rec.state.as_ref()?,
+                                    route.intermediate_token,
+                                    route.borrow_token,
+                                    l1_out,
+                                )
+                                .ok()
+                            })
+                            .is_some_and(|v| v > 0)
+                    } else {
+                        quote_map
+                            .get(&(
+                                route.leg2.pool,
+                                route.intermediate_token,
+                                route.borrow_token,
+                                l1_out,
+                            ))
+                            .copied()
+                            .is_some_and(|v| v > 0)
+                    };
+                    record_leg(
+                        route.leg2.protocol,
+                        &dir,
+                        &route.symbol,
+                        &loan_key,
+                        if l2_ok { Ok(()) } else { Err(true) },
+                    );
+                } else {
+                    record_leg(
+                        route.leg2.protocol,
+                        &dir,
+                        &route.symbol,
+                        &loan_key,
+                        Err(false),
+                    );
+                }
+            }
+        }
+    }
+
+    // Missing blocks contribute missing quote evaluations for both legs.
+    for _missing_b in missing_blocks.keys() {
+        for (route, loans) in route_loans {
+            let dir = token_dir_label(route.borrow_token, route.intermediate_token);
+            let borrow_prefix = dir.split("->").next().unwrap_or("UNKNOWN");
+            for &loan_wei in loans {
+                let loan_key = format!("{borrow_prefix}:{loan_wei}");
+                record_leg(
+                    route.leg1.protocol,
+                    &dir,
+                    &route.symbol,
+                    &loan_key,
+                    Err(false),
+                );
+                record_leg(
+                    route.leg2.protocol,
+                    &dir,
+                    &route.symbol,
+                    &loan_key,
+                    Err(false),
+                );
+            }
+        }
+    }
+
+    let missing_or_failed = report.failed_quotes.saturating_add(report.missing_quotes);
+    report.quote_coverage_rate = shared::historical_replay::RateWithDenominator::from_counts(
+        report.successful_exact_block_quotes,
+        report.expected_quote_evaluations,
+        missing_or_failed,
+    );
+    for b in report.by_protocol.values_mut() {
+        b.finalize();
+    }
+    for b in report.by_borrow_direction.values_mut() {
+        b.finalize();
+    }
+    for b in report.by_route.values_mut() {
+        b.finalize();
+    }
+    for b in report.by_loan_size.values_mut() {
+        b.finalize();
+    }
+    Ok(report)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
@@ -952,32 +1375,37 @@ async fn main() -> Result<()> {
     };
 
     let mut resumed_from_checkpoint = false;
+    let expected_config = CollectionConfigSnapshot::current();
     let baseline = if cli.resume {
         let dir = cli
             .checkpoint_dir
             .as_ref()
             .context("--resume requires --checkpoint-dir")?;
+        let base_blk = retry_async(cli.max_retries, "get_baseline_block", || async {
+            provider
+                .get_block_by_number(from_block.into(), false.into())
+                .await?
+                .with_context(|| format!("Baseline block {from_block} not found"))
+        })
+        .await?;
         if checkpoint_baseline_path(dir).exists() {
-            let loaded = load_checkpoint_baseline(dir)?;
-            if loaded.chain_id != BASE_CHAIN_ID || loaded.baseline_block != from_block {
-                bail!(
-                    "Checkpoint baseline mismatch: expected chain {} block {}, found chain {} block {}",
-                    BASE_CHAIN_ID,
-                    from_block,
-                    loaded.chain_id,
-                    loaded.baseline_block
-                );
+            let mut loaded = load_checkpoint_baseline(dir)?;
+            let prev_to = loaded.requested_to_block;
+            validate_checkpoint_resume(
+                &mut loaded,
+                BASE_CHAIN_ID,
+                from_block,
+                base_blk.header.hash,
+                to_block,
+                cli.allow_extend_range,
+                &expected_config,
+            )?;
+            if loaded.requested_to_block != prev_to {
+                save_checkpoint_baseline(dir, &loaded)?;
             }
             resumed_from_checkpoint = true;
             loaded
         } else {
-            let base_blk = retry_async(cli.max_retries, "get_baseline_block", || async {
-                provider
-                    .get_block_by_number(from_block.into(), false.into())
-                    .await?
-                    .with_context(|| format!("Baseline block {from_block} not found"))
-            })
-            .await?;
             let (_, snapshots, reg_report) =
                 discover_and_validate_pools(&provider, from_block, cli.max_retries).await?;
             let b = CheckpointBaseline {
@@ -985,6 +1413,7 @@ async fn main() -> Result<()> {
                 baseline_block: from_block,
                 baseline_block_hash: base_blk.header.hash,
                 requested_to_block: to_block,
+                collection_config: expected_config,
                 initial_pools: snapshots,
                 registry_report: reg_report,
             };
@@ -1006,6 +1435,7 @@ async fn main() -> Result<()> {
             baseline_block: from_block,
             baseline_block_hash: base_blk.header.hash,
             requested_to_block: to_block,
+            collection_config: expected_config,
             initial_pools: snapshots,
             registry_report: reg_report,
         };
@@ -1069,8 +1499,11 @@ async fn main() -> Result<()> {
     let mut missing_blocks: BTreeMap<u64, String> = BTreeMap::new();
     let mut blocks: Vec<RecordedBlockData> = Vec::new();
 
+    let mut expected_prev_hash: Option<B256> = Some(baseline.baseline_block_hash);
     for b in (from_block + 1)..=to_block {
         if let Some(cached_blk) = existing_blocks.remove(&b) {
+            validate_cached_block_continuity(&cached_blk, b, expected_prev_hash)?;
+            expected_prev_hash = Some(cached_blk.block_hash);
             local_store.apply_block_logs(
                 cached_blk.block_number,
                 cached_blk.block_hash,
@@ -1095,6 +1528,7 @@ async fn main() -> Result<()> {
         {
             Ok(blk) => blk,
             Err(e) => {
+                expected_prev_hash = None;
                 missing_blocks.insert(b, format!("Block header fetch failed: {e}"));
                 continue;
             }
@@ -1121,9 +1555,11 @@ async fn main() -> Result<()> {
             }
         }
         if let Some(e) = logs_err {
+            expected_prev_hash = None;
             missing_blocks.insert(b, format!("get_logs failed: {e}"));
             continue;
         }
+        expected_prev_hash = Some(blk.header.hash);
         raw_logs.sort_by_key(|l| (l.transaction_index.unwrap_or(0), l.log_index.unwrap_or(0)));
 
         let mut events: Vec<PoolLogEvent> = Vec::new();
@@ -1281,16 +1717,8 @@ async fn main() -> Result<()> {
     }
 
     let expected_execution_blocks = to_block.saturating_sub(from_block) as usize;
-    let collection_completeness = CollectionCompletenessReport {
-        requested_from_block: from_block,
-        requested_to_block: to_block,
-        expected_execution_blocks,
-        collected_execution_blocks: blocks.len(),
-        missing_blocks,
-        resumed_from_checkpoint,
-        dataset_complete: blocks.len() == expected_execution_blocks
-            && baseline.registry_report.registry_discovery_complete,
-    };
+    let block_collection_complete =
+        blocks.len() == expected_execution_blocks && missing_blocks.is_empty();
 
     let dataset = HistoricalReplayDataset {
         chain_id: BASE_CHAIN_ID,
@@ -1300,6 +1728,23 @@ async fn main() -> Result<()> {
         blocks,
     };
     let dataset_hash = compute_dataset_hash(&dataset)?;
+    let quote_coverage = compute_quote_coverage_report(&dataset, &route_loans, &missing_blocks)?;
+    let quote_coverage_complete =
+        quote_coverage.failed_quotes == 0 && quote_coverage.missing_quotes == 0;
+    let collection_completeness = CollectionCompletenessReport {
+        requested_from_block: from_block,
+        requested_to_block: to_block,
+        expected_execution_blocks,
+        collected_execution_blocks: dataset.blocks.len(),
+        missing_blocks,
+        resumed_from_checkpoint,
+        block_collection_complete,
+        registry_fully_complete: baseline.registry_report.registry_fully_complete,
+        quote_coverage_complete,
+        overall_dataset_complete: block_collection_complete
+            && baseline.registry_report.registry_fully_complete
+            && quote_coverage_complete,
+    };
 
     if let Some(ds_path) = &cli.dataset_out {
         if let Some(parent) = ds_path.parent() {
@@ -1335,6 +1780,7 @@ async fn main() -> Result<()> {
         dataset_hash,
         replay_manifest_hash: summary.replay_manifest_hash,
         collection_completeness,
+        quote_coverage,
         route_registry: baseline.registry_report,
         summary,
     };
@@ -1483,13 +1929,24 @@ mod tests {
             baseline_block: 100,
             baseline_block_hash: B256::repeat_byte(0xaa),
             requested_to_block: 103,
+            collection_config: CollectionConfigSnapshot::current(),
             initial_pools: vec![],
             registry_report: RouteRegistryReport {
                 chain_id: BASE_CHAIN_ID,
                 baseline_block: 100,
-                registry_discovery_complete: true,
                 attempted_factory_lookups: 12,
                 failed_factory_lookups: 0,
+                factory_lookup_complete: true,
+                discovered_nonzero_pools: 0,
+                identity_validation_passed: 0,
+                identity_validation_failed: 0,
+                identity_validation_complete: true,
+                baseline_state_fetch_passed: 0,
+                baseline_state_fetch_failed: 0,
+                baseline_state_fetch_complete: true,
+                liquidity_and_tick_validation_passed: 0,
+                liquidity_and_tick_validation_excluded: 0,
+                registry_fully_complete: true,
                 validated_pools: vec![],
                 excluded_pools: vec![],
                 total_routes: 0,
@@ -1521,12 +1978,234 @@ mod tests {
         };
         save_checkpoint_block(&dir, &blk_101).unwrap();
 
-        let loaded_base = load_checkpoint_baseline(&dir).unwrap();
+        let mut loaded_base = load_checkpoint_baseline(&dir).unwrap();
         assert_eq!(loaded_base, baseline);
         let loaded_blocks = load_checkpoint_blocks(&dir, 100, 103).unwrap();
         assert_eq!(loaded_blocks.len(), 1);
         assert_eq!(loaded_blocks.get(&101), Some(&blk_101));
 
+        // Exact match succeeds
+        validate_checkpoint_resume(
+            &mut loaded_base,
+            BASE_CHAIN_ID,
+            100,
+            B256::repeat_byte(0xaa),
+            103,
+            false,
+            &CollectionConfigSnapshot::current(),
+        )
+        .unwrap();
+
+        // Mismatched end block without --allow-extend-range fails
+        assert!(validate_checkpoint_resume(
+            &mut loaded_base,
+            BASE_CHAIN_ID,
+            100,
+            B256::repeat_byte(0xaa),
+            105,
+            false,
+            &CollectionConfigSnapshot::current(),
+        )
+        .is_err());
+
+        // Mismatched baseline hash fails
+        assert!(validate_checkpoint_resume(
+            &mut loaded_base,
+            BASE_CHAIN_ID,
+            100,
+            B256::repeat_byte(0xbb),
+            103,
+            false,
+            &CollectionConfigSnapshot::current(),
+        )
+        .is_err());
+
+        // Deliberate range extension succeeds when --allow-extend-range is true
+        validate_checkpoint_resume(
+            &mut loaded_base,
+            BASE_CHAIN_ID,
+            100,
+            B256::repeat_byte(0xaa),
+            105,
+            true,
+            &CollectionConfigSnapshot::current(),
+        )
+        .unwrap();
+        assert_eq!(loaded_base.requested_to_block, 105);
+
+        // Cached block parent-hash continuity check
+        validate_cached_block_continuity(&blk_101, 101, Some(B256::repeat_byte(0xaa))).unwrap();
+        assert!(
+            validate_cached_block_continuity(&blk_101, 101, Some(B256::repeat_byte(0xff))).is_err()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_retry_classification_deterministic_vs_transient() {
+        // "spl" must NOT be treated as a deterministic revert
+        assert_eq!(
+            classify_rpc_error(&anyhow::anyhow!("display error from split stream")),
+            RpcErrorClass::Transient
+        );
+        assert_eq!(
+            classify_rpc_error(&anyhow::anyhow!("HTTP 429 rate limit exceeded")),
+            RpcErrorClass::Transient
+        );
+        assert_eq!(
+            classify_rpc_error(&anyhow::anyhow!("execution reverted: STF")),
+            RpcErrorClass::DeterministicRevert
+        );
+        assert_eq!(
+            classify_rpc_error(&anyhow::Error::msg(
+                "server returned {\"code\":3,\"message\":\"reverted\"}"
+            )),
+            RpcErrorClass::DeterministicRevert
+        );
+
+        let mut revert_calls = 0_usize;
+        let revert_res: Result<()> = retry_async(3, "test_revert", || {
+            revert_calls += 1;
+            async { bail!("execution reverted") }
+        })
+        .await;
+        assert!(revert_res.is_err());
+        assert_eq!(revert_calls, 1);
+
+        let mut transient_calls = 0_usize;
+        let transient_res: Result<u64> = retry_async(2, "test_transient", || {
+            transient_calls += 1;
+            async move {
+                if transient_calls < 2 {
+                    bail!("HTTP 503 service unavailable");
+                }
+                Ok(42)
+            }
+        })
+        .await;
+        assert_eq!(transient_res.unwrap(), 42);
+        assert_eq!(transient_calls, 2);
+    }
+
+    #[test]
+    fn test_quote_coverage_report_accounting() {
+        let weth = Address::from_str(WETH_BASE).unwrap();
+        let usdc = Address::from_str(USDC_BASE).unwrap();
+        let p_v2 = Address::repeat_byte(0x11);
+        let p_v3 = Address::repeat_byte(0x12);
+
+        let initial_pools = vec![
+            InitialPoolSnapshot {
+                id: PoolId::new(
+                    BASE_CHAIN_ID,
+                    p_v2,
+                    PoolProtocol::UniswapV2,
+                    weth,
+                    usdc,
+                    Some(30),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap(),
+                state: ProtocolPoolState::UniswapV2 {
+                    reserve0: 100_000_000_000_000_000_000,
+                    reserve1: 300_000_000_000,
+                    block_timestamp_last: 1,
+                },
+            },
+            InitialPoolSnapshot {
+                id: PoolId::new(
+                    BASE_CHAIN_ID,
+                    p_v3,
+                    PoolProtocol::UniswapV3,
+                    weth,
+                    usdc,
+                    None,
+                    Some(500),
+                    None,
+                    Some(10),
+                )
+                .unwrap(),
+                state: ProtocolPoolState::UniswapV3 {
+                    sqrt_price_x96: U256::from(1_u128 << 96),
+                    tick: 0,
+                    liquidity: 1_000_000,
+                    tick_completeness: TickMapCompleteness::Complete {
+                        word_min: 0,
+                        word_max: 0,
+                        initialized_ticks: 0,
+                    },
+                    tick_spacing: 10,
+                    ticks: BTreeMap::new(),
+                },
+            },
+        ];
+
+        let route = ReplayRouteSpec {
+            symbol: "WETH->USDC (UniV2->UniV3(500))".to_string(),
+            lender: "BalancerV2".to_string(),
+            borrow_token: weth,
+            intermediate_token: usdc,
+            leg1: VerifiedSwapLeg {
+                pool: p_v2,
+                protocol: PoolProtocol::UniswapV2,
+                router_or_quoter: Address::repeat_byte(0x21),
+                factory: Address::repeat_byte(0x31),
+                fee_or_tick_spacing: 0,
+                stable: false,
+            },
+            leg2: VerifiedSwapLeg {
+                pool: p_v3,
+                protocol: PoolProtocol::UniswapV3,
+                router_or_quoter: Address::repeat_byte(0x22),
+                factory: Address::repeat_byte(0x32),
+                fee_or_tick_spacing: 500,
+                stable: false,
+            },
+        };
+        let route_loans = vec![(route, vec![10_000_000_000_000_000_u128])];
+        let ds = HistoricalReplayDataset {
+            chain_id: BASE_CHAIN_ID,
+            baseline_block: 100,
+            baseline_block_hash: B256::repeat_byte(0xaa),
+            initial_pools,
+            blocks: vec![RecordedBlockData {
+                block_number: 101,
+                block_hash: B256::repeat_byte(0x01),
+                parent_hash: B256::repeat_byte(0xaa),
+                base_fee_per_gas_wei: Some(1_000_000),
+                estimated_l1_fee_wei: Some(500_000),
+                estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+                financing: BlockFinancingEvidence {
+                    lender: "BalancerV2".to_string(),
+                    block_number: 101,
+                    block_hash: B256::repeat_byte(0x01),
+                    source_contract: Address::ZERO,
+                    fee_evidence: FinancingFeeEvidence::VerifiedOnChain {
+                        fee_bps: 0,
+                        source: "test".to_string(),
+                    },
+                },
+                events: vec![],
+                recorded_quotes: vec![], // leg2 V3 quote missing -> failed_quotes=1
+            }],
+        };
+        let mut missing_blocks = BTreeMap::new();
+        missing_blocks.insert(102, "missing".to_string()); // adds 2 missing quotes
+
+        let cov = compute_quote_coverage_report(&ds, &route_loans, &missing_blocks).unwrap();
+        assert_eq!(cov.expected_quote_evaluations, 4);
+        assert_eq!(cov.successful_exact_block_quotes, 1);
+        assert_eq!(cov.failed_quotes, 1);
+        assert_eq!(cov.missing_quotes, 2);
+        assert_eq!(cov.quote_coverage_rate.denominator, 4);
+        assert_eq!(cov.quote_coverage_rate.missing_data_count, 3);
+        assert_eq!(cov.quote_coverage_rate.rate_bps, Some(2500));
+        assert!(cov.by_protocol.contains_key("UniswapV2"));
+        assert!(cov.by_protocol.contains_key("UniswapV3"));
+        assert!(cov.by_borrow_direction.contains_key("WETH->USDC"));
+        assert!(cov.by_loan_size.contains_key("WETH:10000000000000000"));
     }
 }

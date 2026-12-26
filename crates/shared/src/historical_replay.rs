@@ -179,6 +179,22 @@ pub enum EvaluationClassification {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferencePriceEvidence {
+    pub chain_id: u64,
+    pub block_number: u64,
+    pub block_hash: B256,
+    pub source_pool: Address,
+    pub protocol: PoolProtocol,
+    pub token_in: Address,
+    pub token_out: Address,
+    pub sample_amount_in_wei: u128,
+    pub sample_amount_out_units: u128,
+    pub derived_usdc_per_eth_raw: u128,
+    pub provenance: QuoteProvenanceSource,
+    pub method: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvaluatedCandidateRecord {
     pub observation_block: u64,
     pub execution_block: Option<u64>,
@@ -188,6 +204,8 @@ pub struct EvaluatedCandidateRecord {
     pub route_symbol: String,
     pub loan_amount_wei: u128,
     pub financing_evidence: Option<BlockFinancingEvidence>,
+    #[serde(default)]
+    pub usdc_eth_reference_price: Option<ReferencePriceEvidence>,
     pub outcome_classification: EvaluationClassification,
     pub report: OpportunityVerificationReport,
 }
@@ -275,12 +293,14 @@ pub struct RouteResearchStats {
     pub evaluated: usize,
     pub trailing_without_next_block: usize,
     pub valid_next_block_evaluations: usize,
+    pub missing_data_evaluations: usize,
     pub missing_execution_blocks: usize,
     pub unavailable_pool_state: usize,
     pub financing_evidence_failures: usize,
     pub quote_verification_failures: usize,
     pub genuine_unprofitable: usize,
     pub observation_spreads: usize,
+    pub missing_observation_quotes: usize,
     pub observation_spread_rate: RateWithDenominator,
     pub spreads_persisting_to_next_block: usize,
     pub spreads_vanished_before_next_block: usize,
@@ -297,6 +317,7 @@ pub struct DirectionResearchStats {
     pub valid_next_block_evaluations: usize,
     pub missing_data_evaluations: usize,
     pub observation_spreads: usize,
+    pub missing_observation_quotes: usize,
     pub observation_spread_rate: RateWithDenominator,
     pub spreads_persisting_to_next_block: usize,
     pub spreads_vanished_before_next_block: usize,
@@ -470,6 +491,7 @@ pub fn summarize_replay_report_with_window(
     let mut genuine_unprofitable_outcomes = 0_usize;
 
     let mut observation_spreads = 0_usize;
+    let mut missing_observation_quotes = 0_usize;
     let mut execution_gross_spreads = 0_usize;
     let mut spreads_persisting_to_next_block = 0_usize;
     let mut spreads_vanished_before_next_block = 0_usize;
@@ -530,6 +552,7 @@ pub fn summarize_replay_report_with_window(
             l_stats.valid_next_block_evaluations += 1;
             w_stats.valid_next_block_evaluations += 1;
         } else {
+            r_stats.missing_data_evaluations += 1;
             d_stats.missing_data_evaluations += 1;
             l_stats.missing_data_evaluations += 1;
             w_stats.missing_data_evaluations += 1;
@@ -548,6 +571,7 @@ pub fn summarize_replay_report_with_window(
                 unavailable_pool_state += 1;
                 r_stats.unavailable_pool_state += 1;
                 if has_valid_next {
+                    r_stats.missing_data_evaluations += 1;
                     d_stats.missing_data_evaluations += 1;
                     l_stats.missing_data_evaluations += 1;
                     w_stats.missing_data_evaluations += 1;
@@ -557,6 +581,7 @@ pub fn summarize_replay_report_with_window(
                 financing_evidence_failures += 1;
                 r_stats.financing_evidence_failures += 1;
                 if has_valid_next {
+                    r_stats.missing_data_evaluations += 1;
                     d_stats.missing_data_evaluations += 1;
                     l_stats.missing_data_evaluations += 1;
                     w_stats.missing_data_evaluations += 1;
@@ -566,6 +591,7 @@ pub fn summarize_replay_report_with_window(
                 quote_verification_failures += 1;
                 r_stats.quote_verification_failures += 1;
                 if has_valid_next {
+                    r_stats.missing_data_evaluations += 1;
                     d_stats.missing_data_evaluations += 1;
                     l_stats.missing_data_evaluations += 1;
                     w_stats.missing_data_evaluations += 1;
@@ -574,6 +600,7 @@ pub fn summarize_replay_report_with_window(
             EvaluationClassification::IncompleteCostEvidence => {
                 incomplete_cost_evidence += 1;
                 if has_valid_next {
+                    r_stats.missing_data_evaluations += 1;
                     d_stats.missing_data_evaluations += 1;
                     l_stats.missing_data_evaluations += 1;
                     w_stats.missing_data_evaluations += 1;
@@ -585,6 +612,12 @@ pub fn summarize_replay_report_with_window(
             }
             EvaluationClassification::VerifiedProfitableHypothetical
             | EvaluationClassification::OtherPolicyRejection => {}
+        }
+
+        if rec.observation_leg2_out_wei.is_none() {
+            missing_observation_quotes += 1;
+            r_stats.missing_observation_quotes += 1;
+            d_stats.missing_observation_quotes += 1;
         }
 
         let obs_spread_units = rec
@@ -675,30 +708,43 @@ pub fn summarize_replay_report_with_window(
     }
 
     for r_stats in per_route.values_mut() {
-        let missing = r_stats
+        let obs_denom = r_stats
             .evaluated
-            .saturating_sub(r_stats.valid_next_block_evaluations);
-        r_stats.observation_spread_rate =
-            RateWithDenominator::from_counts(r_stats.observation_spreads, r_stats.evaluated, 0);
+            .saturating_sub(r_stats.missing_observation_quotes);
+        r_stats.observation_spread_rate = RateWithDenominator::from_counts(
+            r_stats.observation_spreads,
+            obs_denom,
+            r_stats.missing_observation_quotes,
+        );
         let evaluable_obs_spreads = r_stats
             .spreads_persisting_to_next_block
             .saturating_add(r_stats.spreads_vanished_before_next_block);
         r_stats.spread_persistence_rate = RateWithDenominator::from_counts(
             r_stats.spreads_persisting_to_next_block,
             evaluable_obs_spreads,
-            r_stats
-                .observation_spreads_unevaluable_at_next_block
-                .max(missing.min(r_stats.observation_spreads_unevaluable_at_next_block)),
+            r_stats.observation_spreads_unevaluable_at_next_block,
         );
     }
 
     for d_stats in per_direction.values_mut() {
-        d_stats.observation_spread_rate =
-            RateWithDenominator::from_counts(d_stats.observation_spreads, d_stats.evaluated, 0);
+        let obs_denom = d_stats
+            .evaluated
+            .saturating_sub(d_stats.missing_observation_quotes);
+        d_stats.observation_spread_rate = RateWithDenominator::from_counts(
+            d_stats.observation_spreads,
+            obs_denom,
+            d_stats.missing_observation_quotes,
+        );
     }
 
-    let observation_spread_rate =
-        RateWithDenominator::from_counts(observation_spreads, report.candidates_evaluated, 0);
+    let obs_denom = report
+        .candidates_evaluated
+        .saturating_sub(missing_observation_quotes);
+    let observation_spread_rate = RateWithDenominator::from_counts(
+        observation_spreads,
+        obs_denom,
+        missing_observation_quotes,
+    );
     let evaluable_spreads =
         spreads_persisting_to_next_block.saturating_add(spreads_vanished_before_next_block);
     let spread_persistence_rate = RateWithDenominator::from_counts(
@@ -1095,52 +1141,95 @@ fn classify_verdict(verdict: &VerificationVerdict) -> EvaluationClassification {
     }
 }
 
-fn estimate_usdc_per_eth_raw_at_block(
-    store: &PoolStateStore,
+const REF_WETH_MIN_IN_WEI: u128 = 1_000_000_000_000_000; // 0.001 WETH
+const REF_WETH_MAX_IN_WEI: u128 = 100_000_000_000_000_000; // 0.10 WETH
+const REF_PRICE_MAX_DIVERGENCE_BPS: u128 = 500; // 5% max cross-pool spread
+
+/// Deterministically selects an execution-block USDC/ETH reference price from recorded
+/// `ExactBlockRpcQuoter` WETH->USDC quotes at `exec_blk`, independent of quote ordering.
+/// Rejects stale, synthetic, slippage-heavy (>0.10 WETH), or cross-pool inconsistent (>5%) prices.
+pub fn select_execution_block_usdc_eth_reference_price(
+    chain_id: u64,
     exec_blk: &RecordedBlockData,
-) -> Option<u128> {
+) -> std::result::Result<ReferencePriceEvidence, String> {
     let weth = "0x4200000000000000000000000000000000000006";
     let usdc = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+
+    // Pick each pool's smallest valid reference quote (least slippage), keyed by pool address.
+    let mut best_per_pool: BTreeMap<Address, (&RecordedPairQuote, u128)> = BTreeMap::new();
     for q in &exec_blk.recorded_quotes {
-        if q.source == QuoteProvenanceSource::ExactBlockRpcQuoter
-            && format!("{:#x}", q.token_in).eq_ignore_ascii_case(weth)
-            && format!("{:#x}", q.token_out).eq_ignore_ascii_case(usdc)
-            && q.amount_in_wei > 0
-            && q.amount_out_wei > 0
+        if q.chain_id != chain_id
+            || q.block_number != exec_blk.block_number
+            || q.block_hash != exec_blk.block_hash
+            || q.source != QuoteProvenanceSource::ExactBlockRpcQuoter
+            || !format!("{:#x}", q.token_in).eq_ignore_ascii_case(weth)
+            || !format!("{:#x}", q.token_out).eq_ignore_ascii_case(usdc)
+            || q.amount_in_wei < REF_WETH_MIN_IN_WEI
+            || q.amount_in_wei > REF_WETH_MAX_IN_WEI
+            || q.amount_out_wei == 0
         {
-            let scaled = U256::from(q.amount_out_wei)
-                .checked_mul(U256::from(1_000_000_000_000_000_000_u128))?;
-            return u128::try_from(scaled / U256::from(q.amount_in_wei)).ok();
+            continue;
+        }
+        let Some(scaled) =
+            U256::from(q.amount_out_wei).checked_mul(U256::from(1_000_000_000_000_000_000_u128))
+        else {
+            continue;
+        };
+        let Ok(rate) = u128::try_from(scaled / U256::from(q.amount_in_wei)) else {
+            continue;
+        };
+        if rate == 0 {
+            continue;
+        }
+        best_per_pool
+            .entry(q.pool)
+            .and_modify(|existing| {
+                if (q.amount_in_wei, rate) < (existing.0.amount_in_wei, existing.1) {
+                    *existing = (q, rate);
+                }
+            })
+            .or_insert((q, rate));
+    }
+
+    if best_per_pool.is_empty() {
+        return Err("USDC_ETH_REFERENCE_PRICE_UNAVAILABLE".to_string());
+    }
+
+    let mut candidates: Vec<(&RecordedPairQuote, u128)> = best_per_pool.into_values().collect();
+    candidates.sort_by_key(|(q, rate)| (*rate, q.pool));
+
+    let min_rate = candidates[0].1;
+    let max_rate = candidates[candidates.len() - 1].1;
+    let lhs = U256::from(max_rate).checked_mul(U256::from(10_000_u128));
+    let rhs =
+        U256::from(min_rate).checked_mul(U256::from(10_000_u128 + REF_PRICE_MAX_DIVERGENCE_BPS));
+    match (lhs, rhs) {
+        (Some(l), Some(r)) if l <= r => {}
+        _ => {
+            return Err(format!(
+                "USDC_ETH_REFERENCE_PRICE_INCONSISTENT(min={min_rate},max={max_rate})"
+            ));
         }
     }
-    for rec in store.usable_pools_at(exec_blk.block_number) {
-        let t0 = format!("{:#x}", rec.id.token0);
-        let t1 = format!("{:#x}", rec.id.token1);
-        if let Some(
-            ProtocolPoolState::UniswapV2 {
-                reserve0, reserve1, ..
-            }
-            | ProtocolPoolState::AerodromeV2 {
-                reserve0, reserve1, ..
-            },
-        ) = &rec.state
-        {
-            let (r_weth, r_usdc) = if t0.eq_ignore_ascii_case(weth) && t1.eq_ignore_ascii_case(usdc)
-            {
-                (*reserve0, *reserve1)
-            } else if t0.eq_ignore_ascii_case(usdc) && t1.eq_ignore_ascii_case(weth) {
-                (*reserve1, *reserve0)
-            } else {
-                continue;
-            };
-            if r_weth > 0 && r_usdc > 0 {
-                let scaled =
-                    U256::from(r_usdc).checked_mul(U256::from(1_000_000_000_000_000_000_u128))?;
-                return u128::try_from(scaled / U256::from(r_weth)).ok();
-            }
-        }
-    }
-    None
+
+    let (chosen_q, chosen_rate) = candidates[candidates.len() / 2];
+    Ok(ReferencePriceEvidence {
+        chain_id,
+        block_number: exec_blk.block_number,
+        block_hash: exec_blk.block_hash,
+        source_pool: chosen_q.pool,
+        protocol: chosen_q.protocol,
+        token_in: chosen_q.token_in,
+        token_out: chosen_q.token_out,
+        sample_amount_in_wei: chosen_q.amount_in_wei,
+        sample_amount_out_units: chosen_q.amount_out_wei,
+        derived_usdc_per_eth_raw: chosen_rate,
+        provenance: chosen_q.source,
+        method: format!(
+            "MedianExactBlockRpcQuoter(pools={},in_range=0.001..=0.10WETH)",
+            candidates.len()
+        ),
+    })
 }
 
 fn scale_eth_wei_to_usdc_raw_ceil(eth_wei: u128, usdc_per_eth_raw: u128) -> Option<u128> {
@@ -1189,25 +1278,29 @@ fn scale_reconstructed_amount(
 }
 
 fn resolve_cost_for_borrow_token(
-    store: &PoolStateStore,
+    chain_id: u64,
     exec_blk: &RecordedBlockData,
     borrow_token: Address,
     eth_cost: &TransactionCostBreakdown,
-) -> TransactionCostBreakdown {
+) -> (TransactionCostBreakdown, Option<ReferencePriceEvidence>) {
     if !format!("{borrow_token:#x}")
         .eq_ignore_ascii_case("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913")
     {
-        return eth_cost.clone();
+        return (eth_cost.clone(), None);
     }
-    let Some(usdc_per_eth) = estimate_usdc_per_eth_raw_at_block(store, exec_blk) else {
-        let mut missing_cost = eth_cost.clone();
-        missing_cost.total_actual_only_wei = None;
-        missing_cost.total_with_estimates_wei = None;
-        missing_cost.completeness = CostCompleteness::Incomplete {
-            missing: vec!["USDC_PER_ETH_CONVERSION_RATE_UNAVAILABLE".to_string()],
-        };
-        return missing_cost;
+    let ref_ev = match select_execution_block_usdc_eth_reference_price(chain_id, exec_blk) {
+        Ok(ev) => ev,
+        Err(reason) => {
+            let mut missing_cost = eth_cost.clone();
+            missing_cost.total_actual_only_wei = None;
+            missing_cost.total_with_estimates_wei = None;
+            missing_cost.completeness = CostCompleteness::Incomplete {
+                missing: vec![reason],
+            };
+            return (missing_cost, None);
+        }
     };
+    let usdc_per_eth = ref_ev.derived_usdc_per_eth_raw;
     let mut converted = eth_cost.clone();
     converted.l2_execution_fee =
         scale_reconstructed_amount(&eth_cost.l2_execution_fee, usdc_per_eth);
@@ -1218,7 +1311,7 @@ fn resolve_cost_for_borrow_token(
     converted.total_with_estimates_wei = eth_cost
         .total_with_estimates_wei
         .and_then(|v| scale_eth_wei_to_usdc_raw_ceil(v, usdc_per_eth));
-    converted
+    (converted, Some(ref_ev))
 }
 
 #[derive(Serialize)]
@@ -1485,6 +1578,7 @@ fn replay_historical_dataset_with_route_loans_inner(
                         route_symbol: route.symbol.clone(),
                         loan_amount_wei: loan_wei,
                         financing_evidence: None,
+                        usdc_eth_reference_price: None,
                         outcome_classification,
                         report: rep,
                     });
@@ -1492,8 +1586,8 @@ fn replay_historical_dataset_with_route_loans_inner(
                 };
 
                 let base_exec_cost = build_block_cost(dataset.chain_id, exec_blk, cost_assumptions);
-                let exec_cost = resolve_cost_for_borrow_token(
-                    &store,
+                let (exec_cost, usdc_eth_reference_price) = resolve_cost_for_borrow_token(
+                    dataset.chain_id,
                     exec_blk,
                     route.borrow_token,
                     &base_exec_cost,
@@ -1692,6 +1786,7 @@ fn replay_historical_dataset_with_route_loans_inner(
                     route_symbol: route.symbol.clone(),
                     loan_amount_wei: loan_wei,
                     financing_evidence: Some(exec_blk.financing.clone()),
+                    usdc_eth_reference_price,
                     outcome_classification,
                     report,
                 });
@@ -2685,7 +2780,18 @@ mod tests {
                     estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
                     financing: mk_fin(101, 0),
                     events: vec![],
-                    recorded_quotes: vec![],
+                    recorded_quotes: vec![RecordedPairQuote {
+                        chain_id: 8453,
+                        block_number: 101,
+                        block_hash: hash(101),
+                        pool: addr(0x99),
+                        protocol: PoolProtocol::UniswapV3,
+                        token_in: weth,
+                        token_out: usdc,
+                        amount_in_wei: 10_000_000_000_000_000,
+                        amount_out_wei: 30_000_000,
+                        source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+                    }],
                 },
                 RecordedBlockData {
                     block_number: 102,
@@ -2696,7 +2802,18 @@ mod tests {
                     estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
                     financing: mk_fin(102, 0),
                     events: vec![],
-                    recorded_quotes: vec![],
+                    recorded_quotes: vec![RecordedPairQuote {
+                        chain_id: 8453,
+                        block_number: 102,
+                        block_hash: hash(102),
+                        pool: addr(0x99),
+                        protocol: PoolProtocol::UniswapV3,
+                        token_in: weth,
+                        token_out: usdc,
+                        amount_in_wei: 10_000_000_000_000_000,
+                        amount_out_wei: 30_000_000,
+                        source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+                    }],
                 },
                 RecordedBlockData {
                     block_number: 103,
@@ -2707,7 +2824,18 @@ mod tests {
                     estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
                     financing: mk_fin(103, 0),
                     events: vec![],
-                    recorded_quotes: vec![],
+                    recorded_quotes: vec![RecordedPairQuote {
+                        chain_id: 8453,
+                        block_number: 103,
+                        block_hash: hash(103),
+                        pool: addr(0x99),
+                        protocol: PoolProtocol::UniswapV3,
+                        token_in: weth,
+                        token_out: usdc,
+                        amount_in_wei: 10_000_000_000_000_000,
+                        amount_out_wei: 30_000_000,
+                        source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+                    }],
                 },
             ],
         };
@@ -2772,5 +2900,117 @@ mod tests {
             .contains_key("WETH:10000000000000000"));
         assert!(summary.per_loan_size_wei.contains_key("USDC:100000000"));
         assert_eq!(summary.per_time_window.len(), 2);
+    }
+
+    #[test]
+    fn test_usdc_reference_price_order_independence_invalid_and_rounding() {
+        use std::str::FromStr;
+        let weth = Address::from_str("0x4200000000000000000000000000000000000006").unwrap();
+        let usdc = Address::from_str("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913").unwrap();
+        let p_a = addr(0x41);
+        let p_b = addr(0x42);
+
+        let q_a = RecordedPairQuote {
+            chain_id: 8453,
+            block_number: 200,
+            block_hash: hash(200),
+            pool: p_a,
+            protocol: PoolProtocol::UniswapV3,
+            token_in: weth,
+            token_out: usdc,
+            amount_in_wei: 10_000_000_000_000_000, // 0.01 WETH
+            amount_out_wei: 30_000_000,            // 3000 USDC/ETH
+            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+        };
+        let q_b = RecordedPairQuote {
+            chain_id: 8453,
+            block_number: 200,
+            block_hash: hash(200),
+            pool: p_b,
+            protocol: PoolProtocol::AerodromeCL,
+            token_in: weth,
+            token_out: usdc,
+            amount_in_wei: 10_000_000_000_000_000,
+            amount_out_wei: 30_100_000, // 3010 USDC/ETH (within 5%)
+            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+        };
+        let q_slippage = RecordedPairQuote {
+            chain_id: 8453,
+            block_number: 200,
+            block_hash: hash(200),
+            pool: addr(0x43),
+            protocol: PoolProtocol::UniswapV3,
+            token_in: weth,
+            token_out: usdc,
+            amount_in_wei: 500_000_000_000_000_000, // 0.50 WETH -> excluded
+            amount_out_wei: 1_000_000_000,
+            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+        };
+        let q_synthetic = RecordedPairQuote {
+            chain_id: 8453,
+            block_number: 200,
+            block_hash: hash(200),
+            pool: addr(0x44),
+            protocol: PoolProtocol::UniswapV3,
+            token_in: weth,
+            token_out: usdc,
+            amount_in_wei: 10_000_000_000_000_000,
+            amount_out_wei: 99_000_000,
+            source: QuoteProvenanceSource::SyntheticOrUnverified, // excluded
+        };
+
+        let mut blk1 = RecordedBlockData {
+            block_number: 200,
+            block_hash: hash(200),
+            parent_hash: hash(199),
+            base_fee_per_gas_wei: Some(5_000_000),
+            estimated_l1_fee_wei: Some(1_000_000_000),
+            estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+            financing: mk_fin(200, 0),
+            events: vec![],
+            recorded_quotes: vec![
+                q_a.clone(),
+                q_b.clone(),
+                q_slippage.clone(),
+                q_synthetic.clone(),
+            ],
+        };
+        let mut blk2 = blk1.clone();
+        blk2.recorded_quotes = vec![q_synthetic, q_b.clone(), q_slippage, q_a.clone()];
+
+        let ev1 = select_execution_block_usdc_eth_reference_price(8453, &blk1).unwrap();
+        let ev2 = select_execution_block_usdc_eth_reference_price(8453, &blk2).unwrap();
+        assert_eq!(ev1, ev2);
+        assert_eq!(ev1.derived_usdc_per_eth_raw, 3_010_000_000);
+        assert_eq!(ev1.source_pool, p_b);
+
+        // Missing quotes -> error
+        blk1.recorded_quotes.clear();
+        assert_eq!(
+            select_execution_block_usdc_eth_reference_price(8453, &blk1).unwrap_err(),
+            "USDC_ETH_REFERENCE_PRICE_UNAVAILABLE"
+        );
+
+        // Cross-pool >5% divergence -> error
+        let q_outlier = RecordedPairQuote {
+            chain_id: 8453,
+            block_number: 200,
+            block_hash: hash(200),
+            pool: addr(0x45),
+            protocol: PoolProtocol::AerodromeCL,
+            token_in: weth,
+            token_out: usdc,
+            amount_in_wei: 10_000_000_000_000_000,
+            amount_out_wei: 40_000_000, // 4000 USDC/ETH (>5% vs 3000)
+            source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+        };
+        blk1.recorded_quotes = vec![q_a, q_outlier];
+        assert!(select_execution_block_usdc_eth_reference_price(8453, &blk1)
+            .unwrap_err()
+            .contains("USDC_ETH_REFERENCE_PRICE_INCONSISTENT"));
+
+        // Conservative ceiling rounding: 1 wei * 3_000_000_000 / 1e18 -> rounds up to 1 raw unit
+        assert_eq!(scale_eth_wei_to_usdc_raw_ceil(1, 3_000_000_000), Some(1));
+        assert_eq!(scale_eth_wei_to_usdc_raw_ceil(0, 3_000_000_000), Some(0));
     }
 }
