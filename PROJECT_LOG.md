@@ -1342,3 +1342,31 @@
   - **Stage B:** `132` directional routes, `52,800` local evaluations in `2,074 ms` (`25,458 evals/sec`), `0` positive-gross candidates.
   - **Public RPC Rate-Limit Observations:** `https://base-rpc.publicnode.com` empirically enforced `-32007` (`25/second request limit reached`) and `-32011` (`request limit reached` rolling IP/log quota); `https://base-mainnet.public.blastapi.io` enforced a `10`-block maximum range on `eth_getLogs` (`-32600`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, no extended 30-day collection started.
+
+---
+
+### Step 113 — Phase 0.8.0.2.2.1: CL Word-Boundary Parity, Stage A State Reconstruction Validation, Separate Stage B Historical/CPU Metrics, and Multi-Batch Benchmarks
+- **Code Commit:** `905c7f6`
+- **CI Run:** `51989983314` (`Rust Test Suite`: passed in 1m27s, `Foundry Test Suite`: passed in 21s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --workspace --locked --offline`: `166` passed, `0` failed, `0` ignored (`70` in `shared`, including `test_cl_uninitialized_word_boundary_exact_wei_parity_regression`).
+  - `cargo build --release --workspace --locked --offline`: passed.
+- **Root-Cause Fix for Aerodrome CL Parity (`crates/shared/src/local_quoter.rs`):**
+  - Identified that `quote_cl_exact_input_single` skipped intermediate uninitialized `TickBitmap` word boundaries (`256 * tick_spacing`), omitting the per-step `amountIn` / `feeAmount` rounding that `CLPool.swap()` / `TickBitmap.nextInitializedTickWithinOneWord()` performs at each word boundary.
+  - Updated `quote_cl_exact_input_single` to step one `TickBitmap` word at a time and added `test_cl_uninitialized_word_boundary_exact_wei_parity_regression` covering the exact `0xdbc699...` block `75586649` case (`62,445,640,276,800,013` wei).
+  - Live parity at block `75593724` across all `12` validated WETH/USDC pools (`24` directional legs): **`24 / 24` exact-wei matches** (`parity_max_diff_bps_x100: 0`).
+- **Stage A State Reconstruction & Exact-Block RPC Validation (`bot/src/bin/phase_0_8_research.rs`, `reports/phase_0_8_0_2_2_smoke_benchmark.json`):**
+  - Decoded `136` `Swap`/`Sync`/`Mint`/`Burn` events from `154` logs (`100` `eth_getLogs` calls), ordered canonically by `(block_number, tx_index, log_index)`, and reconstructed `500` distinct block states (`75593725..=75594224`, `stage_a_state_reconstruction_ok: true`).
+  - Validated reconstructed states against `fetch_pool_state_at_block` + `compare_pool_states` across all 4 protocol families (`UniswapV2`, `AerodromeV2`, `UniswapV3`, `AerodromeCL`) at midpoint (`75593974`) and end (`75594224`): **`8 / 8` matched (`0` mismatches)**.
+- **Separated Stage B Historical Evaluation vs Repeated-State CPU Microbenchmark:**
+  - `stage_b_historical_weth_borrow`: `500` distinct reconstructed blocks × `132` routes × `4` WETH loan sizes = `264,000` evaluations (`8` positive-gross candidates, `263,992` rejected, `0` incomplete skips, `12,262 ms`).
+  - `stage_b_historical_usdc_borrow`: `500` distinct reconstructed blocks × `132` routes × `4` USDC loan sizes = `264,000` evaluations (`8` positive-gross candidates, `263,992` rejected, `0` incomplete skips, `12,662 ms`).
+  - `stage_b_rpc_verified_candidates`: `10 / 10` sampled positive-gross historical candidates verified via `quote_leg_at_block` (`0` `SkippedDependency`).
+  - `cpu_microbenchmark_repeated_state` (explicitly separate, not historical replay): `132` routes × `4` sizes × `100` passes = `52,800` evaluations in `2,503 ms` (`21,094 evals/sec`).
+- **Multi-Batch JSON-RPC Benchmarks (`eth_getBlockByNumber`, `base-mainnet.public.blastapi.io`):**
+  - `batch_size=10` (`10` batches, `100` reqs): `p50=568 ms`, `p95=794 ms`, `p99=794 ms`, `10 rps`, `0` errors.
+  - `batch_size=20` (`10` batches, `200` reqs): `p50=655 ms`, `p95=849 ms`, `p99=849 ms`, `15 rps`, `0` errors.
+  - `batch_size=50` (`6` batches, `300` reqs): `p50=710 ms`, `p95=760 ms`, `p99=760 ms`, `21 rps`, `0` errors.
+  - `batch_size=100` (`5` batches, `500` reqs): `p50=742 ms`, `p95=799 ms`, `p99=799 ms`, `26 rps`, `0` errors.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection not started pending review.
