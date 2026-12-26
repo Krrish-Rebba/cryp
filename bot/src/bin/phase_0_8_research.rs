@@ -13,11 +13,18 @@ use shared::historical_replay::{
     QuoteProvenanceSource, RecordedBlockData, RecordedPairQuote, ReplayCostAssumptions,
     ReplayRouteSpec, ResearchSummary,
 };
+use shared::local_quoter::{
+    quote_pool_local, validate_local_quote_against_rpc, LocalPoolParams, LocalQuoteParityReport,
+};
 use shared::opportunity_verifier::{quote_leg_at_block, VerificationPolicy, VerifiedSwapLeg};
 use shared::pool_state::{
     decode_pool_log, fetch_pool_state_at_block, IAerodromeCLPoolState, IAerodromeV2PoolState,
     IUniswapV2PairState, IUniswapV3PoolState, PoolId, PoolLogEvent, PoolProtocol, PoolStateStore,
     ProtocolPoolState, TickMapCompleteness,
+};
+use shared::rpc_batch::{
+    verify_leg_pool_deployment_cached, AdaptiveBatchScheduler, BatchBenchmarkStats, BatchRpcConfig,
+    DeploymentCacheStats, DeploymentIdentityCache,
 };
 use shared::tx_cost::{CostSource, IGasPriceOracleCost, BASE_GAS_PRICE_ORACLE_ADDRESS};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -66,6 +73,12 @@ sol! {
     #[sol(rpc)]
     interface IAeroV2FactoryResearch {
         function getPool(address tokenA, address tokenB, bool stable) external view returns (address pool);
+        function getFee(address pool, bool stable) external view returns (uint256);
+    }
+
+    #[sol(rpc)]
+    interface IAeroClPoolFeeResearch {
+        function fee() external view returns (uint24);
     }
 
     #[sol(rpc)]
@@ -94,6 +107,8 @@ struct CliArgs {
     allow_extend_range: bool,
     dataset_out: Option<PathBuf>,
     summary_out: Option<PathBuf>,
+    smoke_benchmark: bool,
+    benchmark_out: Option<PathBuf>,
 }
 
 fn parse_cli_args<I, S>(args: I) -> Result<CliArgs>
@@ -114,6 +129,8 @@ where
     let mut allow_extend_range = false;
     let mut dataset_out = None;
     let mut summary_out = None;
+    let mut smoke_benchmark = false;
+    let mut benchmark_out = None;
 
     let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
     let mut i = 1;
@@ -197,6 +214,15 @@ where
                     items.get(i).context("--summary-out requires a path")?,
                 ));
             }
+            "--smoke-benchmark" => {
+                smoke_benchmark = true;
+            }
+            "--benchmark-out" => {
+                i += 1;
+                benchmark_out = Some(PathBuf::from(
+                    items.get(i).context("--benchmark-out requires a path")?,
+                ));
+            }
             other => bail!("Unknown argument '{other}'"),
         }
         i += 1;
@@ -222,6 +248,8 @@ where
         allow_extend_range,
         dataset_out,
         summary_out,
+        smoke_benchmark,
+        benchmark_out,
     })
 }
 
@@ -1782,6 +1810,10 @@ async fn main() -> Result<()> {
         }
     };
 
+    if cli.smoke_benchmark {
+        return run_stage_ab_smoke_benchmark(&provider, &cli, from_block, to_block).await;
+    }
+
     let mut resumed_from_checkpoint = false;
     let expected_config = CollectionConfigSnapshot::current();
     let baseline = if cli.resume {
@@ -2204,6 +2236,564 @@ async fn main() -> Result<()> {
     }
     println!("{artifact_json}");
 
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SmokeBenchmarkReport {
+    chain_id: u64,
+    from_block: u64,
+    to_block: u64,
+    block_count: u64,
+    rpc_url_redacted: String,
+    validated_pool_count: usize,
+    identity_cache_stats: DeploymentCacheStats,
+    parity_reports: Vec<LocalQuoteParityReport>,
+    parity_skipped_incomplete_ticks: usize,
+    parity_exact_matches: usize,
+    parity_max_diff_bps_x100: u128,
+    batch_benchmarks: Vec<BatchBenchmarkStats>,
+    stage_a_header_batches: usize,
+    stage_a_headers_verified: usize,
+    stage_a_continuity_ok: bool,
+    stage_a_get_logs_calls: usize,
+    stage_a_total_logs: usize,
+    stage_a_wall_ms: u64,
+    stage_b_routes_count: usize,
+    stage_b_local_evaluations: usize,
+    stage_b_local_eval_wall_ms: u64,
+    stage_b_local_evals_per_sec: u64,
+    stage_b_positive_gross_candidates: usize,
+    stage_b_prefilter_rejected: usize,
+    stage_b_rpc_verified_candidates: usize,
+    stage_b_rpc_skipped_dependency: usize,
+    stage_b_wall_ms: u64,
+}
+
+async fn resolve_exact_pool_fee<P, T>(
+    provider: &P,
+    entry: &DiscoveredPoolEntry,
+    block_id: BlockId,
+    max_retries: usize,
+) -> Result<u32>
+where
+    P: Provider<T> + Clone,
+    T: alloy::transports::Transport + Clone,
+{
+    match entry.pool_id.protocol {
+        PoolProtocol::UniswapV2 => Ok(entry.pool_id.fee_bps.unwrap_or(30)),
+        PoolProtocol::UniswapV3 => {
+            Ok(u32::try_from(entry.leg.fee_or_tick_spacing)
+                .context("Invalid UniswapV3 fee tier")?)
+        }
+        PoolProtocol::AerodromeV2 => {
+            let factory = IAeroV2FactoryResearch::new(entry.leg.factory, provider);
+            let stable = entry.pool_id.stable.unwrap_or(false);
+            let fee = retry_async(max_retries, "aero_v2_get_fee", || async {
+                Ok(factory
+                    .getFee(entry.pool_id.address, stable)
+                    .block(block_id)
+                    .call()
+                    .await?
+                    ._0)
+            })
+            .await?;
+            Ok(u32::try_from(fee).context("AerodromeV2 fee overflows u32")?)
+        }
+        PoolProtocol::AerodromeCL => {
+            let pool = IAeroClPoolFeeResearch::new(entry.pool_id.address, provider);
+            let fee = retry_async(max_retries, "aero_cl_fee", || async {
+                Ok(pool.fee().block(block_id).call().await?._0)
+            })
+            .await?;
+            Ok(u32::from(fee.to::<u32>()))
+        }
+    }
+}
+
+async fn benchmark_header_batch_size<P, T>(
+    provider: &P,
+    start_block: u64,
+    total_requests: usize,
+    batch_size: usize,
+) -> Result<BatchBenchmarkStats>
+where
+    P: Provider<T> + Clone,
+    T: alloy::transports::Transport + Clone,
+{
+    let min_pace = ((batch_size as u64) * 50).max(500);
+    let cfg = BatchRpcConfig {
+        batch_size,
+        max_concurrency: 1,
+        min_pacing_ms: min_pace,
+        max_pacing_ms: 8_000,
+    };
+    let scheduler = AdaptiveBatchScheduler::new(&cfg)?;
+    let mut stats = BatchBenchmarkStats {
+        batch_size,
+        total_requests,
+        ..Default::default()
+    };
+
+    let blocks: Vec<u64> = (start_block..start_block + total_requests as u64).collect();
+    for chunk in blocks.chunks(batch_size) {
+        let _permit = scheduler.acquire().await?;
+        let t0 = std::time::Instant::now();
+        let mut batch = alloy::rpc::client::BatchRequest::new(provider.client());
+        let mut waiters = Vec::with_capacity(chunk.len());
+        for &blk in chunk {
+            let tag = format!("0x{blk:x}");
+            let w = batch
+                .add_call::<_, Option<serde_json::Value>>("eth_getBlockByNumber", &(tag, false))?;
+            waiters.push(w);
+        }
+        stats.total_batches += 1;
+        match batch.send().await {
+            Ok(()) => {
+                let elapsed = t0.elapsed().as_millis() as u64;
+                stats.latencies_ms.push(elapsed);
+                let mut had_err = false;
+                for w in waiters {
+                    match w.await {
+                        Ok(Some(val)) => {
+                            stats.succeeded_requests += 1;
+                            if let Ok(bytes) = serde_json::to_vec(&val) {
+                                stats.response_bytes_total += bytes.len() as u64;
+                            }
+                        }
+                        Ok(None) => {
+                            had_err = true;
+                            stats.partial_failed_requests += 1;
+                        }
+                        Err(e) => {
+                            had_err = true;
+                            stats.partial_failed_requests += 1;
+                            let msg = e.to_string().to_lowercase();
+                            if msg.contains("429") || msg.contains("rate") {
+                                stats.rate_limited_errors += 1;
+                            } else if msg.contains("timeout") {
+                                stats.timeout_errors += 1;
+                            } else {
+                                stats.other_errors += 1;
+                            }
+                        }
+                    }
+                }
+                if had_err {
+                    scheduler.record_throttled_or_error();
+                } else {
+                    scheduler.record_clean_batch();
+                }
+            }
+            Err(e) => {
+                let elapsed = t0.elapsed().as_millis() as u64;
+                stats.latencies_ms.push(elapsed);
+                stats.partial_failed_requests += chunk.len();
+                let msg = e.to_string().to_lowercase();
+                if msg.contains("429") || msg.contains("rate") {
+                    stats.rate_limited_errors += 1;
+                } else if msg.contains("timeout") {
+                    stats.timeout_errors += 1;
+                } else {
+                    stats.other_errors += 1;
+                }
+                scheduler.record_throttled_or_error();
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+async fn run_stage_ab_smoke_benchmark<P, T>(
+    provider: &P,
+    cli: &CliArgs,
+    from_block: u64,
+    to_block: u64,
+) -> Result<()>
+where
+    P: Provider<T> + Clone,
+    T: alloy::transports::Transport + Clone,
+{
+    let weth = Address::from_str(WETH_BASE)?;
+    let usdc = Address::from_str(USDC_BASE)?;
+
+    let base_blk = retry_async(cli.max_retries, "get_baseline_block", || async {
+        provider
+            .get_block_by_number(from_block.into(), false.into())
+            .await?
+            .with_context(|| format!("Baseline block {from_block} not found"))
+    })
+    .await?;
+    let base_hash = base_blk.header.hash;
+    let base_block_id = BlockId::Hash(base_hash.into());
+
+    info!(
+        "Phase 0.8.0.2.2 smoke benchmark: blocks {}..={} ({} blocks)",
+        from_block,
+        to_block,
+        to_block.saturating_sub(from_block) + 1
+    );
+
+    let (entries, snapshots, reg_report) =
+        discover_and_validate_pools(provider, from_block, cli.max_retries).await?;
+    if !reg_report.registry_fully_complete {
+        warn!(
+            "Registry discovery reported incomplete: factory_complete={} identity_complete={} state_complete={}",
+            reg_report.factory_lookup_complete,
+            reg_report.identity_validation_complete,
+            reg_report.baseline_state_fetch_complete
+        );
+    }
+
+    // 1. Deployment-Identity Cache verification (pass 1 misses, pass 2 hits)
+    let id_cache = DeploymentIdentityCache::new();
+    for pass in 0..2 {
+        for entry in &entries {
+            verify_leg_pool_deployment_cached(
+                provider,
+                &id_cache,
+                BASE_CHAIN_ID,
+                &entry.leg,
+                weth,
+                usdc,
+                base_block_id,
+            )
+            .await?;
+        }
+        if pass == 0 {
+            info!("Deployment cache pass 1: {:?}", id_cache.stats());
+        }
+    }
+    let identity_cache_stats = id_cache.stats();
+
+    // 2. Live exact-block local-vs-RPC parity check across all validated pools
+    let mut pool_params: HashMap<Address, LocalPoolParams> = HashMap::new();
+    let mut pool_states: HashMap<Address, ProtocolPoolState> = HashMap::new();
+    for snap in &snapshots {
+        pool_states.insert(snap.id.address, snap.state.clone());
+    }
+
+    let mut parity_reports = Vec::new();
+    let mut parity_skipped_incomplete_ticks = 0usize;
+    let mut parity_exact_matches = 0usize;
+    let mut parity_max_diff_bps_x100 = 0u128;
+
+    for entry in &entries {
+        let fee_val =
+            resolve_exact_pool_fee(provider, entry, base_block_id, cli.max_retries).await?;
+        let (dec0, dec1) = if entry.pool_id.token0 == weth {
+            (18u8, 6u8)
+        } else {
+            (6u8, 18u8)
+        };
+        let params = LocalPoolParams {
+            token0: entry.pool_id.token0,
+            token1: entry.pool_id.token1,
+            decimals0: dec0,
+            decimals1: dec1,
+            fee_bps_or_pips: fee_val,
+        };
+        pool_params.insert(entry.pool_id.address, params);
+
+        let state = pool_states
+            .get(&entry.pool_id.address)
+            .context("Missing baseline state for validated pool")?;
+        if let Some(TickMapCompleteness::Incomplete { .. }) = state.tick_completeness() {
+            parity_skipped_incomplete_ticks += 1;
+            continue;
+        }
+
+        for (tin, tout, amt) in [
+            (weth, usdc, 50_000_000_000_000_000u128), // 0.05 WETH
+            (usdc, weth, 100_000_000u128),            // 100 USDC
+        ] {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let report = retry_async(cli.max_retries, "parity_validate", || async {
+                validate_local_quote_against_rpc(
+                    provider, &entry.leg, state, &params, tin, tout, amt, from_block, base_hash,
+                )
+                .await
+            })
+            .await?;
+            if report.exact_match {
+                parity_exact_matches += 1;
+            }
+            parity_max_diff_bps_x100 = parity_max_diff_bps_x100.max(report.diff_bps_x100);
+            parity_reports.push(report);
+        }
+    }
+
+    // 3. Stage A: 500-block <=10-address chunked eth_getLogs + contiguous batched headers
+    let stage_a_t0 = std::time::Instant::now();
+    let pool_addrs: Vec<Address> = entries.iter().map(|e| e.pool_id.address).collect();
+    info!(
+        "Stage A getLogs starting: {} pools across {}..={} ({} chunks)",
+        pool_addrs.len(),
+        from_block,
+        to_block,
+        pool_addrs.chunks(10).len()
+    );
+    let mut stage_a_get_logs_calls = 0usize;
+    let mut stage_a_total_logs = 0usize;
+    let mut cur = from_block;
+    while cur <= to_block {
+        let end = (cur + cli.chunk_size.min(10) - 1).min(to_block);
+        for addr_chunk in pool_addrs.chunks(10) {
+            let filter = Filter::new()
+                .address(addr_chunk.to_vec())
+                .from_block(cur)
+                .to_block(end);
+            let mut logs_opt = None;
+            let mut last_err = None;
+            for cooldown in 0..3 {
+                match retry_async(cli.max_retries, "stage_a_get_logs", || async {
+                    Ok(provider.get_logs(&filter).await?)
+                })
+                .await
+                {
+                    Ok(l) => {
+                        logs_opt = Some(l);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        if cooldown < 2 {
+                            warn!("stage_a_get_logs hit rolling rate limit (cooldown {}); sleeping 65s", cooldown + 1);
+                            tokio::time::sleep(std::time::Duration::from_secs(65)).await;
+                        }
+                    }
+                }
+            }
+            let logs = match logs_opt {
+                Some(l) => l,
+                None => return Err(last_err.unwrap()),
+            };
+            stage_a_get_logs_calls += 1;
+            stage_a_total_logs += logs.len();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        cur = end + 1;
+    }
+
+    let total_blocks = (to_block - from_block + 1) as usize;
+    let mut headers: Vec<(u64, B256, B256)> = Vec::with_capacity(total_blocks);
+    let mut stage_a_header_batches = 0usize;
+    let blk_list: Vec<u64> = (from_block..=to_block).collect();
+    for chunk in blk_list.chunks(20) {
+        let chunk_vec = chunk.to_vec();
+        let batch_blocks = match retry_async(cli.max_retries, "stage_a_header_batch", || {
+            let chunk_inner = chunk_vec.clone();
+            async move {
+                let mut batch = alloy::rpc::client::BatchRequest::new(provider.client());
+                let mut waiters = Vec::with_capacity(chunk_inner.len());
+                for &b in &chunk_inner {
+                    waiters.push(batch.add_call::<_, Option<alloy::rpc::types::Block>>(
+                        "eth_getBlockByNumber",
+                        &(format!("0x{b:x}"), false),
+                    )?);
+                }
+                batch.send().await?;
+                let mut out = Vec::with_capacity(waiters.len());
+                for w in waiters {
+                    if let Some(blk) = w.await? {
+                        out.push((blk.header.number, blk.header.hash, blk.header.parent_hash));
+                    }
+                }
+                Ok(out)
+            }
+        })
+        .await
+        {
+            Ok(b) => b,
+            Err(_) => {
+                warn!("stage_a_header_batch hit rolling rate limit; cooling down 65s before retry");
+                tokio::time::sleep(std::time::Duration::from_secs(65)).await;
+                retry_async(
+                    cli.max_retries,
+                    "stage_a_header_batch_after_cooldown",
+                    || {
+                        let chunk_inner = chunk_vec.clone();
+                        async move {
+                            let mut batch =
+                                alloy::rpc::client::BatchRequest::new(provider.client());
+                            let mut waiters = Vec::with_capacity(chunk_inner.len());
+                            for &b in &chunk_inner {
+                                waiters.push(
+                                    batch.add_call::<_, Option<alloy::rpc::types::Block>>(
+                                        "eth_getBlockByNumber",
+                                        &(format!("0x{b:x}"), false),
+                                    )?,
+                                );
+                            }
+                            batch.send().await?;
+                            let mut out = Vec::with_capacity(waiters.len());
+                            for w in waiters {
+                                if let Some(blk) = w.await? {
+                                    out.push((
+                                        blk.header.number,
+                                        blk.header.hash,
+                                        blk.header.parent_hash,
+                                    ));
+                                }
+                            }
+                            Ok(out)
+                        }
+                    },
+                )
+                .await?
+            }
+        };
+        stage_a_header_batches += 1;
+        headers.extend(batch_blocks);
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    }
+
+    let mut stage_a_continuity_ok = headers.len() == total_blocks;
+    for win in headers.windows(2) {
+        if win[1].0 != win[0].0 + 1 || win[1].2 != win[0].1 {
+            stage_a_continuity_ok = false;
+            break;
+        }
+    }
+    let stage_a_wall_ms = stage_a_t0.elapsed().as_millis() as u64;
+
+    // 5. Stage B: Local prefilter across all directional routes x 4 loan sizes + RPC verify candidates
+    let stage_b_t0 = std::time::Instant::now();
+    let mut routes = Vec::new();
+    for a in &entries {
+        for b in &entries {
+            if a.pool_id.address != b.pool_id.address {
+                routes.push((a, b));
+            }
+        }
+    }
+
+    let weth_loans = [
+        10_000_000_000_000_000u128,
+        50_000_000_000_000_000u128,
+        250_000_000_000_000_000u128,
+        1_000_000_000_000_000_000u128,
+    ];
+    let local_t0 = std::time::Instant::now();
+    let mut local_evals = 0usize;
+    let mut positive_candidates = Vec::new();
+    let mut prefilter_rejected = 0usize;
+
+    // Evaluate across all routes x 4 loan sizes over 100 simulated block passes to benchmark CPU throughput
+    for _pass in 0..100 {
+        for &(leg1_entry, leg2_entry) in &routes {
+            let s1 = &pool_states[&leg1_entry.pool_id.address];
+            let p1 = &pool_params[&leg1_entry.pool_id.address];
+            let s2 = &pool_states[&leg2_entry.pool_id.address];
+            let p2 = &pool_params[&leg2_entry.pool_id.address];
+            let zfo1 = weth == p1.token0;
+            let zfo2 = usdc == p2.token0;
+
+            for &loan in &weth_loans {
+                local_evals += 1;
+                let Ok(q1) = quote_pool_local(s1, p1, zfo1, loan) else {
+                    prefilter_rejected += 1;
+                    continue;
+                };
+                if q1.amount_out == 0 {
+                    prefilter_rejected += 1;
+                    continue;
+                }
+                let Ok(q2) = quote_pool_local(s2, p2, zfo2, q1.amount_out) else {
+                    prefilter_rejected += 1;
+                    continue;
+                };
+                if q2.amount_out > loan && _pass == 0 {
+                    positive_candidates.push((leg1_entry, leg2_entry, loan, q2.amount_out - loan));
+                } else {
+                    prefilter_rejected += 1;
+                }
+            }
+        }
+    }
+    let stage_b_local_eval_wall_ms = local_t0.elapsed().as_millis().max(1) as u64;
+    let stage_b_local_evals_per_sec =
+        ((local_evals as u128 * 1000) / stage_b_local_eval_wall_ms as u128) as u64;
+
+    let mut rpc_verified = 0usize;
+    let mut rpc_skipped_dep = 0usize;
+    for &(leg1_entry, leg2_entry, loan, _) in positive_candidates.iter().take(10) {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let q1_res = retry_async(cli.max_retries, "stage_b_rpc_leg1", || async {
+            quote_leg_at_block(provider, &leg1_entry.leg, weth, usdc, loan, base_block_id).await
+        })
+        .await;
+        match q1_res {
+            Ok(out1) if out1 > 0 => {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                if retry_async(cli.max_retries, "stage_b_rpc_leg2", || async {
+                    quote_leg_at_block(provider, &leg2_entry.leg, usdc, weth, out1, base_block_id)
+                        .await
+                })
+                .await
+                .is_ok()
+                {
+                    rpc_verified += 1;
+                }
+            }
+            _ => {
+                rpc_skipped_dep += 1;
+            }
+        }
+    }
+    let stage_b_wall_ms = stage_b_t0.elapsed().as_millis() as u64;
+
+    // 5. JSON-RPC batch-size benchmark (10, 20, 50, 100) after Stage A/B cooldown
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    let mut batch_benchmarks = Vec::new();
+    for &(bs, total) in &[(10usize, 10usize), (20, 20), (50, 50), (100, 100)] {
+        let stats = benchmark_header_batch_size(provider, from_block, total, bs).await?;
+        batch_benchmarks.push(stats);
+    }
+
+    let report = SmokeBenchmarkReport {
+        chain_id: BASE_CHAIN_ID,
+        from_block,
+        to_block,
+        block_count: to_block - from_block + 1,
+        rpc_url_redacted: redact_url_credentials(&cli.rpc_url),
+        validated_pool_count: entries.len(),
+        identity_cache_stats,
+        parity_reports,
+        parity_skipped_incomplete_ticks,
+        parity_exact_matches,
+        parity_max_diff_bps_x100,
+        batch_benchmarks,
+        stage_a_header_batches,
+        stage_a_headers_verified: headers.len(),
+        stage_a_continuity_ok,
+        stage_a_get_logs_calls,
+        stage_a_total_logs,
+        stage_a_wall_ms,
+        stage_b_routes_count: routes.len(),
+        stage_b_local_evaluations: local_evals,
+        stage_b_local_eval_wall_ms,
+        stage_b_local_evals_per_sec,
+        stage_b_positive_gross_candidates: positive_candidates.len(),
+        stage_b_prefilter_rejected: prefilter_rejected,
+        stage_b_rpc_verified_candidates: rpc_verified,
+        stage_b_rpc_skipped_dependency: rpc_skipped_dep,
+        stage_b_wall_ms,
+    };
+
+    let json = serde_json::to_string_pretty(&report)?;
+    let out_path = cli
+        .benchmark_out
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("reports/phase_0_8_0_2_2_smoke_benchmark.json"));
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(&out_path, &json)?;
+    println!("{json}");
     Ok(())
 }
 
