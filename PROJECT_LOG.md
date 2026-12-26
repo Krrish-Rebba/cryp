@@ -1213,3 +1213,25 @@
   - `cargo build --release --workspace --locked --offline`: exited `0`.
   - GitHub Actions CI run `51809319904` on commit `88996014b8b25dbfc0fc070f1de143b3b096d5d0`: both `Rust Test Suite` (ID `160170380876`) and `Foundry Test Suite` (ID `160170381177`) passed (`conclusion: success`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting.
+
+---
+
+## Step 106: Phase 0.8.0.1.1 — Research Integrity Corrections (`2e73541`)
+- **Objective:** Address all 6 research integrity findings from the Phase 0.8.0.1 review before collecting a longer historical dataset: checkpoint range/hash/continuity validation, 4-part registry coverage separation, deterministic execution-block USDC/ETH reference pricing, explicit RPC revert vs transient retry classification, quote-coverage accounting, and route-level missing-data rate consistency.
+- **Changes Implemented:**
+  - `crates/shared/src/historical_replay.rs`:
+    - **Deterministic USDC/ETH Reference Price (`ReferencePriceEvidence`, `select_execution_block_usdc_eth_reference_price`):** Replaced first-matching-quote and V2 reserve-ratio fallback with an order-independent median across `ExactBlockRpcQuoter` WETH->USDC quotes at the exact execution block (`amount_in_wei` in `0.001..=0.10 WETH`), rejecting synthetic, stale/mismatched, or >5% cross-pool divergent quotes, and recording `usdc_eth_reference_price` on `EvaluatedCandidateRecord` (failing closed as `IncompleteCostEvidence` when unavailable).
+    - **Route-Level Missing-Data Consistency:** Tracked `missing_observation_quotes` and `missing_data_evaluations` consistently in `RouteResearchStats`, `DirectionResearchStats`, and `ResearchSummary` so `observation_spread_rate` and `spread_persistence_rate` always expose exact denominators and missing-data counts.
+    - **Test:** Added `test_usdc_reference_price_order_independence_invalid_and_rounding` and updated `test_usdc_borrow_direction_and_per_window_breakdown`.
+  - `bot/src/bin/phase_0_8_research.rs`:
+    - **Checkpoint Integrity:** Added `CollectionConfigSnapshot`, `validate_checkpoint_resume()`, `validate_cached_block_continuity()`, and `--allow-extend-range` to validate `chain_id`, `baseline_block`, `baseline_block_hash`, `requested_to_block`, `collection_config`, and cached block parent-hash continuity on `--resume`.
+    - **Separated Registry Coverage:** Split `RouteRegistryReport` into `factory_lookup_complete`, `identity_validation_complete`, `baseline_state_fetch_complete`, `liquidity_and_tick_validation_passed/excluded`, and `registry_fully_complete`.
+    - **Retry Classifier:** Replaced `"spl"` substring heuristic with `classify_rpc_error()` (`DeterministicRevert` vs `Transient`), retrying transient/unknown errors with bounded backoff and failing fast only on explicit EVM revert indicators / JSON-RPC revert codes (`3`, `-32015`).
+    - **Quote-Coverage Accounting:** Added `QuoteCoverageReport` and `QuoteCoverageBucket` (`compute_quote_coverage_report`) reporting expected, successful, failed, and missing quote evaluations with explicit denominator/missing-data rates globally and by protocol, borrow direction, route, and loan size.
+    - **Tests:** Updated `test_checkpoint_save_and_resume_roundtrip` (mismatched end blocks, baseline hashes, deliberate `--allow-extend-range`, parent-hash continuity) and added `test_retry_classification_deterministic_vs_transient` and `test_quote_coverage_report_accounting`.
+- **Verification:**
+  - `cargo fmt --all -- --check`: passed (`0` exit code).
+  - `cargo test --workspace --locked --offline`: `157` tests passed, `0` failed.
+  - `cargo build --release --workspace --locked --offline`: exited `0`.
+  - GitHub Actions CI run `51964228675` on commit `2e73541a98ae0f6f87fb7122b15b303517708196`: both `Rust Test Suite` (ID `160664178263`) and `Foundry Test Suite` (ID `160664178545`) passed (`conclusion: success`).
+- **Safety State & Limitations:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting. Longer historical dataset collection across the expanded universe remains the next step before any strategy conclusions.
