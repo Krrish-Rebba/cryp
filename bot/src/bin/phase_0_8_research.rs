@@ -671,23 +671,13 @@ fn classify_rpc_error_details(err: &anyhow::Error) -> RpcErrorDetails {
         }
     }
 
-    // Fallback for wrapped string errors where typed causes are absent:
-    // never classify a provider-specific -320xx error as an EVM revert; keep Unknown.
-    let msg = format!("{err:#}");
-    let msg_lower = msg.to_ascii_lowercase();
-    let has_provider_code = msg_lower.contains("-320");
-    let class = if !has_provider_code
-        && (msg_lower.contains("execution reverted") || msg_lower.contains("getamountsout failed"))
-    {
-        RpcErrorClass::EvmExecutionRevert
-    } else {
-        RpcErrorClass::Unknown
-    };
+    // When no typed RPC/transport/IO cause is present in the error chain,
+    // keep the error explicitly Unknown rather than inferring EVM revert from text.
     RpcErrorDetails {
-        class,
+        class: RpcErrorClass::Unknown,
         json_rpc_code: None,
         http_status: None,
-        message: msg,
+        message: format!("{err:#}"),
     }
 }
 
@@ -2647,14 +2637,45 @@ mod tests {
         assert_eq!(amb_retry_res.unwrap(), 77);
         assert_eq!(amb_retry_calls, 2);
 
-        let mut revert_calls = 0_usize;
-        let revert_res: Result<()> = retry_async(3, "test_revert", || {
-            revert_calls += 1;
-            async { bail!("execution reverted") }
+        // Untyped string errors containing "execution reverted" or "getamountsout failed"
+        // MUST remain Unknown and follow the bounded retry path.
+        assert_eq!(
+            classify_rpc_error(&anyhow::anyhow!("execution reverted")),
+            RpcErrorClass::Unknown
+        );
+        assert_eq!(
+            classify_rpc_error(&anyhow::anyhow!("AerodromeV2 getAmountsOut failed")),
+            RpcErrorClass::Unknown
+        );
+
+        let mut untyped_revert_calls = 0_usize;
+        let untyped_revert_res: Result<u64> = retry_async(2, "test_untyped_revert", || {
+            untyped_revert_calls += 1;
+            async move {
+                if untyped_revert_calls < 2 {
+                    bail!("execution reverted");
+                }
+                Ok(11)
+            }
         })
         .await;
-        assert!(revert_res.is_err());
-        assert_eq!(revert_calls, 1);
+        assert_eq!(untyped_revert_res.unwrap(), 11);
+        assert_eq!(untyped_revert_calls, 2);
+
+        let mut untyped_getamounts_calls = 0_usize;
+        let untyped_getamounts_res: Result<u64> =
+            retry_async(2, "test_untyped_getamountsout", || {
+                untyped_getamounts_calls += 1;
+                async move {
+                    if untyped_getamounts_calls < 2 {
+                        bail!("AerodromeV2 getAmountsOut failed");
+                    }
+                    Ok(22)
+                }
+            })
+            .await;
+        assert_eq!(untyped_getamounts_res.unwrap(), 22);
+        assert_eq!(untyped_getamounts_calls, 2);
 
         let mut unknown_calls = 0_usize;
         let unknown_res: Result<u64> = retry_async(2, "test_unknown", || {
