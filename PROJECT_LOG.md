@@ -1319,3 +1319,26 @@
   - **PublicNode Capability Probe (`https://base-rpc.publicnode.com`):** Verified 2-call JSON-RPC batching (`[eth_chainId, eth_blockNumber]` returned 2 responses) and 30-day historical depth at `head - 1_296_000` (`74256061`: `eth_getBlockByNumber` and historical `eth_call` succeeded).
 - **Deliverable:** Created `docs/PHASE_0_8_0_2_1_COLLECTION_DESIGN.md` covering dynamic 30-day range resolution, Stage A/B separation (contiguous market-state vs prefiltered exact-block RPC quote verification), JSON-RPC batching + bounded concurrency (`4–8`) + backpressure, request-volume estimates (~1.3M headers, ~1.3k–2.6k `getLogs`, `K` candidate-block quotes), checkpoint/manifest specs, failure-mode recovery, and a staged 0.8.0.2.2 plan.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, no extended collection started.
+
+---
+
+### Step 112 — Phase 0.8.0.2.2: Local Quoting Parity, JSON-RPC Batching, Identity Cache, and 500-Block Smoke Benchmark
+- **Code Commit:** `b3de95c`
+- **CI Run:** `51986920395` (`Rust Test Suite`: passed in 1m21s, `Foundry Test Suite`: passed in 26s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --workspace --locked --offline`: `165` passed, `0` failed, `0` ignored (including 69 tests in `shared`, 43 in `monitor`, 22 in `cryp-arb-bot`, 15 in `mev_evidence`).
+  - `cargo build --release --workspace --locked --offline`: passed.
+- **Implemented Modules & Changes:**
+  - `crates/shared/src/local_quoter.rs`: Added `quote_pool_local`, `quote_aerodrome_v2_out` (volatile `x*y=k` and stable `x^3*y + y^3*x = k` curves), `quote_cl_exact_input_single` (Uniswap V3 & Aerodrome Slipstream CL multi-tick swap simulator with `TickMath` constants and fail-closed `TickMapCompleteness` / loaded tick-window boundary checks), and the RPC parity validation harness (`LocalQuoteParityReport`, `compare_local_vs_rpc_quote`, `validate_local_quote_against_rpc`).
+  - `crates/shared/src/rpc_batch.rs`: Added `DeploymentIdentityCache` (keyed by `(chain_id, factory, router_or_quoter, pool, token0, token1, protocol, fee_or_tick_spacing, stable)` with fail-closed verification and zero historical state caching), `correlate_batch_responses` (deterministic handling of reordered, missing, duplicate, and partial-error JSON-RPC batch responses), `AdaptiveBatchScheduler` (bounded concurrency + adaptive pacing), and `BatchBenchmarkStats`.
+  - `bot/src/bin/phase_0_8_research.rs`: Added `--smoke-benchmark` and `--benchmark-out` integrating Stage A (batched headers + `<=10`-address chunked `eth_getLogs` + parent-hash continuity), Stage B (local prefilter evaluation + RPC verification), live exact-block parity validation, and JSON-RPC batch-size benchmarking (`10, 20, 50, 100`).
+- **500-Block Base Mainnet Smoke Benchmark (`reports/phase_0_8_0_2_2_smoke_benchmark.json`):**
+  - **Range:** Blocks `75586649..=75587149` (`501` blocks, `chain_id: 8453`, RPC: `https://base-mainnet.public.blastapi.io`).
+  - **Deployment Identity Cache:** `12` validated WETH/USDC pools (`misses: 12`, `hits: 12`, `entries: 12` across 2 passes).
+  - **Live Exact-Block Parity (block `75586649`, 24 legs across 12 pools):** `21 / 24` exact-wei matches (`abs_diff_wei = 0`), `0` skipped for incomplete ticks, `parity_max_diff_bps_x100 = 16` (`0.16 bps`, with the 3 non-exact Aerodrome CL legs differing by `839991771` wei / `0.00 bps`, `5` raw units / `0.16 bps` across 2 ticks, and `1729` wei / `0.00 bps` across 16 ticks).
+  - **JSON-RPC Batch Benchmarks (`eth_getBlockByNumber`):** `batch_size=10` -> `273 ms` (`28,766` B), `20` -> `320 ms` (`54,015` B), `50` -> `346 ms` (`135,493` B), `100` -> `443 ms` (`270,831` B); `0` failures across all batches.
+  - **Stage A:** `26` header batches (`501` headers verified, `continuity_ok: true`), `102` `eth_getLogs` calls (`116` logs), `121,554 ms` wall time.
+  - **Stage B:** `132` directional routes, `52,800` local evaluations in `2,074 ms` (`25,458 evals/sec`), `0` positive-gross candidates.
+  - **Public RPC Rate-Limit Observations:** `https://base-rpc.publicnode.com` empirically enforced `-32007` (`25/second request limit reached`) and `-32011` (`request limit reached` rolling IP/log quota); `https://base-mainnet.public.blastapi.io` enforced a `10`-block maximum range on `eth_getLogs` (`-32600`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, no extended 30-day collection started.
