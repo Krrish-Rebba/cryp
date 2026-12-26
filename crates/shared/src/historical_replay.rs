@@ -814,6 +814,7 @@ pub fn summarize_replay_report_with_window(
             ],
             estimated_cost_components: vec![
                 "GasPriceOracle.getL1Fee(452-byte 0xaa calldata) at execution block".to_string(),
+                "USDC/ETH cost conversion derived from median of fee-inclusive executable ExactBlockRpcQuoter quotes (>=2 validated pools, not an independent oracle)".to_string(),
             ],
             scenario_based_cost_components: vec![
                 format!("Assumed gas units: {}", report.cost_assumptions.assumed_gas_units),
@@ -829,6 +830,7 @@ pub fn summarize_replay_report_with_window(
         research_verdict,
         limitations: vec![
             report.cost_scenario_warning.clone(),
+            "USDC-borrowed cost conversion uses a median of fee-inclusive executable DEX quotes (which include pool fees and trade-size effects), not an independent neutral market oracle.".to_string(),
             "Execution-block pool activity is only an observable event indicator; it neither proves searcher capture nor proves absence of competition.".to_string(),
             "Transaction inclusion probability, builder/sequencer priority auctions, and revert gas losses are not modelled.".to_string(),
         ],
@@ -1151,10 +1153,13 @@ const REF_PRICE_MAX_DIVERGENCE_BPS: u128 = 500; // 5% max cross-pool spread
 const REF_PRICE_MAX_INTRA_POOL_IMPACT_BPS: u128 = 200; // 2% max intra-pool price impact
 const MIN_REFERENCE_PRICE_POOLS: usize = 2;
 
-/// Deterministically selects an execution-block USDC/ETH reference price from recorded
-/// `ExactBlockRpcQuoter` WETH->USDC quotes across at least 2 independently validated pools
-/// in `store`, independent of quote ordering. Rejects single-pool evidence, invalid pool
-/// identity, non-quoter provenance, intra-pool price impact >2%, or cross-pool divergence >5%.
+/// Deterministically selects an execution-block USDC/ETH conversion rate from a median of
+/// **fee-inclusive executable swap quotes** (`ExactBlockRpcQuoter` WETH->USDC) across at least
+/// 2 independently validated pools in `store`, independent of quote ordering.
+/// Note: Because these are executable DEX quotes, they include pool fees and trade-size effects
+/// rather than representing an independent neutral market oracle price.
+/// Rejects single-pool evidence, invalid pool identity, non-quoter provenance, intra-pool
+/// price impact >200 bps, or cross-pool dispersion >500 bps.
 pub fn select_execution_block_usdc_eth_reference_price(
     store: &PoolStateStore,
     exec_blk: &RecordedBlockData,
@@ -1271,7 +1276,7 @@ pub fn select_execution_block_usdc_eth_reference_price(
         dispersion_bps,
         provenance: chosen_q.source,
         method: format!(
-            "MedianExactBlockRpcQuoter(pools={},in_range=0.001..=0.10WETH,dispersion_bps={})",
+            "MedianFeeInclusiveExecutableQuotes(pools={},in_range=0.001..=0.10WETH,dispersion_bps={})",
             candidates.len(),
             dispersion_bps
         ),
@@ -3184,5 +3189,134 @@ mod tests {
         assert_eq!(scale_eth_wei_to_usdc_raw_ceil(1, 3_000_000_000), Some(1));
         assert_eq!(scale_eth_wei_to_usdc_raw_ceil(0, 3_000_000_000), Some(0));
         assert_eq!(scale_eth_wei_to_usdc_raw_ceil(u128::MAX, u128::MAX), None);
+    }
+
+    #[test]
+    fn test_usdc_reference_price_intra_pool_impact_bounds() {
+        use std::str::FromStr;
+        let weth = Address::from_str("0x4200000000000000000000000000000000000006").unwrap();
+        let usdc = Address::from_str("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913").unwrap();
+        let p_a = addr(0x51);
+        let p_b = addr(0x52);
+
+        let mut store = PoolStateStore::new(8453);
+        let id_a = PoolId::new(
+            8453,
+            p_a,
+            PoolProtocol::UniswapV3,
+            weth,
+            usdc,
+            None,
+            Some(500),
+            None,
+            Some(10),
+        )
+        .unwrap();
+        let id_b = PoolId::new(
+            8453,
+            p_b,
+            PoolProtocol::AerodromeCL,
+            weth,
+            usdc,
+            None,
+            None,
+            None,
+            Some(100),
+        )
+        .unwrap();
+        let st_v3 = ProtocolPoolState::UniswapV3 {
+            sqrt_price_x96: U256::from(1_u128 << 96),
+            tick: 0,
+            liquidity: 1_000_000,
+            tick_completeness: crate::pool_state::TickMapCompleteness::Complete {
+                word_min: 0,
+                word_max: 0,
+                initialized_ticks: 0,
+            },
+            tick_spacing: 10,
+            ticks: BTreeMap::new(),
+        };
+        let st_aero = ProtocolPoolState::AerodromeCL {
+            sqrt_price_x96: U256::from(1_u128 << 96),
+            tick: 0,
+            liquidity: 1_000_000,
+            tick_completeness: crate::pool_state::TickMapCompleteness::Complete {
+                word_min: 0,
+                word_max: 0,
+                initialized_ticks: 0,
+            },
+            tick_spacing: 100,
+            ticks: BTreeMap::new(),
+        };
+        store.initialize_pool(id_a, st_v3, 200, hash(200)).unwrap();
+        store
+            .initialize_pool(id_b, st_aero, 200, hash(200))
+            .unwrap();
+
+        let mk =
+            |pool: Address, proto: PoolProtocol, amt_in: u128, amt_out: u128| RecordedPairQuote {
+                chain_id: 8453,
+                block_number: 200,
+                block_hash: hash(200),
+                pool,
+                protocol: proto,
+                token_in: weth,
+                token_out: usdc,
+                amount_in_wei: amt_in,
+                amount_out_wei: amt_out,
+                source: QuoteProvenanceSource::ExactBlockRpcQuoter,
+            };
+
+        // p_a has 0.01 WETH -> 30.00 USDC (3000/ETH) and 0.05 WETH -> 147.075 USDC (2941.5/ETH)
+        // max_rate * 10000 = 3_000_000_000 * 10000 = 3.0e13
+        // min_rate * 10200 = 2_941_500_000 * 10200 = 3.00033e13 -> 199 bps (within 200 bps!)
+        let q_a_small = mk(
+            p_a,
+            PoolProtocol::UniswapV3,
+            10_000_000_000_000_000,
+            30_000_000,
+        );
+        let q_a_within = mk(
+            p_a,
+            PoolProtocol::UniswapV3,
+            50_000_000_000_000_000,
+            147_075_000,
+        );
+        let q_b_small = mk(
+            p_b,
+            PoolProtocol::AerodromeCL,
+            10_000_000_000_000_000,
+            30_000_000,
+        );
+
+        let mut blk = RecordedBlockData {
+            block_number: 200,
+            block_hash: hash(200),
+            parent_hash: hash(199),
+            base_fee_per_gas_wei: Some(5_000_000),
+            estimated_l1_fee_wei: Some(1_000_000_000),
+            estimated_l1_fee_source: Some(CostSource::EstimatedGasPriceOracleCalldataOnly),
+            financing: mk_fin(200, 0),
+            events: vec![],
+            recorded_quotes: vec![q_a_small.clone(), q_a_within, q_b_small.clone()],
+        };
+        let ev_ok = select_execution_block_usdc_eth_reference_price(&store, &blk).unwrap();
+        assert_eq!(ev_ok.independent_pool_count, 2);
+        assert!(ev_ok.method.contains("MedianFeeInclusiveExecutableQuotes"));
+
+        // Now p_a has 0.05 WETH -> 147.00 USDC (2940/ETH): 3000/2940 = 204 bps > 200 bps -> p_a excluded!
+        // Leaving only p_b (1 pool) -> fails with INSUFFICIENT_POOLS(found=1,required=2).
+        let q_a_exceed = mk(
+            p_a,
+            PoolProtocol::UniswapV3,
+            50_000_000_000_000_000,
+            147_000_000,
+        );
+        blk.recorded_quotes = vec![q_a_small, q_a_exceed, q_b_small];
+        assert!(
+            select_execution_block_usdc_eth_reference_price(&store, &blk)
+                .unwrap_err()
+                .contains("USDC_ETH_REFERENCE_PRICE_INSUFFICIENT_POOLS(found=1,required=2)")
+        );
     }
 }
