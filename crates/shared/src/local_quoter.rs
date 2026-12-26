@@ -416,34 +416,49 @@ pub fn quote_cl_exact_input_single(
     let mut ticks_crossed: u32 = 0;
 
     while !amount_remaining.is_zero() {
-        let next_tick_opt = if zero_for_one {
-            ticks
-                .range(..=tick)
-                .next_back()
-                .map(|(&t, &info)| (t, info))
-        } else {
-            ticks
-                .range((tick + 1)..)
-                .next()
-                .map(|(&t, &info)| (t, info))
-        };
-
-        let (next_tick, next_tick_info) = match next_tick_opt {
-            Some(pair) => pair,
-            None => {
+        let compressed = tick.div_euclid(tick_spacing);
+        let (next_tick, next_tick_initialized, next_tick_info) = if zero_for_one {
+            let word_pos = compressed >> 8;
+            let min_word_tick = ((word_pos << 8) * tick_spacing).max(MIN_TICK);
+            if min_word_tick < min_covered_tick {
                 bail!(
                     "Fail-closed: CL swap exhausted loaded tick window [{min_covered_tick}, {max_covered_tick}] at tick {tick} (zero_for_one={zero_for_one})"
                 );
             }
+            match ticks
+                .range(min_word_tick..=tick)
+                .next_back()
+                .map(|(&t, &info)| (t, info))
+            {
+                Some((t, info)) => (t, true, info),
+                None => (
+                    min_word_tick,
+                    false,
+                    crate::pool_state::TickLiquidityState::default(),
+                ),
+            }
+        } else {
+            let compressed_next = compressed + 1;
+            let word_pos = compressed_next >> 8;
+            let max_word_tick = (((word_pos << 8) + 255) * tick_spacing).min(MAX_TICK);
+            if max_word_tick > max_covered_tick {
+                bail!(
+                    "Fail-closed: CL swap exhausted loaded tick window [{min_covered_tick}, {max_covered_tick}] at tick {tick} (zero_for_one={zero_for_one})"
+                );
+            }
+            match ticks
+                .range((tick + 1)..=max_word_tick)
+                .next()
+                .map(|(&t, &info)| (t, info))
+            {
+                Some((t, info)) => (t, true, info),
+                None => (
+                    max_word_tick,
+                    false,
+                    crate::pool_state::TickLiquidityState::default(),
+                ),
+            }
         };
-
-        if (zero_for_one && next_tick < min_covered_tick)
-            || (!zero_for_one && next_tick > max_covered_tick)
-        {
-            bail!(
-                "Fail-closed: CL next tick {next_tick} falls outside loaded window [{min_covered_tick}, {max_covered_tick}]"
-            );
-        }
 
         let sqrt_price_next = get_sqrt_ratio_at_tick(next_tick)?;
         let fee_comp = U256::from(FEE_DENOMINATOR_PIPS - u128::from(fee_pips));
@@ -458,7 +473,7 @@ pub fn quote_cl_exact_input_single(
             get_amount_1_delta(sqrt_price_x96, sqrt_price_next, liquidity, true)?
         };
 
-        let (sqrt_price_after_step, exact_in, step_fee, crossed) =
+        let (sqrt_price_after_step, exact_in, step_fee, step_reached_target) =
             if amount_remaining_less_fee >= step_amount_in {
                 let fee_amt = if step_amount_in.is_zero() {
                     U256::ZERO
@@ -494,11 +509,13 @@ pub fn quote_cl_exact_input_single(
         amount_remaining = amount_remaining.saturating_sub(exact_in + step_fee);
         sqrt_price_x96 = sqrt_price_after_step;
 
-        if crossed {
-            ticks_crossed = ticks_crossed.saturating_add(1);
-            let liq_net = next_tick_info.liquidity_net;
-            let signed_delta = if zero_for_one { -liq_net } else { liq_net };
-            liquidity = apply_liquidity_delta(liquidity, signed_delta)?;
+        if step_reached_target {
+            if next_tick_initialized {
+                ticks_crossed = ticks_crossed.saturating_add(1);
+                let liq_net = next_tick_info.liquidity_net;
+                let signed_delta = if zero_for_one { -liq_net } else { liq_net };
+                liquidity = apply_liquidity_delta(liquidity, signed_delta)?;
+            }
             tick = if zero_for_one {
                 next_tick - 1
             } else {
@@ -855,5 +872,35 @@ mod tests {
         assert!(!report.exact_match);
         assert_eq!(report.abs_diff_wei, 100);
         assert_eq!(report.diff_bps_x100, 99); // ~1 bps
+    }
+
+    #[test]
+    fn test_cl_uninitialized_word_boundary_exact_wei_parity_regression() {
+        // Exact block 75586649 state for Aerodrome CL 0xdbc6998296caa1652a810dc8d3baf4a8294330f1 (ts=1, fee=80).
+        // Swapping 100_000_000 USDC -> WETH moves from tick -202690 (word -792) to -202380 (word -791)
+        // across the uninitialized word boundary -202497, with 0 initialized ticks crossed.
+        let sqrt_p0 = U256::from_str_radix("3146020186666956060915410", 10).unwrap();
+        let expected_sqrt_p_after = U256::from_str_radix("3194925890288236235066547", 10).unwrap();
+        let ticks = BTreeMap::new();
+        let completeness = TickMapCompleteness::Complete {
+            word_min: -792,
+            word_max: -791,
+            initialized_ticks: 0,
+        };
+        let res = quote_cl_exact_input_single(
+            sqrt_p0,
+            -202690,
+            161_988_924_221_444,
+            1,
+            80,
+            &completeness,
+            &ticks,
+            false,
+            100_000_000,
+        )
+        .expect("word-boundary CL quote");
+        assert_eq!(res.ticks_crossed, 0);
+        assert_eq!(res.amount_out, 62_445_640_276_800_013);
+        assert_eq!(res.sqrt_price_x96_after, Some(expected_sqrt_p_after));
     }
 }
