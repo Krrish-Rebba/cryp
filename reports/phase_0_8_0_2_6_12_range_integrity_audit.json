@@ -1,0 +1,1548 @@
+{
+  "chain_id": 8453,
+  "phase": "0.8.0.2.6.12",
+  "title": "Transformation Range Integrity & Independent CI Validation Audit",
+  "verifier_script": "scripts/verify_aerodrome_reproduction_v4.py",
+  "platform": "Windows",
+  "python_version": "3.15.2",
+  "python_optimize_flag": 1,
+  "network_calls_made": 0,
+  "offline_block_hash_provenance_note": "Archived evidence matches independently pinned (block_number, block_hash) identifiers; this offline verifier does not re-query a live blockchain node.",
+  "allowed_transformation_reasons": [
+    "cborAuxdata",
+    "immutable"
+  ],
+  "pinned_windows": {
+    "75917691": "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d",
+    "75918691": "0x39c1c77afe9febc40d10264027b4d0a6c0b15b384bc605767ce1c5a0cda0093c",
+    "75919691": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3"
+  },
+  "unique_request_ids_verified": 12,
+  "input_manifest_sha256": [
+    {
+      "path": "reports/phase_0_8_0_2_6_7_complete_raw_rpc_evidence.json",
+      "sha256": "0x7fdbbf1b6f8cbe12139c6630d3230f0ded2dc8f2da574ad32008ff7e8216c400",
+      "pinned_anchor_sha256": "0x7fdbbf1b6f8cbe12139c6630d3230f0ded2dc8f2da574ad32008ff7e8216c400",
+      "len_bytes": 284799
+    },
+    {
+      "path": "reports/phase_0_8_0_2_6_7_reproducible_build_audit.json",
+      "sha256": "0x64f74cd47db4a8db2e96b6c51ba872390f7d253ad38ff83187a9ed05ce8e94dd",
+      "pinned_anchor_sha256": "0x64f74cd47db4a8db2e96b6c51ba872390f7d253ad38ff83187a9ed05ce8e94dd",
+      "len_bytes": 5860
+    },
+    {
+      "path": "reports/archive/sourcify_v2_aerodrome_v2_8453_0xa4e46b4f.json",
+      "sha256": "0x7bcd9dd8e42d9592ff11b4a57086e61a260f7146f1962458b31e92675bdd4acd",
+      "len_bytes": 765543
+    },
+    {
+      "path": "reports/archive/std_json_aerodrome_v2_0_8_19.json",
+      "sha256": "0x812f4cd7dbd059da4f56769511eed3f09704ef2b1d49d573a95962847c5f4dda",
+      "len_bytes": 133854
+    },
+    {
+      "path": "reports/archive/sourcify_v2_aerodrome_cl_8453_0xec8e5342.json",
+      "sha256": "0x25506d134e1c8808865396a136c87b052c3ff88eafbb0e11724d5992ebd918b4",
+      "len_bytes": 964770
+    },
+    {
+      "path": "reports/archive/std_json_aerodrome_cl_0_7_6.json",
+      "sha256": "0x8f2dfcc1235129192050206b1cf31097ff68ac59f6cd52e318b3e9d7dada1451",
+      "len_bytes": 176331
+    }
+  ],
+  "all_6_historical_getcode_checks": [
+    {
+      "label": "AerodromeV2_early_window_minus_2000_impl_getCode",
+      "protocol": "AerodromeV2",
+      "request_id": 2,
+      "block_number": 75917691,
+      "block_hash": "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d",
+      "implementation_address": "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+      "byte_len": 21057,
+      "recomputed_keccak256": "0xd22754a0a3b39db7298dbbc2be1e34b34320988ea67065c85fa28ae66c02d31e"
+    },
+    {
+      "label": "AerodromeCL_early_window_minus_2000_impl_getCode",
+      "protocol": "AerodromeCL",
+      "request_id": 4,
+      "block_number": 75917691,
+      "block_hash": "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d",
+      "implementation_address": "0xec8e5342b19977b4ef8892e02d8daecfa1315831",
+      "byte_len": 24279,
+      "recomputed_keccak256": "0x772fb5c610b40a122036f544e5b9b5bce6becb19db9524331289d1aaed2d5888"
+    },
+    {
+      "label": "AerodromeV2_middle_window_minus_1000_impl_getCode",
+      "protocol": "AerodromeV2",
+      "request_id": 6,
+      "block_number": 75918691,
+      "block_hash": "0x39c1c77afe9febc40d10264027b4d0a6c0b15b384bc605767ce1c5a0cda0093c",
+      "implementation_address": "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+      "byte_len": 21057,
+      "recomputed_keccak256": "0xd22754a0a3b39db7298dbbc2be1e34b34320988ea67065c85fa28ae66c02d31e"
+    },
+    {
+      "label": "AerodromeCL_middle_window_minus_1000_impl_getCode",
+      "protocol": "AerodromeCL",
+      "request_id": 8,
+      "block_number": 75918691,
+      "block_hash": "0x39c1c77afe9febc40d10264027b4d0a6c0b15b384bc605767ce1c5a0cda0093c",
+      "implementation_address": "0xec8e5342b19977b4ef8892e02d8daecfa1315831",
+      "byte_len": 24279,
+      "recomputed_keccak256": "0x772fb5c610b40a122036f544e5b9b5bce6becb19db9524331289d1aaed2d5888"
+    },
+    {
+      "label": "AerodromeV2_late_window_snapshot_impl_getCode",
+      "protocol": "AerodromeV2",
+      "request_id": 10,
+      "block_number": 75919691,
+      "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+      "implementation_address": "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+      "byte_len": 21057,
+      "recomputed_keccak256": "0xd22754a0a3b39db7298dbbc2be1e34b34320988ea67065c85fa28ae66c02d31e"
+    },
+    {
+      "label": "AerodromeCL_late_window_snapshot_impl_getCode",
+      "protocol": "AerodromeCL",
+      "request_id": 12,
+      "block_number": 75919691,
+      "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+      "implementation_address": "0xec8e5342b19977b4ef8892e02d8daecfa1315831",
+      "byte_len": 24279,
+      "recomputed_keccak256": "0x772fb5c610b40a122036f544e5b9b5bce6becb19db9524331289d1aaed2d5888"
+    }
+  ],
+  "overall_status": "LOCAL_REPRODUCTION_VERIFIED",
+  "implementations": [
+    {
+      "protocol": "AerodromeV2",
+      "implementation_address": "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+      "compiler_invocation": [
+        "C:\\Users\\Krrish Rebba\\.svm\\0.8.19\\solc-0.8.19.exe",
+        "--standard-json"
+      ],
+      "compiler_version_output": "solc, the solidity compiler commandline interface | Version: 0.8.19+commit.7dd6d404.Windows.msvc",
+      "compiler_binary_sha256": "0x00d3b5ca64b097964ed6d70d9805a63fdd27113b07c1b2559dbfdd579f994508",
+      "contract_fqn": "Pool.sol:Pool",
+      "runtime_len_bytes": 21057,
+      "sourcify_onchain_eq_historical_rpc": true,
+      "immutable_ranges_3way_match": true,
+      "zero_overlapping_exclusions": true,
+      "historical_windows_verified_equal": 3,
+      "historical_onchain_keccak256": "0xd22754a0a3b39db7298dbbc2be1e34b34320988ea67065c85fa28ae66c02d31e",
+      "local_recompiled_keccak256": "0x65ce6f3ff1298a37cb35407b75580ab7a55dfff6cbecb4e00788bf9c070e3094",
+      "exclusions_compiler_immutable_references": [
+        {
+          "id": "4333",
+          "start": 12799,
+          "end_exclusive": 12831,
+          "length": 32
+        },
+        {
+          "id": "4335",
+          "start": 12756,
+          "end_exclusive": 12788,
+          "length": 32
+        },
+        {
+          "id": "4337",
+          "start": 12713,
+          "end_exclusive": 12745,
+          "length": 32
+        },
+        {
+          "id": "4340",
+          "start": 5663,
+          "end_exclusive": 5695,
+          "length": 32
+        },
+        {
+          "id": "4343",
+          "start": 5708,
+          "end_exclusive": 5740,
+          "length": 32
+        },
+        {
+          "id": "4349",
+          "start": 12881,
+          "end_exclusive": 12913,
+          "length": 32
+        },
+        {
+          "id": "4351",
+          "start": 12921,
+          "end_exclusive": 12953,
+          "length": 32
+        }
+      ],
+      "exclusions_sourcify_cbor_auxdata": [
+        {
+          "offset": 20951,
+          "historical": {
+            "offset": 20951,
+            "end_exclusive": 21002,
+            "cbor_length": 51,
+            "embedded_solc": "0.8.19",
+            "ipfs_multihash_hex": "122037bdba78ad80472041e64941d7abb24fca959772f9fc80806e469bbd68d5595d"
+          },
+          "local": {
+            "offset": 20951,
+            "end_exclusive": 21002,
+            "cbor_length": 51,
+            "embedded_solc": "0.8.19",
+            "ipfs_multihash_hex": "122005a7968fac3502551d22e0ecb0b807e8022afc9b8d39b4a44ad93f602169300f"
+          }
+        },
+        {
+          "offset": 21004,
+          "historical": {
+            "offset": 21004,
+            "end_exclusive": 21055,
+            "cbor_length": 51,
+            "embedded_solc": "0.8.19",
+            "ipfs_multihash_hex": "1220c07dfc7f33168ee9ed70224f07e30193416994e9ede62c1f4c6f34515fb5181b"
+          },
+          "local": {
+            "offset": 21004,
+            "end_exclusive": 21055,
+            "cbor_length": 51,
+            "embedded_solc": "0.8.19",
+            "ipfs_multihash_hex": "1220835eda337a8c800cddfaaa864b28d8ff37d1c4a4fa37a70f3dcc19842410506e"
+          }
+        }
+      ],
+      "diff_count_total": 183,
+      "diff_count_compiler_immutable_references": 119,
+      "diff_count_sourcify_cbor_auxdata": 64,
+      "diff_count_unexplained": 0,
+      "byte_diffs": [
+        {
+          "offset": 5708,
+          "local_byte": "0x00",
+          "historical_byte": "0x31",
+          "exclusion_provenance": "compiler_immutableReferences:4343"
+        },
+        {
+          "offset": 5739,
+          "local_byte": "0x00",
+          "historical_byte": "0x01",
+          "exclusion_provenance": "compiler_immutableReferences:4343"
+        },
+        {
+          "offset": 12725,
+          "local_byte": "0x00",
+          "historical_byte": "0xa4",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12726,
+          "local_byte": "0x00",
+          "historical_byte": "0xe4",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12727,
+          "local_byte": "0x00",
+          "historical_byte": "0x6b",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12728,
+          "local_byte": "0x00",
+          "historical_byte": "0x4f",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12729,
+          "local_byte": "0x00",
+          "historical_byte": "0x70",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12730,
+          "local_byte": "0x00",
+          "historical_byte": "0x1c",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12731,
+          "local_byte": "0x00",
+          "historical_byte": "0x62",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12732,
+          "local_byte": "0x00",
+          "historical_byte": "0xe1",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12733,
+          "local_byte": "0x00",
+          "historical_byte": "0x4d",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12734,
+          "local_byte": "0x00",
+          "historical_byte": "0xf1",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12735,
+          "local_byte": "0x00",
+          "historical_byte": "0x1b",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12736,
+          "local_byte": "0x00",
+          "historical_byte": "0x48",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12737,
+          "local_byte": "0x00",
+          "historical_byte": "0xdc",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12738,
+          "local_byte": "0x00",
+          "historical_byte": "0xe7",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12739,
+          "local_byte": "0x00",
+          "historical_byte": "0x6a",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12740,
+          "local_byte": "0x00",
+          "historical_byte": "0x7d",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12741,
+          "local_byte": "0x00",
+          "historical_byte": "0x79",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12742,
+          "local_byte": "0x00",
+          "historical_byte": "0x3c",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12743,
+          "local_byte": "0x00",
+          "historical_byte": "0xd6",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12744,
+          "local_byte": "0x00",
+          "historical_byte": "0xd7",
+          "exclusion_provenance": "compiler_immutableReferences:4337"
+        },
+        {
+          "offset": 12786,
+          "local_byte": "0x00",
+          "historical_byte": "0x21",
+          "exclusion_provenance": "compiler_immutableReferences:4335"
+        },
+        {
+          "offset": 12787,
+          "local_byte": "0x00",
+          "historical_byte": "0x05",
+          "exclusion_provenance": "compiler_immutableReferences:4335"
+        },
+        {
+          "offset": 12799,
+          "local_byte": "0x00",
+          "historical_byte": "0x92",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12800,
+          "local_byte": "0x00",
+          "historical_byte": "0xf7",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12801,
+          "local_byte": "0x00",
+          "historical_byte": "0x3c",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12802,
+          "local_byte": "0x00",
+          "historical_byte": "0xeb",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12803,
+          "local_byte": "0x00",
+          "historical_byte": "0x4d",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12804,
+          "local_byte": "0x00",
+          "historical_byte": "0x20",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12805,
+          "local_byte": "0x00",
+          "historical_byte": "0x76",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12806,
+          "local_byte": "0x00",
+          "historical_byte": "0x1a",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12807,
+          "local_byte": "0x00",
+          "historical_byte": "0x35",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12808,
+          "local_byte": "0x00",
+          "historical_byte": "0xaa",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12809,
+          "local_byte": "0x00",
+          "historical_byte": "0xee",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12810,
+          "local_byte": "0x00",
+          "historical_byte": "0xac",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12811,
+          "local_byte": "0x00",
+          "historical_byte": "0x85",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12812,
+          "local_byte": "0x00",
+          "historical_byte": "0x87",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12813,
+          "local_byte": "0x00",
+          "historical_byte": "0xc5",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12814,
+          "local_byte": "0x00",
+          "historical_byte": "0x80",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12815,
+          "local_byte": "0x00",
+          "historical_byte": "0x5f",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12816,
+          "local_byte": "0x00",
+          "historical_byte": "0xc0",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12817,
+          "local_byte": "0x00",
+          "historical_byte": "0x32",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12818,
+          "local_byte": "0x00",
+          "historical_byte": "0x9c",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12819,
+          "local_byte": "0x00",
+          "historical_byte": "0x5f",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12820,
+          "local_byte": "0x00",
+          "historical_byte": "0x16",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12821,
+          "local_byte": "0x00",
+          "historical_byte": "0xb4",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12822,
+          "local_byte": "0x00",
+          "historical_byte": "0xab",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12823,
+          "local_byte": "0x00",
+          "historical_byte": "0x68",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12824,
+          "local_byte": "0x00",
+          "historical_byte": "0x86",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12825,
+          "local_byte": "0x00",
+          "historical_byte": "0x60",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12826,
+          "local_byte": "0x00",
+          "historical_byte": "0x01",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12827,
+          "local_byte": "0x00",
+          "historical_byte": "0xe5",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12828,
+          "local_byte": "0x00",
+          "historical_byte": "0x7c",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12829,
+          "local_byte": "0x00",
+          "historical_byte": "0x83",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12830,
+          "local_byte": "0x00",
+          "historical_byte": "0xf7",
+          "exclusion_provenance": "compiler_immutableReferences:4333"
+        },
+        {
+          "offset": 12881,
+          "local_byte": "0x00",
+          "historical_byte": "0xc5",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12882,
+          "local_byte": "0x00",
+          "historical_byte": "0xd2",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12883,
+          "local_byte": "0x00",
+          "historical_byte": "0x46",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12884,
+          "local_byte": "0x00",
+          "historical_byte": "0x01",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12885,
+          "local_byte": "0x00",
+          "historical_byte": "0x86",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12886,
+          "local_byte": "0x00",
+          "historical_byte": "0xf7",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12887,
+          "local_byte": "0x00",
+          "historical_byte": "0x23",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12888,
+          "local_byte": "0x00",
+          "historical_byte": "0x3c",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12889,
+          "local_byte": "0x00",
+          "historical_byte": "0x92",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12890,
+          "local_byte": "0x00",
+          "historical_byte": "0x7e",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12891,
+          "local_byte": "0x00",
+          "historical_byte": "0x7d",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12892,
+          "local_byte": "0x00",
+          "historical_byte": "0xb2",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12893,
+          "local_byte": "0x00",
+          "historical_byte": "0xdc",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12894,
+          "local_byte": "0x00",
+          "historical_byte": "0xc7",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12895,
+          "local_byte": "0x00",
+          "historical_byte": "0x03",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12896,
+          "local_byte": "0x00",
+          "historical_byte": "0xc0",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12897,
+          "local_byte": "0x00",
+          "historical_byte": "0xe5",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12899,
+          "local_byte": "0x00",
+          "historical_byte": "0xb6",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12900,
+          "local_byte": "0x00",
+          "historical_byte": "0x53",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12901,
+          "local_byte": "0x00",
+          "historical_byte": "0xca",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12902,
+          "local_byte": "0x00",
+          "historical_byte": "0x82",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12903,
+          "local_byte": "0x00",
+          "historical_byte": "0x27",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12904,
+          "local_byte": "0x00",
+          "historical_byte": "0x3b",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12905,
+          "local_byte": "0x00",
+          "historical_byte": "0x7b",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12906,
+          "local_byte": "0x00",
+          "historical_byte": "0xfa",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12907,
+          "local_byte": "0x00",
+          "historical_byte": "0xd8",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12908,
+          "local_byte": "0x00",
+          "historical_byte": "0x04",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12909,
+          "local_byte": "0x00",
+          "historical_byte": "0x5d",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12910,
+          "local_byte": "0x00",
+          "historical_byte": "0x85",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12911,
+          "local_byte": "0x00",
+          "historical_byte": "0xa4",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12912,
+          "local_byte": "0x00",
+          "historical_byte": "0x70",
+          "exclusion_provenance": "compiler_immutableReferences:4349"
+        },
+        {
+          "offset": 12921,
+          "local_byte": "0x00",
+          "historical_byte": "0xc8",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12922,
+          "local_byte": "0x00",
+          "historical_byte": "0x9e",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12923,
+          "local_byte": "0x00",
+          "historical_byte": "0xfd",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12924,
+          "local_byte": "0x00",
+          "historical_byte": "0xaa",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12925,
+          "local_byte": "0x00",
+          "historical_byte": "0x54",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12926,
+          "local_byte": "0x00",
+          "historical_byte": "0xc0",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12927,
+          "local_byte": "0x00",
+          "historical_byte": "0xf2",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12928,
+          "local_byte": "0x00",
+          "historical_byte": "0x0c",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12929,
+          "local_byte": "0x00",
+          "historical_byte": "0x7a",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12930,
+          "local_byte": "0x00",
+          "historical_byte": "0xdf",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12931,
+          "local_byte": "0x00",
+          "historical_byte": "0x61",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12932,
+          "local_byte": "0x00",
+          "historical_byte": "0x28",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12933,
+          "local_byte": "0x00",
+          "historical_byte": "0x82",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12934,
+          "local_byte": "0x00",
+          "historical_byte": "0xdf",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12935,
+          "local_byte": "0x00",
+          "historical_byte": "0x09",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12936,
+          "local_byte": "0x00",
+          "historical_byte": "0x50",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12937,
+          "local_byte": "0x00",
+          "historical_byte": "0xf5",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12938,
+          "local_byte": "0x00",
+          "historical_byte": "0xa9",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12939,
+          "local_byte": "0x00",
+          "historical_byte": "0x51",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12940,
+          "local_byte": "0x00",
+          "historical_byte": "0x63",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12941,
+          "local_byte": "0x00",
+          "historical_byte": "0x7e",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12942,
+          "local_byte": "0x00",
+          "historical_byte": "0x03",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12943,
+          "local_byte": "0x00",
+          "historical_byte": "0x07",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12944,
+          "local_byte": "0x00",
+          "historical_byte": "0xcd",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12945,
+          "local_byte": "0x00",
+          "historical_byte": "0xcb",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12946,
+          "local_byte": "0x00",
+          "historical_byte": "0x4c",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12947,
+          "local_byte": "0x00",
+          "historical_byte": "0x67",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12948,
+          "local_byte": "0x00",
+          "historical_byte": "0x2f",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12949,
+          "local_byte": "0x00",
+          "historical_byte": "0x29",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12950,
+          "local_byte": "0x00",
+          "historical_byte": "0x8b",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12951,
+          "local_byte": "0x00",
+          "historical_byte": "0x8b",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 12952,
+          "local_byte": "0x00",
+          "historical_byte": "0xc6",
+          "exclusion_provenance": "compiler_immutableReferences:4351"
+        },
+        {
+          "offset": 20961,
+          "local_byte": "0x05",
+          "historical_byte": "0x37",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20962,
+          "local_byte": "0xa7",
+          "historical_byte": "0xbd",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20963,
+          "local_byte": "0x96",
+          "historical_byte": "0xba",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20964,
+          "local_byte": "0x8f",
+          "historical_byte": "0x78",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20965,
+          "local_byte": "0xac",
+          "historical_byte": "0xad",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20966,
+          "local_byte": "0x35",
+          "historical_byte": "0x80",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20967,
+          "local_byte": "0x02",
+          "historical_byte": "0x47",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20968,
+          "local_byte": "0x55",
+          "historical_byte": "0x20",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20969,
+          "local_byte": "0x1d",
+          "historical_byte": "0x41",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20970,
+          "local_byte": "0x22",
+          "historical_byte": "0xe6",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20971,
+          "local_byte": "0xe0",
+          "historical_byte": "0x49",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20972,
+          "local_byte": "0xec",
+          "historical_byte": "0x41",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20973,
+          "local_byte": "0xb0",
+          "historical_byte": "0xd7",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20974,
+          "local_byte": "0xb8",
+          "historical_byte": "0xab",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20975,
+          "local_byte": "0x07",
+          "historical_byte": "0xb2",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20976,
+          "local_byte": "0xe8",
+          "historical_byte": "0x4f",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20977,
+          "local_byte": "0x02",
+          "historical_byte": "0xca",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20978,
+          "local_byte": "0x2a",
+          "historical_byte": "0x95",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20979,
+          "local_byte": "0xfc",
+          "historical_byte": "0x97",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20980,
+          "local_byte": "0x9b",
+          "historical_byte": "0x72",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20981,
+          "local_byte": "0x8d",
+          "historical_byte": "0xf9",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20982,
+          "local_byte": "0x39",
+          "historical_byte": "0xfc",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20983,
+          "local_byte": "0xb4",
+          "historical_byte": "0x80",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20984,
+          "local_byte": "0xa4",
+          "historical_byte": "0x80",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20985,
+          "local_byte": "0x4a",
+          "historical_byte": "0x6e",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20986,
+          "local_byte": "0xd9",
+          "historical_byte": "0x46",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20987,
+          "local_byte": "0x3f",
+          "historical_byte": "0x9b",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20988,
+          "local_byte": "0x60",
+          "historical_byte": "0xbd",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20989,
+          "local_byte": "0x21",
+          "historical_byte": "0x68",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20990,
+          "local_byte": "0x69",
+          "historical_byte": "0xd5",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20991,
+          "local_byte": "0x30",
+          "historical_byte": "0x59",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 20992,
+          "local_byte": "0x0f",
+          "historical_byte": "0x5d",
+          "exclusion_provenance": "sourcify_cborAuxdata:20951"
+        },
+        {
+          "offset": 21014,
+          "local_byte": "0x83",
+          "historical_byte": "0xc0",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21015,
+          "local_byte": "0x5e",
+          "historical_byte": "0x7d",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21016,
+          "local_byte": "0xda",
+          "historical_byte": "0xfc",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21017,
+          "local_byte": "0x33",
+          "historical_byte": "0x7f",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21018,
+          "local_byte": "0x7a",
+          "historical_byte": "0x33",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21019,
+          "local_byte": "0x8c",
+          "historical_byte": "0x16",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21020,
+          "local_byte": "0x80",
+          "historical_byte": "0x8e",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21021,
+          "local_byte": "0x0c",
+          "historical_byte": "0xe9",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21022,
+          "local_byte": "0xdd",
+          "historical_byte": "0xed",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21023,
+          "local_byte": "0xfa",
+          "historical_byte": "0x70",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21024,
+          "local_byte": "0xaa",
+          "historical_byte": "0x22",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21025,
+          "local_byte": "0x86",
+          "historical_byte": "0x4f",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21026,
+          "local_byte": "0x4b",
+          "historical_byte": "0x07",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21027,
+          "local_byte": "0x28",
+          "historical_byte": "0xe3",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21028,
+          "local_byte": "0xd8",
+          "historical_byte": "0x01",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21029,
+          "local_byte": "0xff",
+          "historical_byte": "0x93",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21030,
+          "local_byte": "0x37",
+          "historical_byte": "0x41",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21031,
+          "local_byte": "0xd1",
+          "historical_byte": "0x69",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21032,
+          "local_byte": "0xc4",
+          "historical_byte": "0x94",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21033,
+          "local_byte": "0xa4",
+          "historical_byte": "0xe9",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21034,
+          "local_byte": "0xfa",
+          "historical_byte": "0xed",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21035,
+          "local_byte": "0x37",
+          "historical_byte": "0xe6",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21036,
+          "local_byte": "0xa7",
+          "historical_byte": "0x2c",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21037,
+          "local_byte": "0x0f",
+          "historical_byte": "0x1f",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21038,
+          "local_byte": "0x3d",
+          "historical_byte": "0x4c",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21039,
+          "local_byte": "0xcc",
+          "historical_byte": "0x6f",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21040,
+          "local_byte": "0x19",
+          "historical_byte": "0x34",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21041,
+          "local_byte": "0x84",
+          "historical_byte": "0x51",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21042,
+          "local_byte": "0x24",
+          "historical_byte": "0x5f",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21043,
+          "local_byte": "0x10",
+          "historical_byte": "0xb5",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21044,
+          "local_byte": "0x50",
+          "historical_byte": "0x18",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        },
+        {
+          "offset": 21045,
+          "local_byte": "0x6e",
+          "historical_byte": "0x1b",
+          "exclusion_provenance": "sourcify_cborAuxdata:21004"
+        }
+      ],
+      "status": "LOCAL_REPRODUCTION_VERIFIED"
+    },
+    {
+      "protocol": "AerodromeCL",
+      "implementation_address": "0xec8e5342b19977b4ef8892e02d8daecfa1315831",
+      "compiler_invocation": [
+        "C:\\Users\\Krrish Rebba\\.svm\\0.7.6\\solc-0.7.6.exe",
+        "--standard-json"
+      ],
+      "compiler_version_output": "solc, the solidity compiler commandline interface | Version: 0.7.6+commit.7338295f.Windows.msvc",
+      "compiler_binary_sha256": "0x9214e06741c5cb51a61d745697c905f37480c0c8da1d5ac69e3bacda0063dfa5",
+      "contract_fqn": "contracts/core/CLPool.sol:CLPool",
+      "runtime_len_bytes": 24279,
+      "sourcify_onchain_eq_historical_rpc": true,
+      "immutable_ranges_3way_match": true,
+      "zero_overlapping_exclusions": true,
+      "historical_windows_verified_equal": 3,
+      "historical_onchain_keccak256": "0x772fb5c610b40a122036f544e5b9b5bce6becb19db9524331289d1aaed2d5888",
+      "local_recompiled_keccak256": "0x43f2b027847caaf55c029878dad3a51f3a2dc72201b982eb4053cf1622ea90d3",
+      "exclusions_compiler_immutable_references": [],
+      "exclusions_sourcify_cbor_auxdata": [
+        {
+          "offset": 24226,
+          "historical": {
+            "offset": 24226,
+            "end_exclusive": 24277,
+            "cbor_length": 51,
+            "embedded_solc": "0.7.6",
+            "ipfs_multihash_hex": "1220906b305a6de66ea648a9477a316ac116f4677e4d1e2d20911772df97e2073700"
+          },
+          "local": {
+            "offset": 24226,
+            "end_exclusive": 24277,
+            "cbor_length": 51,
+            "embedded_solc": "0.7.6",
+            "ipfs_multihash_hex": "12205c99b40713d6a61c03b3bde09c137252af675c7183a8a1d34a1fdf6db087bca9"
+          }
+        }
+      ],
+      "diff_count_total": 30,
+      "diff_count_compiler_immutable_references": 0,
+      "diff_count_sourcify_cbor_auxdata": 30,
+      "diff_count_unexplained": 0,
+      "byte_diffs": [
+        {
+          "offset": 24236,
+          "local_byte": "0x5c",
+          "historical_byte": "0x90",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24237,
+          "local_byte": "0x99",
+          "historical_byte": "0x6b",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24238,
+          "local_byte": "0xb4",
+          "historical_byte": "0x30",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24239,
+          "local_byte": "0x07",
+          "historical_byte": "0x5a",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24240,
+          "local_byte": "0x13",
+          "historical_byte": "0x6d",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24241,
+          "local_byte": "0xd6",
+          "historical_byte": "0xe6",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24242,
+          "local_byte": "0xa6",
+          "historical_byte": "0x6e",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24243,
+          "local_byte": "0x1c",
+          "historical_byte": "0xa6",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24244,
+          "local_byte": "0x03",
+          "historical_byte": "0x48",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24245,
+          "local_byte": "0xb3",
+          "historical_byte": "0xa9",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24246,
+          "local_byte": "0xbd",
+          "historical_byte": "0x47",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24247,
+          "local_byte": "0xe0",
+          "historical_byte": "0x7a",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24248,
+          "local_byte": "0x9c",
+          "historical_byte": "0x31",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24249,
+          "local_byte": "0x13",
+          "historical_byte": "0x6a",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24250,
+          "local_byte": "0x72",
+          "historical_byte": "0xc1",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24251,
+          "local_byte": "0x52",
+          "historical_byte": "0x16",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24252,
+          "local_byte": "0xaf",
+          "historical_byte": "0xf4",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24254,
+          "local_byte": "0x5c",
+          "historical_byte": "0x7e",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24255,
+          "local_byte": "0x71",
+          "historical_byte": "0x4d",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24256,
+          "local_byte": "0x83",
+          "historical_byte": "0x1e",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24257,
+          "local_byte": "0xa8",
+          "historical_byte": "0x2d",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24258,
+          "local_byte": "0xa1",
+          "historical_byte": "0x20",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24259,
+          "local_byte": "0xd3",
+          "historical_byte": "0x91",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24260,
+          "local_byte": "0x4a",
+          "historical_byte": "0x17",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24261,
+          "local_byte": "0x1f",
+          "historical_byte": "0x72",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24263,
+          "local_byte": "0x6d",
+          "historical_byte": "0x97",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24264,
+          "local_byte": "0xb0",
+          "historical_byte": "0xe2",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24265,
+          "local_byte": "0x87",
+          "historical_byte": "0x07",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24266,
+          "local_byte": "0xbc",
+          "historical_byte": "0x37",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        },
+        {
+          "offset": 24267,
+          "local_byte": "0xa9",
+          "historical_byte": "0x00",
+          "exclusion_provenance": "sourcify_cborAuxdata:24226"
+        }
+      ],
+      "status": "LOCAL_REPRODUCTION_VERIFIED"
+    }
+  ]
+}

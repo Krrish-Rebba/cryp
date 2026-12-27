@@ -1979,3 +1979,21 @@
   - `python -O scripts/verify_aerodrome_reproduction_v3.py`: **`exit 0`** (`optimize=1`, `unique_ids=12`, `sc_eq_rpc=True`, `imm_eq=True`, `AerodromeV2: 183 = 119 imm + 64 cbor + 0 unexplained`, `AerodromeCL: 30 = 0 imm + 30 cbor + 0 unexplained`, `overall_status = LOCAL_REPRODUCTION_VERIFIED`).
   - `python scripts/test_verify_aerodrome_reproduction_v3.py -v`: **`exit 0`** (`5 / 5` passed in `11.069s`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
+
+---
+
+### Step 137 — Phase 0.8.0.2.6.12: Transformation Range Integrity & Independent Linux CI Validation (`v4`)
+- **Preservation Note:** Existing `v1`/`v2`/`v3` verifier scripts, all prior reports (`0.8.0.2.6`–`0.8.0.2.6.11`), archive files, Rust/Solidity source code, and Steps 125–136 remain completely untouched.
+- **Code & CI Commits:**
+  - `ecccf1d`: added `scripts/verify_aerodrome_reproduction_v4.py`, `scripts/test_verify_aerodrome_reproduction_v4.py`, and `.github/workflows/aerodrome-reproduction-audit.yml`.
+  - `fdcb0e2`: fixed two real cross-platform issues surfaced by Linux CI run `52143188453`: canonical LF SHA-256 anchors for the two manifest JSON files (`0x7fdbbf1b6f8cbe12139c6630d3230f0ded2dc8f2da574ad32008ff7e8216c400`, `0x64f74cd47db4a8db2e96b6c51ba872390f7d253ad38ff83187a9ed05ce8e94dd`) and `SVM_HOME="$HOME/.svm"` in bash.
+- **Independent GitHub Actions CI Runs (`ubuntu-latest`):**
+  - **`Aerodrome Reproduction Audit` (`52143368652`, commit `fdcb0e2`):** **`passed` in 14s** (job `161237262456`) — downloaded & SHA-256-verified official Linux `solc 0.8.19+commit.7dd6d404` (`0x7a5c1d3d...eb48`) and `solc 0.7.6+commit.7338295f` (`0xbd69ea85...a6bb`), executed `python -O scripts/verify_aerodrome_reproduction_v4.py`, and passed `python -O scripts/test_verify_aerodrome_reproduction_v4.py -v`.
+  - **Main `CI` (`52143188400`, commit `ecccf1d`):** `Foundry Test Suite` passed (28s), `Rust Test Suite` passed (1m39s).
+- **Hardened Validation Additions in `v4`:**
+  - Strict transformation-reason allowlist: `{"immutable", "cborAuxdata"}` (rejects unexpected reasons, bad `type`, non-int offsets, missing ids).
+  - Rejects duplicate `(reason, offset)` records and **overlapping ranges** across all `immutable` + `cborAuxdata` exclusions.
+  - Compares complete normalized `(id, start, length)` immutable ranges (with exact multiplicity) **3 ways**: Sourcify `transformations`, Sourcify `runtimeBytecode.immutableReferences`, and local pinned `solc` `evm.deployedBytecode.immutableReferences`.
+  - Explicitly documents that pinned `(block_number, block_hash)` pairs verify archived evidence against independently pinned identifiers (offline verifier, not live-node re-query).
+- **Local Windows Audit Report:** `reports/phase_0_8_0_2_6_12_range_integrity_audit.json` (`exit 0`, `optimize=1`, `7/7` tests passed in `8.232s`, `AerodromeV2: 183 = 119 imm + 64 cbor + 0 unexplained`, `AerodromeCL: 30 = 0 imm + 30 cbor + 0 unexplained`, `3way_imm=True`, `no_overlap=True`, `overall_status = LOCAL_REPRODUCTION_VERIFIED`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
