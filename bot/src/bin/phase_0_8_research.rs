@@ -2553,18 +2553,46 @@ fn select_stratified_candidates<T: Clone>(
     selected
 }
 
-fn compute_historical_evaluation_status(
+const EXPECTED_STAGE_A_STATE_CHECKS: usize = 16;
+const EXPECTED_PREDETERMINED_PARITY_CHECKS: usize = 24;
+
+#[derive(Debug, Clone, Copy)]
+struct HistoricalEvaluationGateInput {
+    header_continuity_ok: bool,
+    state_reconstruction_ok: bool,
+    blocks_reconstructed: usize,
+    expected_blocks: usize,
     fee_complete: bool,
+    state_checks_total: usize,
+    expected_state_checks: usize,
     state_mismatches: usize,
-    parity_checked: usize,
+    predetermined_parity_checked: usize,
+    expected_predetermined_parity_checks: usize,
     parity_mismatches: usize,
-) -> &'static str {
-    if !fee_complete {
+    parity_rpc_failures: usize,
+    parity_skipped_dependency: usize,
+}
+
+fn compute_historical_evaluation_status(input: HistoricalEvaluationGateInput) -> &'static str {
+    if !input.header_continuity_ok
+        || !input.state_reconstruction_ok
+        || input.blocks_reconstructed != input.expected_blocks
+    {
+        "BLOCKED_INCOMPLETE_RECONSTRUCTION"
+    } else if !input.fee_complete {
         "BLOCKED_INCOMPLETE_FEE_COVERAGE"
-    } else if state_mismatches > 0 || parity_mismatches > 0 {
+    } else if input.state_mismatches > 0
+        || input.parity_mismatches > 0
+        || input.parity_rpc_failures > 0
+        || input.parity_skipped_dependency > 0
+    {
         "FAILED_PARITY_OR_STATE_MISMATCH"
-    } else if parity_checked == 0 {
+    } else if input.predetermined_parity_checked == 0 {
         "NOT_VALIDATED_EMPTY_PARITY_SAMPLE"
+    } else if input.state_checks_total != input.expected_state_checks
+        || input.predetermined_parity_checked != input.expected_predetermined_parity_checks
+    {
+        "NOT_VALIDATED_INCOMPLETE_VALIDATION_SAMPLE"
     } else {
         "VALIDATED_COMPLETE"
     }
@@ -2584,23 +2612,32 @@ enum FeeBatchFetchOutcome {
     BatchTimeout,
 }
 
-fn run_adaptive_fee_retry_rounds<T: Clone>(
+async fn run_adaptive_fee_retry_rounds<T, F, Fut>(
     initial_jobs: Vec<T>,
     batch_sizes: &[usize],
-    mut exec_batch: impl FnMut(usize, &[T]) -> FeeBatchFetchOutcome,
-) -> (Vec<(T, u32)>, Vec<T>, DynamicFeeFailureBreakdown) {
+    chunk_delay_ms: u64,
+    batch_error_backoff_ms: u64,
+    round_backoff_ms: &[u64],
+    mut exec_batch: F,
+) -> (Vec<(T, u32)>, Vec<T>, DynamicFeeFailureBreakdown)
+where
+    T: Clone,
+    F: FnMut(usize, Vec<T>) -> Fut,
+    Fut: std::future::Future<Output = FeeBatchFetchOutcome>,
+{
     let mut succeeded = Vec::new();
     let mut pending = initial_jobs;
     let mut breakdown = DynamicFeeFailureBreakdown::default();
 
-    for &batch_size in batch_sizes {
+    for (round_idx, &batch_size) in batch_sizes.iter().enumerate() {
         if pending.is_empty() {
             break;
         }
         let mut next_pending = Vec::new();
         for chunk in pending.chunks(batch_size) {
-            match exec_batch(batch_size, chunk) {
+            match exec_batch(batch_size, chunk.to_vec()).await {
                 FeeBatchFetchOutcome::Responses(items) => {
+                    let received = items.len();
                     for (job, item) in chunk.iter().zip(items) {
                         match item {
                             FeeItemFetchOutcome::Ok(hex_str) => {
@@ -2622,18 +2659,50 @@ fn run_adaptive_fee_retry_rounds<T: Clone>(
                             }
                         }
                     }
+                    // Fail closed on incomplete response cardinality: re-queue missing items.
+                    if received < chunk.len() {
+                        for missing_job in &chunk[received..] {
+                            breakdown.individual_rpc_errors += 1;
+                            next_pending.push(missing_job.clone());
+                        }
+                    }
                 }
                 FeeBatchFetchOutcome::BatchError => {
                     breakdown.batch_level_failures += 1;
                     next_pending.extend_from_slice(chunk);
+                    if batch_error_backoff_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            batch_error_backoff_ms,
+                        ))
+                        .await;
+                    }
                 }
                 FeeBatchFetchOutcome::BatchTimeout => {
                     breakdown.timeouts += 1;
                     next_pending.extend_from_slice(chunk);
+                    if batch_error_backoff_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            batch_error_backoff_ms,
+                        ))
+                        .await;
+                    }
                 }
+            }
+            if chunk_delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(chunk_delay_ms)).await;
             }
         }
         pending = next_pending;
+        if !pending.is_empty() {
+            let backoff_ms = round_backoff_ms.get(round_idx).copied().unwrap_or(0);
+            if backoff_ms > 0 {
+                warn!(
+                    "Dynamic fee retry round after batch_size={batch_size}: {} lookups remaining; backing off {backoff_ms}ms",
+                    pending.len()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            }
+        }
     }
 
     (succeeded, pending, breakdown)
@@ -3215,7 +3284,6 @@ where
 
     let mut historical_fees: HashMap<(u64, Address), u32> = HashMap::new();
     let mut stage_a_dynamic_fee_changes_detected = 0usize;
-    let mut stage_a_dynamic_fee_failures = DynamicFeeFailureBreakdown::default();
     let mut pending_jobs: Vec<(u64, B256, Address, Address, Bytes)> = Vec::new();
     for &(bnum, bhash, _) in headers.iter().skip(1) {
         for (pool_addr, target_addr, calldata) in &dynamic_fee_targets {
@@ -3224,88 +3292,79 @@ where
     }
     let stage_a_dynamic_fee_lookups = pending_jobs.len();
 
-    for &batch_size in &[50usize, 25, 10, 1] {
-        if pending_jobs.is_empty() {
-            break;
-        }
-        let mut next_pending: Vec<(u64, B256, Address, Address, Bytes)> = Vec::new();
-        for chunk in pending_jobs.chunks(batch_size) {
-            let mut batch = alloy::rpc::client::BatchRequest::new(provider.client());
-            let mut waiters = Vec::with_capacity(chunk.len());
-            for (_bnum, bhash, _pool_addr, target_addr, calldata) in chunk {
-                let call_obj = serde_json::json!({
-                    "to": format!("{target_addr:?}"),
-                    "data": format!("0x{}", alloy::hex::encode(calldata)),
-                });
-                let block_tag = serde_json::json!({ "blockHash": format!("{bhash:?}") });
-                let w = batch.add_call::<_, String>("eth_call", &(call_obj, block_tag))?;
-                waiters.push(w);
-            }
-            match batch.send().await {
-                Ok(()) => {
-                    for (job, w) in chunk.iter().zip(waiters) {
-                        let (bnum, _bhash, pool_addr, _target_addr, _data) = job;
-                        match w.await {
-                            Ok(hex_str) => match parse_fee_hex_response(&hex_str) {
-                                Ok(fee_val) => {
-                                    if let Some(base_p) = pool_params.get(pool_addr) {
-                                        if fee_val != base_p.fee_bps_or_pips {
-                                            stage_a_dynamic_fee_changes_detected += 1;
-                                        }
+    let (fee_succeeded_rows, fee_pending_rows, stage_a_dynamic_fee_failures) =
+        run_adaptive_fee_retry_rounds(
+            pending_jobs,
+            &[50usize, 25, 10, 1],
+            300,
+            800,
+            &[1_000, 2_000, 4_000, 0],
+            |_batch_size, chunk| async move {
+                let mut batch = alloy::rpc::client::BatchRequest::new(provider.client());
+                let mut waiters = Vec::with_capacity(chunk.len());
+                for (_bnum, bhash, _pool_addr, target_addr, calldata) in &chunk {
+                    let call_obj = serde_json::json!({
+                        "to": format!("{target_addr:?}"),
+                        "data": format!("0x{}", alloy::hex::encode(calldata)),
+                    });
+                    let block_tag = serde_json::json!({ "blockHash": format!("{bhash:?}") });
+                    match batch.add_call::<_, String>("eth_call", &(call_obj, block_tag)) {
+                        Ok(w) => waiters.push(w),
+                        Err(_) => return FeeBatchFetchOutcome::BatchError,
+                    }
+                }
+                match batch.send().await {
+                    Ok(()) => {
+                        let mut outcomes = Vec::with_capacity(waiters.len());
+                        for w in waiters {
+                            match w.await {
+                                Ok(hex_str) => outcomes.push(FeeItemFetchOutcome::Ok(hex_str)),
+                                Err(e) => {
+                                    let msg = e.to_string().to_lowercase();
+                                    if msg.contains("timeout") {
+                                        outcomes.push(FeeItemFetchOutcome::Timeout);
+                                    } else {
+                                        outcomes.push(FeeItemFetchOutcome::RpcError);
                                     }
-                                    historical_fees.insert((*bnum, *pool_addr), fee_val);
                                 }
-                                Err(_) => {
-                                    stage_a_dynamic_fee_failures.malformed_return_data += 1;
-                                    next_pending.push(job.clone());
-                                }
-                            },
-                            Err(e) => {
-                                let msg = e.to_string().to_lowercase();
-                                if msg.contains("timeout") {
-                                    stage_a_dynamic_fee_failures.timeouts += 1;
-                                } else {
-                                    stage_a_dynamic_fee_failures.individual_rpc_errors += 1;
-                                }
-                                next_pending.push(job.clone());
                             }
+                        }
+                        FeeBatchFetchOutcome::Responses(outcomes)
+                    }
+                    Err(e) => {
+                        let msg = e.to_string().to_lowercase();
+                        if msg.contains("timeout") {
+                            FeeBatchFetchOutcome::BatchTimeout
+                        } else {
+                            FeeBatchFetchOutcome::BatchError
                         }
                     }
                 }
-                Err(e) => {
-                    let msg = e.to_string().to_lowercase();
-                    if msg.contains("timeout") {
-                        stage_a_dynamic_fee_failures.timeouts += 1;
-                    } else {
-                        stage_a_dynamic_fee_failures.batch_level_failures += 1;
-                    }
-                    next_pending.extend_from_slice(chunk);
-                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        }
-        pending_jobs = next_pending;
-        if !pending_jobs.is_empty() {
-            let backoff_ms = match batch_size {
-                50 => 1_000,
-                25 => 2_000,
-                10 => 4_000,
-                _ => 0,
-            };
-            if backoff_ms > 0 {
-                warn!(
-                    "Dynamic fee retry round after batch_size={batch_size}: {} lookups remaining; backing off {backoff_ms}ms",
-                    pending_jobs.len()
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            },
+        )
+        .await;
+
+    for ((bnum, _bhash, pool_addr, _target_addr, _data), fee_val) in fee_succeeded_rows {
+        if let Some(base_p) = pool_params.get(&pool_addr) {
+            if fee_val != base_p.fee_bps_or_pips {
+                stage_a_dynamic_fee_changes_detected += 1;
             }
         }
+        historical_fees.insert((bnum, pool_addr), fee_val);
     }
     let stage_a_dynamic_fee_succeeded = historical_fees.len();
-    let stage_a_dynamic_fee_unavailable = pending_jobs.len();
+    let stage_a_dynamic_fee_unavailable = fee_pending_rows.len();
     let (stage_a_dynamic_fee_coverage_bps, stage_a_dynamic_fee_complete) =
         compute_fee_coverage_bps(stage_a_dynamic_fee_succeeded, stage_a_dynamic_fee_lookups);
+
+    if !stage_a_dynamic_fee_complete {
+        warn!(
+            "ENFORCED EXECUTION GATE: dynamic fee coverage {} bps < 9900 bps ({}/{}); skipping Stage B historical evaluation",
+            stage_a_dynamic_fee_coverage_bps,
+            stage_a_dynamic_fee_succeeded,
+            stage_a_dynamic_fee_lookups
+        );
+    }
 
     let span = to_block.saturating_sub(from_block).max(4);
     let early_cp = from_block + span / 5;
@@ -3335,6 +3394,11 @@ where
                     }
                 }
             }
+        }
+
+        // Hard execution gate: skip Stage B historical evaluation if dynamic fee coverage < 99%.
+        if !stage_a_dynamic_fee_complete {
+            continue;
         }
 
         // Distinct-block Stage B: WETH borrow direction
@@ -3658,9 +3722,6 @@ where
         }
     }
 
-    let total_parity_checked = stage_b_predetermined_parity_checks.len();
-    let total_parity_mismatches = stage_b_predetermined_parity_mismatches;
-
     let mut stage_b_rpc_candidate_checks = Vec::new();
     let mut stage_b_rpc_exact_matches = 0usize;
     let mut stage_b_rpc_mismatches = 0usize;
@@ -3842,13 +3903,24 @@ where
         batch_benchmarks.push(stats);
     }
 
-    let historical_evaluation_status = compute_historical_evaluation_status(
-        stage_a_dynamic_fee_complete,
-        stage_a_state_validation_mismatches,
-        total_parity_checked,
-        total_parity_mismatches + stage_b_rpc_mismatches,
-    )
-    .to_string();
+    let expected_blocks = headers.len().saturating_sub(1);
+    let historical_evaluation_status =
+        compute_historical_evaluation_status(HistoricalEvaluationGateInput {
+            header_continuity_ok: stage_a_continuity_ok,
+            state_reconstruction_ok: stage_a_state_reconstruction_ok,
+            blocks_reconstructed: stage_a_blocks_reconstructed,
+            expected_blocks,
+            fee_complete: stage_a_dynamic_fee_complete,
+            state_checks_total: stage_a_state_validation_checks.len(),
+            expected_state_checks: EXPECTED_STAGE_A_STATE_CHECKS,
+            state_mismatches: stage_a_state_validation_mismatches,
+            predetermined_parity_checked: stage_b_predetermined_parity_checks.len(),
+            expected_predetermined_parity_checks: EXPECTED_PREDETERMINED_PARITY_CHECKS,
+            parity_mismatches: stage_b_predetermined_parity_mismatches + stage_b_rpc_mismatches,
+            parity_rpc_failures: stage_b_rpc_failures,
+            parity_skipped_dependency: stage_b_rpc_skipped_dependency,
+        })
+        .to_string();
 
     let report = SmokeBenchmarkReport {
         chain_id: BASE_CHAIN_ID,
@@ -4702,71 +4774,156 @@ mod tests {
 
     #[test]
     fn test_enforced_coverage_gate_and_status_classification() {
+        let valid = HistoricalEvaluationGateInput {
+            header_continuity_ok: true,
+            state_reconstruction_ok: true,
+            blocks_reconstructed: 500,
+            expected_blocks: 500,
+            fee_complete: true,
+            state_checks_total: EXPECTED_STAGE_A_STATE_CHECKS,
+            expected_state_checks: EXPECTED_STAGE_A_STATE_CHECKS,
+            state_mismatches: 0,
+            predetermined_parity_checked: EXPECTED_PREDETERMINED_PARITY_CHECKS,
+            expected_predetermined_parity_checks: EXPECTED_PREDETERMINED_PARITY_CHECKS,
+            parity_mismatches: 0,
+            parity_rpc_failures: 0,
+            parity_skipped_dependency: 0,
+        };
+
         // 98.9% (3461/3500 = 9888 bps) fails the 99% gate and is BLOCKED
         let (bps, ok) = compute_fee_coverage_bps(3461, 3500);
         assert_eq!(bps, 9888);
         assert!(!ok);
         assert_eq!(
-            compute_historical_evaluation_status(ok, 0, 24, 0),
+            compute_historical_evaluation_status(HistoricalEvaluationGateInput {
+                fee_complete: ok,
+                ..valid
+            }),
             "BLOCKED_INCOMPLETE_FEE_COVERAGE"
+        );
+        // Incomplete reconstruction / header continuity / block count must block
+        assert_eq!(
+            compute_historical_evaluation_status(HistoricalEvaluationGateInput {
+                header_continuity_ok: false,
+                ..valid
+            }),
+            "BLOCKED_INCOMPLETE_RECONSTRUCTION"
+        );
+        assert_eq!(
+            compute_historical_evaluation_status(HistoricalEvaluationGateInput {
+                state_reconstruction_ok: false,
+                ..valid
+            }),
+            "BLOCKED_INCOMPLETE_RECONSTRUCTION"
+        );
+        assert_eq!(
+            compute_historical_evaluation_status(HistoricalEvaluationGateInput {
+                blocks_reconstructed: 499,
+                ..valid
+            }),
+            "BLOCKED_INCOMPLETE_RECONSTRUCTION"
         );
         // Empty parity sample must report NOT_VALIDATED, not zero mismatches
         assert_eq!(
-            compute_historical_evaluation_status(true, 0, 0, 0),
+            compute_historical_evaluation_status(HistoricalEvaluationGateInput {
+                predetermined_parity_checked: 0,
+                ..valid
+            }),
             "NOT_VALIDATED_EMPTY_PARITY_SAMPLE"
         );
-        // Any state or parity mismatch fails
+        // Partial parity (1/24) or partial state checks (15/16) cannot be VALIDATED_COMPLETE
         assert_eq!(
-            compute_historical_evaluation_status(true, 1, 24, 0),
+            compute_historical_evaluation_status(HistoricalEvaluationGateInput {
+                predetermined_parity_checked: 1,
+                ..valid
+            }),
+            "NOT_VALIDATED_INCOMPLETE_VALIDATION_SAMPLE"
+        );
+        assert_eq!(
+            compute_historical_evaluation_status(HistoricalEvaluationGateInput {
+                state_checks_total: 15,
+                ..valid
+            }),
+            "NOT_VALIDATED_INCOMPLETE_VALIDATION_SAMPLE"
+        );
+        // Any state/parity mismatch, RPC failure, or skipped dependency fails
+        assert_eq!(
+            compute_historical_evaluation_status(HistoricalEvaluationGateInput {
+                state_mismatches: 1,
+                ..valid
+            }),
             "FAILED_PARITY_OR_STATE_MISMATCH"
         );
         assert_eq!(
-            compute_historical_evaluation_status(true, 0, 24, 1),
+            compute_historical_evaluation_status(HistoricalEvaluationGateInput {
+                parity_mismatches: 1,
+                ..valid
+            }),
             "FAILED_PARITY_OR_STATE_MISMATCH"
         );
-        // Valid complete requires fee_complete, 0 mismatches, and non-empty parity checks
         assert_eq!(
-            compute_historical_evaluation_status(true, 0, 24, 0),
+            compute_historical_evaluation_status(HistoricalEvaluationGateInput {
+                parity_rpc_failures: 1,
+                ..valid
+            }),
+            "FAILED_PARITY_OR_STATE_MISMATCH"
+        );
+        assert_eq!(
+            compute_historical_evaluation_status(HistoricalEvaluationGateInput {
+                parity_skipped_dependency: 1,
+                ..valid
+            }),
+            "FAILED_PARITY_OR_STATE_MISMATCH"
+        );
+        // Full contract satisfied -> VALIDATED_COMPLETE
+        assert_eq!(
+            compute_historical_evaluation_status(valid),
             "VALIDATED_COMPLETE"
         );
     }
 
-    #[test]
-    fn test_adaptive_fee_retry_recovers_batch_partial_malformed_and_timeout_failures() {
-        let jobs = vec![1u32, 2, 3, 4];
+    #[tokio::test]
+    async fn test_adaptive_fee_retry_recovers_batch_partial_malformed_timeout_and_short_response() {
+        let jobs = vec![1u32, 2, 3, 4, 5];
         let mut call_num = 0usize;
         let (ok, pending, breakdown) =
-            run_adaptive_fee_retry_rounds(jobs, &[4, 2, 1], |bs, chunk| {
+            run_adaptive_fee_retry_rounds(jobs, &[5, 2, 1], 0, 0, &[0, 0, 0], |bs, chunk_owned| {
                 call_num += 1;
-                if bs == 4 {
-                    // Round 1: whole batch fails once
-                    FeeBatchFetchOutcome::BatchError
-                } else if bs == 2 && chunk == [1, 2] {
-                    // Round 2a: partial failure (malformed + rpc error)
-                    FeeBatchFetchOutcome::Responses(vec![
-                        FeeItemFetchOutcome::Ok("0xzzzz".to_string()),
-                        FeeItemFetchOutcome::RpcError,
-                    ])
-                } else if bs == 2 && chunk == [3, 4] {
-                    // Round 2b: one succeeds, one times out
-                    FeeBatchFetchOutcome::Responses(vec![
-                        FeeItemFetchOutcome::Ok("0x73".to_string()),
-                        FeeItemFetchOutcome::Timeout,
-                    ])
-                } else {
-                    // Round 3 (batch_size=1): all remaining recover
-                    FeeBatchFetchOutcome::Responses(vec![FeeItemFetchOutcome::Ok(
-                        "0x92".to_string(),
-                    )])
+                async move {
+                    if bs == 5 {
+                        // Round 1: whole batch fails once
+                        FeeBatchFetchOutcome::BatchError
+                    } else if bs == 2 && chunk_owned == [1, 2] {
+                        // Round 2a: partial failure (malformed + rpc error)
+                        FeeBatchFetchOutcome::Responses(vec![
+                            FeeItemFetchOutcome::Ok("0xzzzz".to_string()),
+                            FeeItemFetchOutcome::RpcError,
+                        ])
+                    } else if bs == 2 && chunk_owned == [3, 4] {
+                        // Round 2b: incomplete response cardinality (only 1 of 2 returned)
+                        FeeBatchFetchOutcome::Responses(vec![FeeItemFetchOutcome::Ok(
+                            "0x73".to_string(),
+                        )])
+                    } else if bs == 2 && chunk_owned == [5] {
+                        // Round 2c: timeout
+                        FeeBatchFetchOutcome::Responses(vec![FeeItemFetchOutcome::Timeout])
+                    } else {
+                        // Round 3 (batch_size=1): all remaining recover
+                        FeeBatchFetchOutcome::Responses(vec![FeeItemFetchOutcome::Ok(
+                            "0x92".to_string(),
+                        )])
+                    }
                 }
-            });
+            })
+            .await;
 
-        assert!(call_num >= 5);
+        assert!(call_num >= 6);
         assert!(pending.is_empty());
-        assert_eq!(ok.len(), 4);
+        assert_eq!(ok.len(), 5);
         assert_eq!(breakdown.batch_level_failures, 1);
         assert_eq!(breakdown.malformed_return_data, 1);
-        assert_eq!(breakdown.individual_rpc_errors, 1);
+        // 1 explicit RpcError (job 2) + 1 missing item from short response (job 4)
+        assert_eq!(breakdown.individual_rpc_errors, 2);
         assert_eq!(breakdown.timeouts, 1);
     }
 
