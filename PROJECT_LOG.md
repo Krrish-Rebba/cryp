@@ -1914,3 +1914,26 @@
   - **`LOCAL_REPRODUCTION_VERIFIED`:** **Not achieved** — `SOURCIFY_VERIFIED` is never automatically promoted to `LOCAL_REPRODUCTION_VERIFIED`.
   - **`IDENTITY_INCOMPLETE`:** Retained honestly for local exact-compiler reproduction because only `solc 0.8.20` is cached locally in `~/.svm` (neither pinned `0.8.19+commit.7dd6d404` nor `0.7.6+commit.7338295f` is installed locally).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
+
+---
+
+### Step 133 — Phase 0.8.0.2.6.8: Self-Contained Sourcify Archive & Local Pinned `solc` Reproduction
+- **Preservation Note:** Existing `v1`–`v5` code, fixtures, all prior reports (`0.8.0.2.6`–`0.8.0.2.6.7`), and Steps 125–132 remain completely untouched. No Rust or Solidity source code was modified.
+- **Self-Contained Archive (`reports/archive/`):**
+  - `sourcify_v2_aerodrome_v2_8453_0xa4e46b4f.json` (`765,543` B, SHA-256 `0x7bcd9dd8e42d9592ff11b4a57086e61a260f7146f1962458b31e92675bdd4acd`, matches `0.8.0.2.6.7`).
+  - `std_json_aerodrome_v2_0_8_19.json` (`133,854` B, SHA-256 `0x812f4cd7dbd059da4f56769511eed3f09704ef2b1d49d573a95962847c5f4dda`, matches `0.8.0.2.6.7`).
+  - `sourcify_v2_aerodrome_cl_8453_0xec8e5342.json` (`964,770` B, SHA-256 `0x25506d134e1c8808865396a136c87b052c3ff88eafbb0e11724d5992ebd918b4`, matches `0.8.0.2.6.7`).
+  - `std_json_aerodrome_cl_0_7_6.json` (`176,331` B, SHA-256 `0x8f2dfcc1235129192050206b1cf31097ff68ac59f6cd52e318b3e9d7dada1451`, matches `0.8.0.2.6.7`).
+- **Official Pinned Compiler Binaries Installed Outside Repo (`%USERPROFILE%\.svm\`):**
+  - `solc 0.8.19+commit.7dd6d404.Windows.msvc`: SHA-256 `0x00d3b5ca64b097964ed6d70d9805a63fdd27113b07c1b2559dbfdd579f994508` (matches `binaries.soliditylang.org/windows-amd64/list.json`).
+  - `solc 0.7.6+commit.7338295f.Windows.msvc`: SHA-256 `0x9214e06741c5cb51a61d745697c905f37480c0c8da1d5ac69e3bacda0063dfa5` (matches `binaries.soliditylang.org/windows-amd64/list.json`).
+- **Local Reproduction Results (`reports/phase_0_8_0_2_6_8_local_reproduction_report.json`):**
+  - **`AerodromeV2` (`Pool.sol:Pool`, `solc 0.8.19+commit.7dd6d404`):**
+    - `21,057 == 21,057` bytes; `hist_k256 = 0xd22754a0a3b39db7298dbbc2be1e34b34320988ea67065c85fa28ae66c02d31e`; `local_k256 = 0x65ce6f3ff1298a37cb35407b75580ab7a55dfff6cbecb4e00788bf9c070e3094`.
+    - `total_diff_bytes_inside_declared = 183` (`7` compiler `immutableReferences` groups + `2` `cborAuxdata` ranges `[21004, 21055]`, `[20951, 21002]`).
+    - **`unexplained_diff_bytes_outside_declared = 0` → `SOURCIFY_VERIFIED` + `LOCAL_REPRODUCTION_VERIFIED`.**
+  - **`AerodromeCL` (`contracts/core/CLPool.sol:CLPool`, `solc 0.7.6+commit.7338295f`):**
+    - `24,279 == 24,279` bytes; `hist_k256 = 0x772fb5c610b40a122036f544e5b9b5bce6becb19db9524331289d1aaed2d5888`; `local_k256 = 0x43f2b027847caaf55c029878dad3a51f3a2dc72201b982eb4053cf1622ea90d3`.
+    - `total_diff_bytes_inside_declared = 30` (`1` `cborAuxdata` range `[24226, 24277]`; all `24,226` executable bytes 100% identical).
+    - **`unexplained_diff_bytes_outside_declared = 0` → `SOURCIFY_VERIFIED` + `LOCAL_REPRODUCTION_VERIFIED`.**
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.

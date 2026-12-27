@@ -1,0 +1,78 @@
+{
+  "chain_id": 8453,
+  "phase": "0.8.0.2.6.8",
+  "title": "Self-Contained Sourcify Archive & Local Pinned solc Reproduction",
+  "raw_rpc_evidence_source": "reports/phase_0_8_0_2_6_7_complete_raw_rpc_evidence.json",
+  "overall_sourcify_status": "SOURCIFY_VERIFIED",
+  "overall_local_reproduction_status": "LOCAL_REPRODUCTION_VERIFIED",
+  "note": "Both AerodromeV2 (solc 0.8.19+commit.7dd6d404) and AerodromeCL (solc 0.7.6+commit.7338295f) were compiled locally from archived stdJsonInput payloads and match the complete historical Base Mainnet eth_getCode bytecodes byte-for-byte outside only compiler-declared immutableReferences and cborAuxdata trailer ranges (0 unexplained bytes).",
+  "implementations": [
+    {
+      "protocol": "AerodromeV2",
+      "implementation_address": "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+      "archived_sourcify_response_file": "reports/archive/sourcify_v2_aerodrome_v2_8453_0xa4e46b4f.json",
+      "archived_sourcify_response_sha256": "0x7bcd9dd8e42d9592ff11b4a57086e61a260f7146f1962458b31e92675bdd4acd",
+      "matches_0_8_0_2_6_7_sourcify_sha256": true,
+      "archived_std_json_input_file": "reports/archive/std_json_aerodrome_v2_0_8_19.json",
+      "archived_std_json_input_sha256": "0x812f4cd7dbd059da4f56769511eed3f09704ef2b1d49d573a95962847c5f4dda",
+      "matches_0_8_0_2_6_7_std_json_sha256": true,
+      "solc_binary_version_output": "solc, the solidity compiler commandline interface | Version: 0.8.19+commit.7dd6d404.Windows.msvc",
+      "solc_binary_sha256": "0x00d3b5ca64b097964ed6d70d9805a63fdd27113b07c1b2559dbfdd579f994508",
+      "contract_fqn": "Pool.sol:Pool",
+      "runtime_len_bytes": 21057,
+      "local_recompiled_keccak256": "0x65ce6f3ff1298a37cb35407b75580ab7a55dfff6cbecb4e00788bf9c070e3094",
+      "historical_onchain_keccak256": "0xd22754a0a3b39db7298dbbc2be1e34b34320988ea67065c85fa28ae66c02d31e",
+      "raw_exact_match": false,
+      "compiler_immutable_ref_groups": 7,
+      "cbor_auxdata_ranges": [
+        [
+          21004,
+          21055
+        ],
+        [
+          20951,
+          21002
+        ]
+      ],
+      "total_diff_bytes_inside_declared": 183,
+      "unexplained_diff_bytes_outside_declared": 0,
+      "sourcify_status": "SOURCIFY_VERIFIED",
+      "local_reproduction_status": "LOCAL_REPRODUCTION_VERIFIED"
+    },
+    {
+      "protocol": "AerodromeCL",
+      "implementation_address": "0xec8e5342b19977b4ef8892e02d8daecfa1315831",
+      "archived_sourcify_response_file": "reports/archive/sourcify_v2_aerodrome_cl_8453_0xec8e5342.json",
+      "archived_sourcify_response_sha256": "0x25506d134e1c8808865396a136c87b052c3ff88eafbb0e11724d5992ebd918b4",
+      "matches_0_8_0_2_6_7_sourcify_sha256": true,
+      "archived_std_json_input_file": "reports/archive/std_json_aerodrome_cl_0_7_6.json",
+      "archived_std_json_input_sha256": "0x8f2dfcc1235129192050206b1cf31097ff68ac59f6cd52e318b3e9d7dada1451",
+      "matches_0_8_0_2_6_7_std_json_sha256": true,
+      "solc_binary_version_output": "solc, the solidity compiler commandline interface | Version: 0.7.6+commit.7338295f.Windows.msvc",
+      "solc_binary_sha256": "0x9214e06741c5cb51a61d745697c905f37480c0c8da1d5ac69e3bacda0063dfa5",
+      "contract_fqn": "contracts/core/CLPool.sol:CLPool",
+      "runtime_len_bytes": 24279,
+      "local_recompiled_keccak256": "0x43f2b027847caaf55c029878dad3a51f3a2dc72201b982eb4053cf1622ea90d3",
+      "historical_onchain_keccak256": "0x772fb5c610b40a122036f544e5b9b5bce6becb19db9524331289d1aaed2d5888",
+      "raw_exact_match": false,
+      "compiler_immutable_ref_groups": 0,
+      "cbor_auxdata_ranges": [
+        [
+          24226,
+          24277
+        ]
+      ],
+      "total_diff_bytes_inside_declared": 30,
+      "unexplained_diff_bytes_outside_declared": 0,
+      "sourcify_status": "SOURCIFY_VERIFIED",
+      "local_reproduction_status": "LOCAL_REPRODUCTION_VERIFIED"
+    }
+  ],
+  "safety_state": {
+    "dry_run": true,
+    "research_mode": true,
+    "deployed_capital_inr": 0,
+    "live_broadcasting": false,
+    "thirty_day_collection_status": "PAUSED_PENDING_INDEPENDENT_REVIEW"
+  }
+}
