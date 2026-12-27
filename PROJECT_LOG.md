@@ -1962,3 +1962,20 @@
   - `python -O scripts/verify_aerodrome_reproduction_v2.py`: **`exit 0`** (`python_optimize_flag = 1`, `network_calls_made = 0`, `all_6_historical_getcode_checks = 6/6`, `AerodromeV2: 183 = 119 imm + 64 cbor + 0 unexplained`, `AerodromeCL: 30 = 0 imm + 30 cbor + 0 unexplained`, `overall_status = LOCAL_REPRODUCTION_VERIFIED`).
   - `python scripts/test_verify_aerodrome_reproduction_v2.py -v`: **`exit 0`** (`5 / 5` passed in `10.423s`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
+
+---
+
+### Step 136 — Phase 0.8.0.2.6.11: Evidence Integrity Anchoring & Sourcify/RPC Cross-Validation (`v3`)
+- **Preservation Note:** Existing `v1`/`v2` verifier scripts, all prior reports (`0.8.0.2.6`–`0.8.0.2.6.10`), archive files, Rust/Solidity source code, and Steps 125–135 remain completely untouched.
+- **New Artifacts:**
+  - `scripts/verify_aerodrome_reproduction_v3.py` — zero `assert` statements; adds:
+    1. **Independently pinned SHA-256 anchors** for `phase_0_8_0_2_6_7_complete_raw_rpc_evidence.json` (`0xdb8e46a02b6580f2c27e80fded0465937e30ac6ba09cdcd97f201bcc2e3dc5ae`) and `phase_0_8_0_2_6_7_reproducible_build_audit.json` (`0xebc7e1d95ad4b50960e839443a6672a0601b087bbc357fe3d35b2be4172cb878`) — defeats coordinated tampering.
+    2. **Explicit Sourcify/RPC cross-validation:** requires `sourcify.runtimeBytecode.onchainBytecode == historical RPC eth_getCode` byte-for-byte **before** applying any transformation offset, and requires Sourcify `immutable` transformation offsets to equal compiler `immutableReferences` offsets.
+    3. **Pinned `(block_number, block_hash)` pairs** across all 3 windows (`75917691`, `75918691`, `75919691`) and **unique JSON-RPC request IDs** across all `12` calls.
+  - `scripts/test_verify_aerodrome_reproduction_v3.py` — `5` tests incl. coordinated tampering (response + `expected_keccak256` altered together under `python -O`), wrong pinned block hash, duplicate request ID, Sourcify `onchainBytecode` mismatch, and valid normal/`-O` runs.
+  - `reports/phase_0_8_0_2_6_11_anchored_reproduction_audit.json` (SHA-256 `0x49b6124237d3841818edf0b6f3673fa69ca033fd6cb4db2b514515e2b3c09b19`).
+- **Verification Results:**
+  - Python version: `3.15.2`
+  - `python -O scripts/verify_aerodrome_reproduction_v3.py`: **`exit 0`** (`optimize=1`, `unique_ids=12`, `sc_eq_rpc=True`, `imm_eq=True`, `AerodromeV2: 183 = 119 imm + 64 cbor + 0 unexplained`, `AerodromeCL: 30 = 0 imm + 30 cbor + 0 unexplained`, `overall_status = LOCAL_REPRODUCTION_VERIFIED`).
+  - `python scripts/test_verify_aerodrome_reproduction_v3.py -v`: **`exit 0`** (`5 / 5` passed in `11.069s`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
