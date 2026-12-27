@@ -2317,8 +2317,17 @@ fn extract_log_order_key(log: &alloy::rpc::types::Log) -> Result<(u64, u64, u64)
 }
 
 fn sort_logs_canonical(logs: &mut [alloy::rpc::types::Log]) -> Result<()> {
+    let mut seen: HashSet<(u64, u64, u64)> = HashSet::with_capacity(logs.len());
     for log in logs.iter() {
-        let _ = extract_log_order_key(log)?;
+        let key = extract_log_order_key(log)?;
+        if !seen.insert(key) {
+            bail!(
+                "Fail-closed: duplicate canonical log ordering key (block={}, tx_index={}, log_index={})",
+                key.0,
+                key.1,
+                key.2
+            );
+        }
     }
     logs.sort_by_key(|l| {
         (
@@ -2436,6 +2445,9 @@ struct SmokeBenchmarkReport {
     stage_a_state_validation_checks: Vec<StageAStateValidationCheck>,
     stage_a_state_validation_matches: usize,
     stage_a_state_validation_mismatches: usize,
+    stage_a_dynamic_fee_lookups: usize,
+    stage_a_dynamic_fee_changes_detected: usize,
+    stage_a_dynamic_fee_unavailable: usize,
     stage_a_wall_ms: u64,
     stage_b_historical_weth_borrow: StageBHistoricalDirectionReport,
     stage_b_historical_usdc_borrow: StageBHistoricalDirectionReport,
@@ -2962,6 +2974,87 @@ where
     )> = Vec::new();
     let mut reconstructed_checkpoints: HashMap<(u64, Address), ProtocolPoolState> = HashMap::new();
 
+    // Batch-fetch historical per-block dynamic fees for all AerodromeCL and AerodromeV2 pools
+    // so Stage B never silently reuses baseline fees when dynamic fees change.
+    let mut dynamic_fee_targets: Vec<(Address, Address, Bytes)> = Vec::new();
+    for entry in &entries {
+        match entry.pool_id.protocol {
+            PoolProtocol::AerodromeCL => {
+                use alloy::sol_types::SolCall;
+                let data = Bytes::from(IAeroClPoolFeeResearch::feeCall {}.abi_encode());
+                dynamic_fee_targets.push((entry.pool_id.address, entry.pool_id.address, data));
+            }
+            PoolProtocol::AerodromeV2 => {
+                use alloy::sol_types::SolCall;
+                let data = Bytes::from(
+                    IAeroV2FactoryResearch::getFeeCall {
+                        pool: entry.pool_id.address,
+                        stable: entry.pool_id.stable.unwrap_or(false),
+                    }
+                    .abi_encode(),
+                );
+                dynamic_fee_targets.push((entry.pool_id.address, entry.leg.factory, data));
+            }
+            _ => {}
+        }
+    }
+
+    let mut historical_fees: HashMap<(u64, Address), u32> = HashMap::new();
+    let mut stage_a_dynamic_fee_lookups = 0usize;
+    let mut stage_a_dynamic_fee_changes_detected = 0usize;
+    let mut stage_a_dynamic_fee_unavailable = 0usize;
+    let mut fee_jobs: Vec<(u64, B256, Address, Address, Bytes)> = Vec::new();
+    for &(bnum, bhash, _) in headers.iter().skip(1) {
+        for (pool_addr, target_addr, calldata) in &dynamic_fee_targets {
+            fee_jobs.push((bnum, bhash, *pool_addr, *target_addr, calldata.clone()));
+        }
+    }
+    for chunk in fee_jobs.chunks(100) {
+        let mut batch = alloy::rpc::client::BatchRequest::new(provider.client());
+        let mut waiters = Vec::with_capacity(chunk.len());
+        for (_bnum, bhash, _pool_addr, target_addr, calldata) in chunk {
+            let call_obj = serde_json::json!({
+                "to": format!("{target_addr:?}"),
+                "data": format!("0x{}", alloy::hex::encode(calldata)),
+            });
+            let block_tag = serde_json::json!({ "blockHash": format!("{bhash:?}") });
+            let w = batch.add_call::<_, String>("eth_call", &(call_obj, block_tag))?;
+            waiters.push(w);
+        }
+        stage_a_dynamic_fee_lookups += chunk.len();
+        if batch.send().await.is_ok() {
+            for ((bnum, _bhash, pool_addr, _target_addr, _data), w) in chunk.iter().zip(waiters) {
+                match w.await {
+                    Ok(hex_str) => {
+                        let clean = hex_str.strip_prefix("0x").unwrap_or(&hex_str);
+                        match U256::from_str_radix(clean, 16)
+                            .ok()
+                            .and_then(|v| u32::try_from(v).ok())
+                        {
+                            Some(fee_val) => {
+                                if let Some(base_p) = pool_params.get(pool_addr) {
+                                    if fee_val != base_p.fee_bps_or_pips {
+                                        stage_a_dynamic_fee_changes_detected += 1;
+                                    }
+                                }
+                                historical_fees.insert((*bnum, *pool_addr), fee_val);
+                            }
+                            None => {
+                                stage_a_dynamic_fee_unavailable += 1;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        stage_a_dynamic_fee_unavailable += 1;
+                    }
+                }
+            }
+        } else {
+            stage_a_dynamic_fee_unavailable += chunk.len();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+
     for &(bnum, bhash, phash) in headers.iter().skip(1) {
         let mut block_evs = events_by_block.remove(&bnum).unwrap_or_default();
         block_evs.sort_by_key(|(tx_idx, log_idx, _)| (*tx_idx, *log_idx));
@@ -3001,13 +3094,33 @@ where
                 weth_hist.incomplete_tick_or_unavailable_skips += weth_loans.len();
                 continue;
             };
-            let p1 = &pool_params[&leg1_entry.pool_id.address];
-            let p2 = &pool_params[&leg2_entry.pool_id.address];
+            let mut p1 = pool_params[&leg1_entry.pool_id.address];
+            let mut p2 = pool_params[&leg2_entry.pool_id.address];
+            if matches!(
+                leg1_entry.pool_id.protocol,
+                PoolProtocol::AerodromeCL | PoolProtocol::AerodromeV2
+            ) {
+                let Some(&f1) = historical_fees.get(&(bnum, leg1_entry.pool_id.address)) else {
+                    weth_hist.incomplete_tick_or_unavailable_skips += weth_loans.len();
+                    continue;
+                };
+                p1.fee_bps_or_pips = f1;
+            }
+            if matches!(
+                leg2_entry.pool_id.protocol,
+                PoolProtocol::AerodromeCL | PoolProtocol::AerodromeV2
+            ) {
+                let Some(&f2) = historical_fees.get(&(bnum, leg2_entry.pool_id.address)) else {
+                    weth_hist.incomplete_tick_or_unavailable_skips += weth_loans.len();
+                    continue;
+                };
+                p2.fee_bps_or_pips = f2;
+            }
             let zfo1 = weth == p1.token0;
             let zfo2 = usdc == p2.token0;
             for &loan in &weth_loans {
                 weth_hist.total_evaluations += 1;
-                let Ok(q1) = quote_pool_local(s1, p1, zfo1, loan) else {
+                let Ok(q1) = quote_pool_local(s1, &p1, zfo1, loan) else {
                     weth_hist.incomplete_tick_or_unavailable_skips += 1;
                     continue;
                 };
@@ -3015,7 +3128,7 @@ where
                     weth_hist.prefilter_rejected += 1;
                     continue;
                 }
-                let Ok(q2) = quote_pool_local(s2, p2, zfo2, q1.amount_out) else {
+                let Ok(q2) = quote_pool_local(s2, &p2, zfo2, q1.amount_out) else {
                     weth_hist.incomplete_tick_or_unavailable_skips += 1;
                     continue;
                 };
@@ -3057,13 +3170,33 @@ where
                 usdc_hist.incomplete_tick_or_unavailable_skips += usdc_loans.len();
                 continue;
             };
-            let p1 = &pool_params[&leg1_entry.pool_id.address];
-            let p2 = &pool_params[&leg2_entry.pool_id.address];
+            let mut p1 = pool_params[&leg1_entry.pool_id.address];
+            let mut p2 = pool_params[&leg2_entry.pool_id.address];
+            if matches!(
+                leg1_entry.pool_id.protocol,
+                PoolProtocol::AerodromeCL | PoolProtocol::AerodromeV2
+            ) {
+                let Some(&f1) = historical_fees.get(&(bnum, leg1_entry.pool_id.address)) else {
+                    usdc_hist.incomplete_tick_or_unavailable_skips += usdc_loans.len();
+                    continue;
+                };
+                p1.fee_bps_or_pips = f1;
+            }
+            if matches!(
+                leg2_entry.pool_id.protocol,
+                PoolProtocol::AerodromeCL | PoolProtocol::AerodromeV2
+            ) {
+                let Some(&f2) = historical_fees.get(&(bnum, leg2_entry.pool_id.address)) else {
+                    usdc_hist.incomplete_tick_or_unavailable_skips += usdc_loans.len();
+                    continue;
+                };
+                p2.fee_bps_or_pips = f2;
+            }
             let zfo1 = usdc == p1.token0;
             let zfo2 = weth == p2.token0;
             for &loan in &usdc_loans {
                 usdc_hist.total_evaluations += 1;
-                let Ok(q1) = quote_pool_local(s1, p1, zfo1, loan) else {
+                let Ok(q1) = quote_pool_local(s1, &p1, zfo1, loan) else {
                     usdc_hist.incomplete_tick_or_unavailable_skips += 1;
                     continue;
                 };
@@ -3071,7 +3204,7 @@ where
                     usdc_hist.prefilter_rejected += 1;
                     continue;
                 }
-                let Ok(q2) = quote_pool_local(s2, p2, zfo2, q1.amount_out) else {
+                let Ok(q2) = quote_pool_local(s2, &p2, zfo2, q1.amount_out) else {
                     usdc_hist.incomplete_tick_or_unavailable_skips += 1;
                     continue;
                 };
@@ -3281,6 +3414,9 @@ where
         stage_a_state_validation_checks,
         stage_a_state_validation_matches,
         stage_a_state_validation_mismatches,
+        stage_a_dynamic_fee_lookups,
+        stage_a_dynamic_fee_changes_detected,
+        stage_a_dynamic_fee_unavailable,
         stage_a_wall_ms,
         stage_b_historical_weth_borrow: weth_hist,
         stage_b_historical_usdc_borrow: usdc_hist,
@@ -3975,8 +4111,11 @@ mod tests {
         missing_log_idx.log_index = None;
         assert!(extract_log_order_key(&missing_log_idx).is_err());
 
-        let mut batch = vec![valid_log, missing_tx_idx];
+        let mut batch = vec![valid_log.clone(), missing_tx_idx];
         assert!(sort_logs_canonical(&mut batch).is_err());
+
+        let mut dup_batch = vec![valid_log.clone(), valid_log];
+        assert!(sort_logs_canonical(&mut dup_batch).is_err());
     }
 
     #[test]
