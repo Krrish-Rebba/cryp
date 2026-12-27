@@ -1,0 +1,201 @@
+{
+  "chain_id": 8453,
+  "phase": "0.8.0.2.7.1",
+  "title": "Corrected Master Validation Gate & Pre-Extended-Collection Readiness Summary",
+  "readiness_verdict": "IDENTITY_AND_PARITY_GATES_PASSED_CALIBRATION_NEXT_BEFORE_PILOT",
+  "supersedes_note": "Corrects 4 null fields in reports/phase_0_8_0_2_7_readiness_summary.json (original preserved untouched).",
+  "validated_prerequisites": {
+    "smoke_benchmark_500_blocks": {
+      "artifact": "reports/phase_0_8_0_2_2_5_1_smoke_benchmark.json",
+      "status": "VALIDATED_COMPLETE",
+      "from_block": 75867624,
+      "to_block": 75868124,
+      "block_count": 501,
+      "blocks_reconstructed": 500,
+      "continuity_ok": true,
+      "state_validation_matches": 16,
+      "state_validation_mismatches": 0,
+      "historical_fees_ok": 3500,
+      "historical_fees_total": 3500,
+      "historical_fees_unavailable": 0,
+      "historical_fee_changes_detected": 476,
+      "historical_fee_coverage_bps": 10000,
+      "predetermined_parity_exact_matches": 24,
+      "rpc_candidate_checks": [
+        {
+          "block_number": 75867854,
+          "block_hash": "0x376f1655c3582722c8f4a04526b1fa039b462d68febb93eff084e6c30592df50",
+          "borrow_asset": "WETH",
+          "leg1_pool": "0xcdac0d6c6c59727a65f871236188350531885c43",
+          "leg2_pool": "0xb4cb800910b228ed3d0834cf79d697127bbb00e5",
+          "loan_amount_wei": 10000000000000000,
+          "local_leg1_out": 15951493,
+          "local_leg2_out": 10000823374348133,
+          "rpc_leg1_out": 15951493,
+          "rpc_leg2_out": 10000823374348133,
+          "leg1_exact_match": true,
+          "leg2_exact_match": true,
+          "rpc_positive_gross": true,
+          "status": "EXACT_MATCH_POSITIVE_GROSS"
+        },
+        {
+          "block_number": 75867854,
+          "block_hash": "0x376f1655c3582722c8f4a04526b1fa039b462d68febb93eff084e6c30592df50",
+          "borrow_asset": "USDC",
+          "leg1_pool": "0xb4cb800910b228ed3d0834cf79d697127bbb00e5",
+          "leg2_pool": "0xcdac0d6c6c59727a65f871236188350531885c43",
+          "loan_amount_wei": 25000000,
+          "local_leg1_out": 15673734809034181,
+          "local_leg2_out": 25000742,
+          "rpc_leg1_out": 15673734809034181,
+          "rpc_leg2_out": 25000742,
+          "leg1_exact_match": true,
+          "leg2_exact_match": true,
+          "rpc_positive_gross": true,
+          "status": "EXACT_MATCH_POSITIVE_GROSS"
+        },
+        {
+          "block_number": 75868096,
+          "block_hash": "0x6b0fa4b0972e8ae664317dd7119d029cd31e0fe4af0a97ff04ff883ad8acd3c0",
+          "borrow_asset": "WETH",
+          "leg1_pool": "0xd0b53d9277642d899df5c87a3966a349a798f224",
+          "leg2_pool": "0xb4cb800910b228ed3d0834cf79d697127bbb00e5",
+          "loan_amount_wei": 10000000000000000,
+          "local_leg1_out": 15945745,
+          "local_leg2_out": 10000592742995839,
+          "rpc_leg1_out": 15945745,
+          "rpc_leg2_out": 10000592742995839,
+          "leg1_exact_match": true,
+          "leg2_exact_match": true,
+          "rpc_positive_gross": true,
+          "status": "EXACT_MATCH_POSITIVE_GROSS"
+        },
+        {
+          "block_number": 75868096,
+          "block_hash": "0x6b0fa4b0972e8ae664317dd7119d029cd31e0fe4af0a97ff04ff883ad8acd3c0",
+          "borrow_asset": "USDC",
+          "leg1_pool": "0xb4cb800910b228ed3d0834cf79d697127bbb00e5",
+          "leg2_pool": "0xd0b53d9277642d899df5c87a3966a349a798f224",
+          "loan_amount_wei": 25000000,
+          "local_leg1_out": 15679025095701853,
+          "local_leg2_out": 25001359,
+          "rpc_leg1_out": 15679025095701853,
+          "rpc_leg2_out": 25001359,
+          "leg1_exact_match": true,
+          "leg2_exact_match": true,
+          "rpc_positive_gross": true,
+          "status": "EXACT_MATCH_POSITIVE_GROSS"
+        },
+        {
+          "block_number": 75868094,
+          "block_hash": "0x240b05e24439dc18d3f365f7a9f921eb2b57f058a93cb969e0d90df0bb979d37",
+          "borrow_asset": "WETH",
+          "leg1_pool": "0xcdac0d6c6c59727a65f871236188350531885c43",
+          "leg2_pool": "0xb4cb800910b228ed3d0834cf79d697127bbb00e5",
+          "loan_amount_wei": 10000000000000000,
+          "local_leg1_out": 15945102,
+          "local_leg2_out": 10000457426299373,
+          "rpc_leg1_out": 15945102,
+          "rpc_leg2_out": 10000457426299373,
+          "leg1_exact_match": true,
+          "leg2_exact_match": true,
+          "rpc_positive_gross": true,
+          "status": "EXACT_MATCH_POSITIVE_GROSS"
+        },
+        {
+          "block_number": 75868096,
+          "block_hash": "0x6b0fa4b0972e8ae664317dd7119d029cd31e0fe4af0a97ff04ff883ad8acd3c0",
+          "borrow_asset": "WETH",
+          "leg1_pool": "0xd0b53d9277642d899df5c87a3966a349a798f224",
+          "leg2_pool": "0xb4cb800910b228ed3d0834cf79d697127bbb00e5",
+          "loan_amount_wei": 50000000000000000,
+          "local_leg1_out": 79728396,
+          "local_leg2_out": 50001224054526163,
+          "rpc_leg1_out": 79728396,
+          "rpc_leg2_out": 50001224054526163,
+          "leg1_exact_match": true,
+          "leg2_exact_match": true,
+          "rpc_positive_gross": true,
+          "status": "EXACT_MATCH_POSITIVE_GROSS"
+        },
+        {
+          "block_number": 75868096,
+          "block_hash": "0x6b0fa4b0972e8ae664317dd7119d029cd31e0fe4af0a97ff04ff883ad8acd3c0",
+          "borrow_asset": "USDC",
+          "leg1_pool": "0xb4cb800910b228ed3d0834cf79d697127bbb00e5",
+          "leg2_pool": "0xd0b53d9277642d899df5c87a3966a349a798f224",
+          "loan_amount_wei": 100000000,
+          "local_leg1_out": 62713837184134936,
+          "local_leg2_out": 100001341,
+          "rpc_leg1_out": 62713837184134936,
+          "rpc_leg2_out": 100001341,
+          "leg1_exact_match": true,
+          "leg2_exact_match": true,
+          "rpc_positive_gross": true,
+          "status": "EXACT_MATCH_POSITIVE_GROSS"
+        }
+      ],
+      "rpc_candidate_exact_matches": 7
+    },
+    "expanded_registry": {
+      "artifact": "reports/phase_0_8_0_2_5_1_expanded_market_universe_corrected.json",
+      "snapshot_block": 75919691,
+      "tokens_verified": 8,
+      "pools_validated": 92,
+      "eligible_directional_routes": 1152
+    },
+    "second_provider_quote_agreement_v3": {
+      "artifact": "reports/phase_0_8_0_2_6_2_protocol_stratified_eval_v3.json",
+      "combos_sampled": 15,
+      "combos_available": 15,
+      "exact_matches": 48,
+      "total_checks": 48,
+      "mismatches": 0,
+      "failures": 0
+    },
+    "aerodrome_fee_to_quote_parity_v4": {
+      "artifact": "reports/phase_0_8_0_2_6_3_pool_identity_and_fee_parity.json",
+      "exact_matches": 18,
+      "total_checks": 18,
+      "live_dynamic_fee_changes_verified": 2
+    },
+    "univ3_and_pool_identity_v5": {
+      "artifact": "reports/phase_0_8_0_2_6_4_univ3_runtime_identity.json",
+      "verified_count": 276,
+      "total_checks": 276,
+      "univ3_verified": 126,
+      "univ3_template_len_bytes": 22142,
+      "univ3_masked_template_hash": "0x625b6d8f5997d0c283ff977419660c618cb36c48553129d0ecbb8c7bcde0c9ca"
+    },
+    "aerodrome_reproducible_builds_v4_ci": {
+      "artifact": "reports/phase_0_8_0_2_6_12_range_integrity_audit.json",
+      "overall_status": "LOCAL_REPRODUCTION_VERIFIED",
+      "ci_workflow_run_id": 52143368652,
+      "main_ci_run_id": 52143368777,
+      "aerodrome_v2_unexplained": 0,
+      "aerodrome_cl_unexplained": 0,
+      "all_3way_immutable_ranges_match": true,
+      "all_zero_overlapping_exclusions": true
+    }
+  },
+  "known_limitations": [
+    "48/48 second-provider quote agreement checks are not 48 profitable arbitrage opportunities.",
+    "276/276 pool identity checks establish contract identity, not executable profitability.",
+    "500-block benchmark is a smoke test, not a representative 30-day market study.",
+    "Cost funnel has not been exercised on live positive-gross candidates in the v3 sample (0 positive-gross).",
+    "Zero demonstrated profitable candidates after complete execution costs to date."
+  ],
+  "approved_next_sequence": [
+    "Phase 0.8.0.2.8 \u2014 Route-family gas calibration (UniV2, AeroCL, non-WETH/USDC via isolated Anvil forks)",
+    "Phase 0.8.0.2.9 \u2014 FX and cost-model validation (USDC, USDbC, DAI, cbBTC with provenance and timestamps)",
+    "Phase 0.8.0.2.10 \u2014 One-day (~43,200-block) historical pilot",
+    "Phase 0.8.0.2.11 \u2014 Independent pilot review before any 30-day collection decision"
+  ],
+  "safety_state": {
+    "dry_run": true,
+    "research_mode": true,
+    "deployed_capital_inr": 0,
+    "live_broadcasting": false,
+    "thirty_day_collection_status": "PAUSED_PENDING_CALIBRATION_AND_PILOT"
+  }
+}

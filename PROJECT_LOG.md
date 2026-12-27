@@ -2017,3 +2017,11 @@
   3. Empirical FX conversion for non-`WETH` borrow assets (`USDC`, `USDbC`, `DAI`, `cbBTC`).
   4. Positive net-profit evidence after actual L1+L2+flash+tax costs (`0` profitable candidates to date).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, extended collection remains paused pending user go-ahead.
+
+---
+
+### Step 139 — Phase 0.8.0.2.7.1: Corrected Readiness Summary (Zero Null Fields)
+- **Preservation Note:** Original `reports/phase_0_8_0_2_7_readiness_summary.json` and Step 138 remain untouched.
+- **Artifact:** `reports/phase_0_8_0_2_7_1_readiness_summary_corrected.json` (programmatically verified zero `null` fields).
+- **Corrections:** Populated `smoke_benchmark_500_blocks` directly from `reports/phase_0_8_0_2_2_5_1_smoke_benchmark.json`: `status = VALIDATED_COMPLETE`, `from_block = 75867624`, `to_block = 75868124`, `block_count = 501`, `blocks_reconstructed = 500`, `historical_fees_ok = 3500`, `historical_fees_total = 3500`, `historical_fees_unavailable = 0`, `historical_fee_changes_detected = 476`, `historical_fee_coverage_bps = 10000`, `state_validation_matches = 16`, `predetermined_parity_exact_matches = 24`, `rpc_candidate_checks = 7`, `rpc_candidate_exact_matches = 7`. Added explicit `known_limitations` and `approved_next_sequence` (`0.8.0.2.8` → `0.8.0.2.9` → `0.8.0.2.10` → `0.8.0.2.11`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection paused pending calibration and 1-day pilot.
