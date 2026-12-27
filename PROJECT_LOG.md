@@ -1898,3 +1898,19 @@
     - `recompiledBytecode vs onchainBytecode`: **`30` differing raw bytes** inside `1` declared `cborAuxdata` trailer (`offset: 24226`); all `24,226` executable bytes match.
 - **Strict Reproducibility Verdict:** **`IDENTITY_INCOMPLETE`** — criteria were NOT loosened. Neither raw unmasked runtime bytecode equals Sourcify's unmasked `recompiledBytecode`, and neither historical compiler (`0.8.19` / `0.7.6`) was executed locally in this environment.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
+
+---
+
+### Step 132 — Phase 0.8.0.2.6.7: Complete Replayable Raw RPC Evidence & Three-Way Status Separation
+- **Preservation Note:** Existing `v1`–`v5` code, fixtures, all prior reports (incl. `0.8.0.2.6.6`), and Steps 125–131 remain completely untouched. No Rust or Solidity source code was modified.
+- **Artifacts:**
+  - `reports/phase_0_8_0_2_6_7_complete_raw_rpc_evidence.json` (`284` KB; **all `12` complete, untruncated raw JSON-RPC requests & responses**, including the full `result` hex string for all `6` `eth_getCode` calls plus prefix/suffix/length, SHA-256, and recomputed Keccak-256).
+  - `reports/phase_0_8_0_2_6_7_reproducible_build_audit.json` (immutable Sourcify v2 metadata URLs, SHA-256 digests of full Sourcify responses and `stdJsonInput`, and explicit three-way status separation).
+- **Recomputed Keccak-256 Verification (`6 / 6` Exact Matches Across `75917691`, `75918691`, `75919691`):**
+  - `AerodromeV2` (`0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7`, `21,057` bytes, `3/3` windows): `0xd22754a0a3b39db7298dbbc2be1e34b34320988ea67065c85fa28ae66c02d31e` (`match = True`).
+  - `AerodromeCL` (`0xec8e5342b19977b4ef8892e02d8daecfa1315831`, `24,279` bytes, `3/3` windows): `0x772fb5c610b40a122036f544e5b9b5bce6becb19db9524331289d1aaed2d5888` (`match = True`).
+- **Explicit Three-Way Status Separation:**
+  - **`SOURCIFY_VERIFIED`:** Both `AerodromeV2` (`matchId: 59572`) and `AerodromeCL` (`matchId: 4300095`) (`creationMatch=match`, `runtimeMatch=match`; SHA-256 of full Sourcify API response & `stdJsonInput` recorded).
+  - **`LOCAL_REPRODUCTION_VERIFIED`:** **Not achieved** — `SOURCIFY_VERIFIED` is never automatically promoted to `LOCAL_REPRODUCTION_VERIFIED`.
+  - **`IDENTITY_INCOMPLETE`:** Retained honestly for local exact-compiler reproduction because only `solc 0.8.20` is cached locally in `~/.svm` (neither pinned `0.8.19+commit.7dd6d404` nor `0.7.6+commit.7338295f` is installed locally).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.

@@ -1,0 +1,169 @@
+{
+  "chain_id": 8453,
+  "phase": "0.8.0.2.6.7",
+  "title": "Complete Replayable Raw RPC Evidence & Reproducible Build Status Separation",
+  "complete_raw_rpc_evidence_file": "reports/phase_0_8_0_2_6_7_complete_raw_rpc_evidence.json",
+  "raw_calls_total": 12,
+  "complete_eth_getcode_responses_count": 6,
+  "all_6_recomputed_keccak256_match_expected": true,
+  "local_svm_compilers_available": [
+    "0.8.20"
+  ],
+  "three_way_status_separation": {
+    "sourcify_external_verification": "SOURCIFY_VERIFIED",
+    "local_exact_compiler_reproduction": "IDENTITY_INCOMPLETE",
+    "promotion_rule": "SOURCIFY_VERIFIED is NEVER automatically promoted to LOCAL_REPRODUCTION_VERIFIED."
+  },
+  "implementations": [
+    {
+      "protocol": "AerodromeV2",
+      "implementation_address": "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+      "sourcify_api_url": "https://sourcify.dev/server/v2/contract/8453/0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7?fields=all",
+      "sourcify_match_id": "59572",
+      "sourcify_verified_at": "2024-08-08T10:40:23Z",
+      "sourcify_creation_match": "match",
+      "sourcify_runtime_match": "match",
+      "sourcify_full_response_sha256": "0x7bcd9dd8e42d9592ff11b4a57086e61a260f7146f1962458b31e92675bdd4acd",
+      "std_json_input_sha256": "0x812f4cd7dbd059da4f56769511eed3f09704ef2b1d49d573a95962847c5f4dda",
+      "std_json_input_sources_count": 1,
+      "compiler": "solc",
+      "compiler_version": "0.8.19+commit.7dd6d404",
+      "compiler_settings": {
+        "metadata": {
+          "bytecodeHash": "ipfs"
+        },
+        "libraries": {},
+        "optimizer": {
+          "runs": 200,
+          "enabled": true
+        },
+        "evmVersion": "paris",
+        "remappings": []
+      },
+      "transformations": [
+        {
+          "id": "4333",
+          "type": "replace",
+          "offset": 12799,
+          "reason": "immutable"
+        },
+        {
+          "id": "4335",
+          "type": "replace",
+          "offset": 12756,
+          "reason": "immutable"
+        },
+        {
+          "id": "4337",
+          "type": "replace",
+          "offset": 12713,
+          "reason": "immutable"
+        },
+        {
+          "id": "4340",
+          "type": "replace",
+          "offset": 5663,
+          "reason": "immutable"
+        },
+        {
+          "id": "4343",
+          "type": "replace",
+          "offset": 5708,
+          "reason": "immutable"
+        },
+        {
+          "id": "4349",
+          "type": "replace",
+          "offset": 12881,
+          "reason": "immutable"
+        },
+        {
+          "id": "4351",
+          "type": "replace",
+          "offset": 12921,
+          "reason": "immutable"
+        },
+        {
+          "id": "1",
+          "type": "replace",
+          "offset": 21004,
+          "reason": "cborAuxdata"
+        },
+        {
+          "id": "2",
+          "type": "replace",
+          "offset": 20951,
+          "reason": "cborAuxdata"
+        }
+      ],
+      "sourcify_status": "SOURCIFY_VERIFIED",
+      "local_reproduction_status": "IDENTITY_INCOMPLETE",
+      "local_reproduction_reason": "Pinned compiler binary not installed in local ~/.svm (only 0.8.20 present); local reproduction not executed."
+    },
+    {
+      "protocol": "AerodromeCL",
+      "implementation_address": "0xec8e5342b19977b4ef8892e02d8daecfa1315831",
+      "sourcify_api_url": "https://sourcify.dev/server/v2/contract/8453/0xec8e5342b19977b4ef8892e02d8daecfa1315831?fields=all",
+      "sourcify_match_id": "4300095",
+      "sourcify_verified_at": "2024-08-09T01:52:14Z",
+      "sourcify_creation_match": "match",
+      "sourcify_runtime_match": "match",
+      "sourcify_full_response_sha256": "0x25506d134e1c8808865396a136c87b052c3ff88eafbb0e11724d5992ebd918b4",
+      "std_json_input_sha256": "0x8f2dfcc1235129192050206b1cf31097ff68ac59f6cd52e318b3e9d7dada1451",
+      "std_json_input_sources_count": 33,
+      "compiler": "solc",
+      "compiler_version": "0.7.6+commit.7338295f",
+      "compiler_settings": {
+        "metadata": {
+          "bytecodeHash": "ipfs"
+        },
+        "libraries": {
+          "contracts/periphery/libraries/NFTSVG.sol": {
+            "NFTSVG": "0xe1c8e08dd0641c568c2abe78a745ea60aaf92c04"
+          },
+          "contracts/periphery/libraries/NFTDescriptor.sol": {
+            "NFTDescriptor": "0x0681d141da398e567a677f0eaf13c8815c4ec818"
+          }
+        },
+        "optimizer": {
+          "runs": 200,
+          "enabled": true
+        },
+        "evmVersion": "istanbul",
+        "remappings": [
+          ":@ensdomains/=node_modules/@ensdomains/",
+          ":@nomad-xyz/=lib/ExcessivelySafeCall/",
+          ":@openzeppelin/=lib/openzeppelin-contracts/",
+          ":@solidity-parser/=node_modules/solhint/node_modules/@solidity-parser/",
+          ":@uniswap/=lib/solidity-lib/",
+          ":ExcessivelySafeCall/=lib/ExcessivelySafeCall/src/",
+          ":base64-sol/=lib/base64/",
+          ":base64/=lib/base64/",
+          ":ds-test/=lib/forge-std/lib/ds-test/src/",
+          ":forge-std/=lib/forge-std/src/",
+          ":hardhat/=node_modules/hardhat/",
+          ":openzeppelin-contracts/=lib/openzeppelin-contracts/contracts/",
+          ":solidity-lib/=lib/solidity-lib/contracts/"
+        ]
+      },
+      "transformations": [
+        {
+          "id": "1",
+          "type": "replace",
+          "offset": 24226,
+          "reason": "cborAuxdata"
+        }
+      ],
+      "sourcify_status": "SOURCIFY_VERIFIED",
+      "local_reproduction_status": "IDENTITY_INCOMPLETE",
+      "local_reproduction_reason": "Pinned compiler binary not installed in local ~/.svm (only 0.8.20 present); local reproduction not executed."
+    }
+  ],
+  "safety_state": {
+    "dry_run": true,
+    "research_mode": true,
+    "deployed_capital_inr": 0,
+    "live_broadcasting": false,
+    "thirty_day_collection_status": "PAUSED_PENDING_INDEPENDENT_REVIEW"
+  }
+}
