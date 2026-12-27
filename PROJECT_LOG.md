@@ -1621,3 +1621,41 @@
     - `sweep_profitable_at_250k_0_gwei`: `1 / 32`; `sweep_profitable_at_300k_0_001_gwei`: `0 / 32`.
   - **Overall Conclusion:** `SENSITIVE_TO_GAS_OR_CALLDATA_ASSUMPTIONS` (strictly because aggressive lower-bound `150k–200k @ 0 gwei` cells flip `8/21` candidates positive and `50 USDC` hits `+$0.000045` at `250k @ 0 gwei`). Under every realistic scenario (`>= 250k` gas or `>= observed p25/p50` priority fee), **`0 / 21` candidates are profitable**. Does NOT establish realizable profitability.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
+
+---
+
+### Step 122 — Phase 0.8.0.2.4.1: Exact Production Calldata, Signed-Tx L1 Fees & Isolated Anvil Historical Fork Gas Validation (`21/21`)
+- **Code Commit:** `1edeefb` (`bot/src/bin/exact_execution_cost_validation.rs`, separate from this research-artifact commit)
+- **CI Run:** `52105894835` (`Rust Test Suite`: passed in 1m23s, `Foundry Test Suite`: passed in 23s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --bin exact_execution_cost_validation --locked --offline`: `2 / 2` passed (`183` total workspace tests expected across all crates).
+  - `cargo build --release --locked --offline --bin exact_execution_cost_validation`: passed with zero warnings.
+  - Compiled `contracts/src/FlashArbExecutor.sol` via Solc `0.8.20` (`via_ir=true`, optimizer `200` runs) in an ASCII build directory (`%USERPROFILE%\.cryp_contracts_build`) to avoid Windows `solc.exe` Unicode path issues.
+- **Validation Report:** `reports/phase_0_8_0_2_4_1_exact_execution_cost_validation.json` (all prior reports preserved untouched).
+  - **Methodology:** Deployed the actual compiled `FlashArbExecutor.sol` bytecode and called `setApprovedRouter(router, true)` on local ephemeral `anvil.exe 1.10.1` Base historical forks (`75867854..=75867858`, `75868094..=75868100`). Used `evm_snapshot` / `evm_revert` before every candidate so earlier trades never consumed pool spreads for later candidates. Only `tx_status_success == Some(true)` diagnostic receipt `gasUsed` values are accepted.
+  - **Fork Execution Results:**
+    - `fork_exact_prod_succeeded`: **`0 / 21`** (`21 / 21` reverted under production `compute_min_onchain_profit_from_pct` with `MIN_NET_PROFIT_INR=1.0`, `USD_INR_RATE=85.0`).
+    - `fork_diagnostic_1wei_succeeded`: **`21 / 21`** (`0` reverts, `0` incomplete evidence).
+  - **Measured `FlashArbExecutor.executeArbitrageMulti` Gas (full 2-hop Balancer flash loan + swaps + repayment):**
+    - **`min = 331,408` gas** (`idx=13`, `UniV3 -> UniV3`, `0.01 WETH`).
+    - **`p50 = 396,040` gas** (`idx=10..12, 17..20`, `AeroV2 -> UniV3`).
+    - **`max = 434,612` gas** (`idx=1, 3, 5, 7, 9`, `UniV3 -> AeroV2`, `25 USDC`).
+    - *Key finding:* Measured median gas (`396,040`) is **+32% higher** than Phase 0.8.0.2.3's `300,000` estimate and **completely rules out** the hypothetical `150k–250k` cells that appeared positive in Phase 0.8.0.2.4.
+  - **ABI Calldata vs Full Signed EIP-1559 Envelope L1 Data Fees (separate `GasPriceOracle.getL1Fee` calls):**
+    - Envelope adds **`+391,708,269` to `+441,773,183` wei (+51% to +73%)** over ABI calldata alone:
+      - `idx=0` (WETH, `75867854`): ABI `754,188,947` wei → signed tx **`1,182,850,826` wei** (`+428,661,879` wei).
+      - `idx=1` (USDC, `75867854`): ABI `772,665,752` wei → signed tx **`1,168,069,382` wei** (`+395,403,630` wei).
+      - `idx=14` (WETH, `75868096`): ABI `605,879,485` wei → signed tx **`1,047,652,668` wei** (`+441,773,183` wei).
+  - **Priority-Fee Breakdown (`12` candidate blocks):**
+    - `ORDINARY_NON_DEX_INCLUDED_TX`: `n=491`, `p25=0.001 gwei`, `p50=2,488,358 wei (~0.00249 gwei)`, `p75=15,625,001 wei`, `p90=41,836,283 wei`, `max=3,334,589,327 wei`.
+    - `DEX_UNIVERSAL_ROUTER_OR_SWAP_TX`: `n=0` (`insufficient_sample=true`; BlastAPI public returned no receipts/matches for the listed router set in these `12` blocks).
+    - `MULTISWAP_ARB_LIKE_TX`: `n=0` (`insufficient_sample=true`).
+  - **Recalculated Profitability (measured fork gas + signed-tx L1 fee + historical baseFee + historical Balancer fee):**
+    - `0 gwei` priority fee (base fee only): **`0 / 21` profitable** (`idx=14` best WETH: **`-468,683,126,505` wei**; `idx=15` best USDC: **`-1,336` = `-0.001336 USDC`**).
+    - `ordinary_p50 (~0.00249 gwei)`: **`0 / 21` profitable**.
+    - `0.001 gwei`: **`0 / 21` profitable**.
+    - `0.01 gwei`: **`0 / 21` profitable**.
+    - Loan-size sweeps (`32` points): **`0 / 32`** profitable at `0 gwei`, **`0 / 32`** at `0.001 gwei`.
+  - **Overall Conclusion:** **`ROBUST_NEGATIVE_WITH_MEASURED_FORK_GAS_AND_SIGNED_TX_L1`**. The earlier `SENSITIVE` result in Phase 0.8.0.2.4 was strictly an artifact of untested `150k–200k` gas guesses. All `21` candidates and all `32` sweep points are robustly negative with actual measured `FlashArbExecutor.sol` fork gas and full signed EIP-1559 L1 data fees.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
