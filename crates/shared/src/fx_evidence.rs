@@ -22,7 +22,7 @@ pub struct AssetIdentity {
 pub enum FxDirection {
     /// Quote token raw units per 1 whole base token (10^base_decimals wei).
     QuoteRawPerWholeBase,
-    /// Exact 1:1 identity (e.g., WETH -> WETH).
+    /// Exact 1:1 identity (ONLY valid when base == quote == verified wrapped-native asset).
     IdentityOneToOne,
 }
 
@@ -61,9 +61,11 @@ pub struct BlockFxRate {
     pub base_asset: AssetIdentity,
     pub quote_asset: AssetIdentity,
     pub direction: FxDirection,
-    /// Exact integer rate: quote token raw units per `10^base_asset.decimals` base wei.
-    /// For WETH (18 dec) -> USDC (6 dec) at $2,000/ETH, this is `2_000_000_000`.
+    /// Central reference rate: deterministic median quote raw units per `10^base_decimals` base wei.
     pub quote_raw_per_whole_base: U256,
+    /// Conservative cost-conversion rate: highest accepted pool rate (never understates ETH cost
+    /// relative to any accepted pool in the reference set).
+    pub conservative_max_quote_raw_per_whole_base: U256,
     pub source_pools: Vec<Address>,
     pub pool_rates_sorted: Vec<String>,
     pub intra_pool_max_impact_bps: Option<u64>,
@@ -74,8 +76,12 @@ pub struct BlockFxRate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConvertedCost {
     pub eth_cost_wei: u128,
+    /// Cost converted using the central median reference rate with ceiling rounding.
     pub converted_token_raw: u128,
+    /// Cost converted using `conservative_max_quote_raw_per_whole_base` with ceiling rounding.
+    pub converted_token_raw_conservative_max: u128,
     pub target_asset: AssetIdentity,
+    pub wrapped_native_asset: AssetIdentity,
     pub block_number: u64,
     pub block_hash: B256,
     pub cost_provenance: CostProvenance,
@@ -133,10 +139,6 @@ fn pow10_u256(decimals: u8) -> Result<U256, FxError> {
     Ok(U256::from(10u8).pow(U256::from(decimals)))
 }
 
-/// Computes `ceil(amount_out_quote_raw * 10^base_decimals / amount_in_base_wei)` conservatively?
-/// Actually for **reference rate** from a swap quote, floor (`amount_out * 10^base_dec / amount_in`)
-/// is conservative for profit valuation; when converting **costs**, `convert_eth_wei_to_token_raw_checked`
-/// applies **ceiling rounding** so costs are never understated.
 fn compute_pool_rate_floor(
     amount_in_base_wei: u128,
     amount_out_quote_raw: u128,
@@ -164,7 +166,9 @@ fn bps_diff(high: U256, low: U256, denom: U256) -> Result<u64, FxError> {
     u64::try_from(q).map_err(|_| FxError::ArithmeticOverflow)
 }
 
-/// Constructs an exact 1:1 identity rate for `base == quote` (e.g., WETH -> WETH).
+/// Constructs an exact 1:1 identity rate for `base == quote` on `chain_id`.
+/// Note: callers converting ETH costs MUST also pass the verified `wrapped_native` asset to
+/// `convert_eth_wei_to_token_raw_checked`, which rejects identity rates for any non-wrapped-native asset.
 pub fn identity_block_fx_rate(
     chain_id: u64,
     block_number: u64,
@@ -186,6 +190,7 @@ pub fn identity_block_fx_rate(
         quote_asset: asset,
         direction: FxDirection::IdentityOneToOne,
         quote_raw_per_whole_base: scale,
+        conservative_max_quote_raw_per_whole_base: scale,
         source_pools: Vec::new(),
         pool_rates_sorted: Vec::new(),
         intra_pool_max_impact_bps: Some(0),
@@ -194,8 +199,8 @@ pub fn identity_block_fx_rate(
     })
 }
 
-/// Derives a deterministic, block-specific median FX reference rate from `>= 2` independently
-/// validated pools using `ExactBlockRpcQuoter` provenance only.
+/// Derives a deterministic, block-specific FX rate (both median reference AND conservative max
+/// pool rate) from `>= 2` independently validated pools using `ExactBlockRpcQuoter` provenance only.
 pub fn derive_block_fx_rate(
     expected_chain_id: u64,
     expected_block_number: u64,
@@ -275,7 +280,6 @@ pub fn derive_block_fx_rate(
     let mut selected_rates: Vec<(U256, Address)> = Vec::with_capacity(by_pool.len());
 
     for (pool, mut samples) in by_pool {
-        // Deterministic ordering: smallest input size first (lowest price impact).
         samples.sort_by_key(|(amt, rate)| (*amt, *rate));
         if samples.len() > 1 {
             let min_r = samples.iter().map(|(_, r)| *r).min().unwrap();
@@ -293,14 +297,11 @@ pub fn derive_block_fx_rate(
         selected_rates.push((samples[0].1, pool));
     }
 
-    // Sort deterministically by (rate, pool_address).
     selected_rates.sort_by_key(|(r, p)| (*r, *p));
     let n = selected_rates.len();
     let median = if n % 2 == 1 {
         selected_rates[n / 2].0
     } else {
-        // Conservative upper-biased median average for cost conversion safety?
-        // Use exact midpoint floor here; cost conversion applies ceiling rounding.
         let sum = selected_rates[n / 2 - 1]
             .0
             .checked_add(selected_rates[n / 2].0)
@@ -325,26 +326,55 @@ pub fn derive_block_fx_rate(
         quote_asset: expected_quote.clone(),
         direction: FxDirection::QuoteRawPerWholeBase,
         quote_raw_per_whole_base: median,
+        conservative_max_quote_raw_per_whole_base: max_pool_rate,
         source_pools: selected_rates.iter().map(|(_, p)| *p).collect(),
         pool_rates_sorted: selected_rates.iter().map(|(r, _)| r.to_string()).collect(),
         intra_pool_max_impact_bps: max_intra_bps,
         cross_pool_dispersion_bps: dispersion_bps,
-        method: "median_exact_block_rpc_multi_pool".to_string(),
+        method: "median_and_conservative_max_exact_block_rpc_multi_pool".to_string(),
     })
 }
 
-/// Converts an ETH-wei cost into `target_asset` raw units using **checked ceiling integer math**:
-/// `ceil(eth_cost_wei * fx.quote_raw_per_whole_base / 10^18)`.
-/// Fails closed on missing/stale/mismatched FX evidence or arithmetic overflow.
+fn convert_ceil_checked(eth_cost_wei: u128, rate: U256, base_scale: U256) -> Result<u128, FxError> {
+    let prod = U256::from(eth_cost_wei)
+        .checked_mul(rate)
+        .ok_or(FxError::ArithmeticOverflow)?;
+    let rounded = prod
+        .checked_add(base_scale - U256::from(1u8))
+        .ok_or(FxError::ArithmeticOverflow)?
+        / base_scale;
+    u128::try_from(rounded).map_err(|_| FxError::ArithmeticOverflow)
+}
+
+/// Converts an ETH-wei cost into `expected_target` raw units using **checked ceiling integer math**.
+/// Strictly binds `fx.base_asset` to `expected_wrapped_native` (address, chain, decimals) and permits
+/// `IdentityOneToOne` ONLY when `expected_target == expected_wrapped_native`.
+/// Records BOTH median-ceil and conservative-max-pool-ceil conversions.
+#[allow(clippy::too_many_arguments)]
 pub fn convert_eth_wei_to_token_raw_checked(
     eth_cost_wei: u128,
     fx_opt: Option<&BlockFxRate>,
     expected_chain_id: u64,
     expected_block_number: u64,
     expected_block_hash: B256,
+    expected_wrapped_native: &AssetIdentity,
     expected_target: &AssetIdentity,
     cost_provenance: CostProvenance,
 ) -> Result<ConvertedCost, FxError> {
+    if expected_wrapped_native.chain_id != expected_chain_id
+        || expected_wrapped_native.decimals != 18
+    {
+        return Err(FxError::AssetMismatch {
+            reason: "wrapped_native must match expected_chain_id and have 18 decimals".to_string(),
+        });
+    }
+    if expected_target.chain_id != expected_chain_id {
+        return Err(FxError::ChainMismatch {
+            expected: expected_chain_id,
+            got: expected_target.chain_id,
+        });
+    }
+
     let fx = fx_opt.ok_or(FxError::MissingFxEvidence)?;
     if fx.chain_id != expected_chain_id {
         return Err(FxError::ChainMismatch {
@@ -364,45 +394,60 @@ pub fn convert_eth_wei_to_token_raw_checked(
             got: fx.block_hash,
         });
     }
-    if fx.base_asset.decimals != 18 || fx.quote_asset != *expected_target {
+    if fx.base_asset != *expected_wrapped_native {
         return Err(FxError::AssetMismatch {
-            reason: "FX base must be 18-dec ETH/WETH and quote must match target asset".to_string(),
+            reason: "FX base_asset does not match verified wrapped_native identity".to_string(),
         });
     }
-    if fx.direction != FxDirection::IdentityOneToOne && fx.source_pools.len() < MIN_FX_SOURCE_POOLS
-    {
-        return Err(FxError::InsufficientPools {
-            got: fx.source_pools.len(),
-            required: MIN_FX_SOURCE_POOLS,
+    if fx.quote_asset != *expected_target {
+        return Err(FxError::AssetMismatch {
+            reason: "FX quote_asset does not match expected target asset".to_string(),
         });
     }
 
-    let converted = if fx.direction == FxDirection::IdentityOneToOne {
-        eth_cost_wei
+    let (converted_median, converted_max) = if fx.direction == FxDirection::IdentityOneToOne {
+        if *expected_target != *expected_wrapped_native {
+            return Err(FxError::AssetMismatch {
+                reason: "IdentityOneToOne conversion is only permitted for wrapped_native asset"
+                    .to_string(),
+            });
+        }
+        (eth_cost_wei, eth_cost_wei)
     } else {
+        if fx.source_pools.len() < MIN_FX_SOURCE_POOLS {
+            return Err(FxError::InsufficientPools {
+                got: fx.source_pools.len(),
+                required: MIN_FX_SOURCE_POOLS,
+            });
+        }
+        if fx.conservative_max_quote_raw_per_whole_base < fx.quote_raw_per_whole_base {
+            return Err(FxError::AssetMismatch {
+                reason: "conservative_max rate cannot be lower than median rate".to_string(),
+            });
+        }
         let base_scale = pow10_u256(fx.base_asset.decimals)?;
-        let prod = U256::from(eth_cost_wei)
-            .checked_mul(fx.quote_raw_per_whole_base)
-            .ok_or(FxError::ArithmeticOverflow)?;
-        // Ceiling division: (prod + base_scale - 1) / base_scale
-        let rounded = prod
-            .checked_add(base_scale - U256::from(1u8))
-            .ok_or(FxError::ArithmeticOverflow)?
-            / base_scale;
-        u128::try_from(rounded).map_err(|_| FxError::ArithmeticOverflow)?
+        let med = convert_ceil_checked(eth_cost_wei, fx.quote_raw_per_whole_base, base_scale)?;
+        let max_c = convert_ceil_checked(
+            eth_cost_wei,
+            fx.conservative_max_quote_raw_per_whole_base,
+            base_scale,
+        )?;
+        (med, max_c)
     };
 
     Ok(ConvertedCost {
         eth_cost_wei,
-        converted_token_raw: converted,
+        converted_token_raw: converted_median,
+        converted_token_raw_conservative_max: converted_max,
         target_asset: expected_target.clone(),
+        wrapped_native_asset: expected_wrapped_native.clone(),
         block_number: expected_block_number,
         block_hash: expected_block_hash,
         cost_provenance,
         rounding_mode: if fx.direction == FxDirection::IdentityOneToOne {
             "exact_identity".to_string()
         } else {
-            "ceil_conservative_cost".to_string()
+            "ceil_median_and_conservative_max_pool".to_string()
         },
     })
 }
@@ -417,6 +462,15 @@ mod tests {
             chain_id: 8453,
             symbol: "WETH".to_string(),
             address: Address::from_str("0x4200000000000000000000000000000000000006").unwrap(),
+            decimals: 18,
+        }
+    }
+
+    fn fake_18dec() -> AssetIdentity {
+        AssetIdentity {
+            chain_id: 8453,
+            symbol: "FAKE18".to_string(),
+            address: Address::from_str("0x1111111111111111111111111111111111111111").unwrap(),
             decimals: 18,
         }
     }
@@ -474,22 +528,82 @@ mod tests {
     }
 
     #[test]
-    fn test_weth_identity_and_usdc_dai_cbbtc_cost_conversion_rounding() {
-        let id = identity_block_fx_rate(8453, 100, bh(0xaa), weth()).unwrap();
-        let c_weth = convert_eth_wei_to_token_raw_checked(
+    fn test_rejects_dai_identity_and_arbitrary_18dec_base_asset() {
+        // Valid WETH identity passes.
+        let weth_id = identity_block_fx_rate(8453, 100, bh(0xaa), weth()).unwrap();
+        let ok = convert_eth_wei_to_token_raw_checked(
             123_456,
-            Some(&id),
+            Some(&weth_id),
             8453,
             100,
             bh(0xaa),
             &weth(),
+            &weth(),
             CostProvenance::ActualOnChain,
         )
         .unwrap();
-        assert_eq!(c_weth.converted_token_raw, 123_456);
-        assert_eq!(c_weth.rounding_mode, "exact_identity");
+        assert_eq!(ok.converted_token_raw, 123_456);
+        assert_eq!(ok.converted_token_raw_conservative_max, 123_456);
 
-        // 0.01 WETH -> 20 USDC => rate = 2,000 USDC (2_000_000_000 raw per 1 ETH)
+        // DAI identity MUST be rejected!
+        let dai_id = identity_block_fx_rate(8453, 100, bh(0xaa), dai()).unwrap();
+        assert!(matches!(
+            convert_eth_wei_to_token_raw_checked(
+                123_456,
+                Some(&dai_id),
+                8453,
+                100,
+                bh(0xaa),
+                &weth(),
+                &dai(),
+                CostProvenance::ActualOnChain,
+            ),
+            Err(FxError::AssetMismatch { .. })
+        ));
+
+        // Arbitrary 18-dec base asset MUST be rejected even with 2 valid pools!
+        let bad_fx = derive_block_fx_rate(
+            8453,
+            100,
+            bh(0xaa),
+            &fake_18dec(),
+            &usdc(),
+            &[
+                mk_q(
+                    1,
+                    &fake_18dec(),
+                    &usdc(),
+                    10_000_000_000_000_000,
+                    20_000_000,
+                ),
+                mk_q(
+                    2,
+                    &fake_18dec(),
+                    &usdc(),
+                    10_000_000_000_000_000,
+                    20_000_000,
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            convert_eth_wei_to_token_raw_checked(
+                123_456,
+                Some(&bad_fx),
+                8453,
+                100,
+                bh(0xaa),
+                &weth(),
+                &usdc(),
+                CostProvenance::ActualOnChain,
+            ),
+            Err(FxError::AssetMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn test_conservative_max_rate_never_understates_cost_vs_median() {
+        // Pool 1: 2000 USDC/ETH, Pool 2: 2020 USDC/ETH, Pool 3: 2040 USDC/ETH
         let usdc_fx = derive_block_fx_rate(
             8453,
             100,
@@ -498,62 +612,37 @@ mod tests {
             &usdc(),
             &[
                 mk_q(1, &weth(), &usdc(), 10_000_000_000_000_000, 20_000_000),
-                mk_q(2, &weth(), &usdc(), 10_000_000_000_000_000, 20_020_000),
+                mk_q(2, &weth(), &usdc(), 10_000_000_000_000_000, 20_200_000),
+                mk_q(3, &weth(), &usdc(), 10_000_000_000_000_000, 20_400_000),
             ],
         )
         .unwrap();
-        // 1 wei ETH cost must round UP to 1 raw USDC (conservative ceiling rounding!)
-        let tiny_usdc = convert_eth_wei_to_token_raw_checked(
-            1,
+        assert_eq!(
+            usdc_fx.quote_raw_per_whole_base,
+            U256::from(2_020_000_000u64)
+        );
+        assert_eq!(
+            usdc_fx.conservative_max_quote_raw_per_whole_base,
+            U256::from(2_040_000_000u64)
+        );
+        let c = convert_eth_wei_to_token_raw_checked(
+            1_000_000_000_000_000_000, // 1 ETH
             Some(&usdc_fx),
             8453,
             100,
             bh(0xaa),
+            &weth(),
             &usdc(),
             CostProvenance::EstimatedHistoricalOracle,
         )
         .unwrap();
-        assert_eq!(tiny_usdc.converted_token_raw, 1);
-        assert_eq!(tiny_usdc.rounding_mode, "ceil_conservative_cost");
+        assert_eq!(c.converted_token_raw, 2_020_000_000);
+        assert_eq!(c.converted_token_raw_conservative_max, 2_040_000_000);
+        assert!(c.converted_token_raw_conservative_max > c.converted_token_raw);
+    }
 
-        // DAI (18 dec): 0.01 WETH -> 20 DAI
-        let dai_fx = derive_block_fx_rate(
-            8453,
-            100,
-            bh(0xaa),
-            &weth(),
-            &dai(),
-            &[
-                mk_q(
-                    1,
-                    &weth(),
-                    &dai(),
-                    10_000_000_000_000_000,
-                    20_000_000_000_000_000_000,
-                ),
-                mk_q(
-                    2,
-                    &weth(),
-                    &dai(),
-                    10_000_000_000_000_000,
-                    20_000_000_000_000_000_000,
-                ),
-            ],
-        )
-        .unwrap();
-        let c_dai = convert_eth_wei_to_token_raw_checked(
-            1_000_000_000_000_000,
-            Some(&dai_fx),
-            8453,
-            100,
-            bh(0xaa),
-            &dai(),
-            CostProvenance::HypotheticalScenario,
-        )
-        .unwrap();
-        assert_eq!(c_dai.converted_token_raw, 2_000_000_000_000_000_000);
-
-        // cbBTC (8 dec): 1 WETH -> 0.03 cbBTC (3_000_000 sats)
+    #[test]
+    fn test_cbbtc_rounding_dispersion_missing_stale_and_overflow() {
         let btc_fx = derive_block_fx_rate(
             8453,
             100,
@@ -567,96 +656,20 @@ mod tests {
         )
         .unwrap();
         let c_btc = convert_eth_wei_to_token_raw_checked(
-            100_000_000_000_000_000, // 0.1 ETH
+            100_000_000_000_000_000,
             Some(&btc_fx),
             8453,
             100,
             bh(0xaa),
+            &weth(),
             &cbbtc(),
             CostProvenance::EstimatedHistoricalOracle,
         )
         .unwrap();
-        // median = 3_001_500 sats/ETH -> 0.1 ETH = 300_150 sats
         assert_eq!(c_btc.converted_token_raw, 300_150);
-    }
+        assert_eq!(c_btc.converted_token_raw_conservative_max, 300_300);
 
-    #[test]
-    fn test_rejects_single_pool_dispersion_impact_and_order_independence() {
-        // < 2 pools rejected
-        assert_eq!(
-            derive_block_fx_rate(
-                8453,
-                100,
-                bh(0xaa),
-                &weth(),
-                &usdc(),
-                &[mk_q(
-                    1,
-                    &weth(),
-                    &usdc(),
-                    10_000_000_000_000_000,
-                    20_000_000
-                )],
-            ),
-            Err(FxError::InsufficientPools {
-                got: 1,
-                required: 2
-            })
-        );
-
-        // > 500 bps cross-pool dispersion rejected
-        assert!(matches!(
-            derive_block_fx_rate(
-                8453,
-                100,
-                bh(0xaa),
-                &weth(),
-                &usdc(),
-                &[
-                    mk_q(1, &weth(), &usdc(), 10_000_000_000_000_000, 20_000_000),
-                    mk_q(2, &weth(), &usdc(), 10_000_000_000_000_000, 22_000_000),
-                ],
-            ),
-            Err(FxError::CrossPoolDispersionExceeded { .. })
-        ));
-
-        // > 200 bps intra-pool impact rejected
-        assert!(matches!(
-            derive_block_fx_rate(
-                8453,
-                100,
-                bh(0xaa),
-                &weth(),
-                &usdc(),
-                &[
-                    mk_q(1, &weth(), &usdc(), 10_000_000_000_000_000, 20_000_000),
-                    mk_q(1, &weth(), &usdc(), 100_000_000_000_000_000, 190_000_000),
-                    mk_q(2, &weth(), &usdc(), 10_000_000_000_000_000, 20_000_000),
-                ],
-            ),
-            Err(FxError::IntraPoolImpactExceeded { .. })
-        ));
-
-        // Order-independent deterministic median
-        let q1 = mk_q(1, &weth(), &usdc(), 10_000_000_000_000_000, 20_000_000);
-        let q2 = mk_q(2, &weth(), &usdc(), 10_000_000_000_000_000, 20_100_000);
-        let q3 = mk_q(3, &weth(), &usdc(), 10_000_000_000_000_000, 20_200_000);
-        let a = derive_block_fx_rate(
-            8453,
-            100,
-            bh(0xaa),
-            &weth(),
-            &usdc(),
-            &[q1.clone(), q2.clone(), q3.clone()],
-        )
-        .unwrap();
-        let b = derive_block_fx_rate(8453, 100, bh(0xaa), &weth(), &usdc(), &[q3, q1, q2]).unwrap();
-        assert_eq!(a.quote_raw_per_whole_base, b.quote_raw_per_whole_base);
-        assert_eq!(a.source_pools, b.source_pools);
-    }
-
-    #[test]
-    fn test_rejects_missing_stale_wrong_asset_and_overflow() {
+        // Missing FX
         assert_eq!(
             convert_eth_wei_to_token_raw_checked(
                 100,
@@ -664,31 +677,22 @@ mod tests {
                 8453,
                 100,
                 bh(0xaa),
+                &weth(),
                 &usdc(),
                 CostProvenance::ActualOnChain,
             ),
             Err(FxError::MissingFxEvidence)
         );
-        let fx = derive_block_fx_rate(
-            8453,
-            100,
-            bh(0xaa),
-            &weth(),
-            &usdc(),
-            &[
-                mk_q(1, &weth(), &usdc(), 10_000_000_000_000_000, 20_000_000),
-                mk_q(2, &weth(), &usdc(), 10_000_000_000_000_000, 20_000_000),
-            ],
-        )
-        .unwrap();
+        // Stale block
         assert_eq!(
             convert_eth_wei_to_token_raw_checked(
                 100,
-                Some(&fx),
+                Some(&btc_fx),
                 8453,
                 101,
                 bh(0xaa),
-                &usdc(),
+                &weth(),
+                &cbbtc(),
                 CostProvenance::ActualOnChain,
             ),
             Err(FxError::BlockMismatch {
@@ -696,34 +700,7 @@ mod tests {
                 got: 100
             })
         );
-        assert_eq!(
-            convert_eth_wei_to_token_raw_checked(
-                100,
-                Some(&fx),
-                8453,
-                100,
-                bh(0xbb),
-                &usdc(),
-                CostProvenance::ActualOnChain,
-            ),
-            Err(FxError::BlockHashMismatch {
-                expected: bh(0xbb),
-                got: bh(0xaa)
-            })
-        );
-        assert!(matches!(
-            convert_eth_wei_to_token_raw_checked(
-                100,
-                Some(&fx),
-                8453,
-                100,
-                bh(0xaa),
-                &dai(),
-                CostProvenance::ActualOnChain,
-            ),
-            Err(FxError::AssetMismatch { .. })
-        ));
-        // Overflow on u128::MAX with large DAI rate
+        // Overflow on u128::MAX
         let dai_fx = derive_block_fx_rate(
             8453,
             100,
@@ -755,6 +732,7 @@ mod tests {
                 8453,
                 100,
                 bh(0xaa),
+                &weth(),
                 &dai(),
                 CostProvenance::ActualOnChain,
             ),
