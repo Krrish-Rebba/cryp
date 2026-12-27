@@ -63,8 +63,9 @@ pub struct BlockFxRate {
     pub direction: FxDirection,
     /// Central reference rate: deterministic median quote raw units per `10^base_decimals` base wei.
     pub quote_raw_per_whole_base: U256,
-    /// Conservative cost-conversion rate: highest accepted pool rate (never understates ETH cost
-    /// relative to any accepted pool in the reference set).
+    /// Conservative cost-conversion rate: highest accepted quote rate across all accepted
+    /// samples within each pool and across all accepted pools (never understates ETH cost
+    /// relative to any accepted sample in the reference set).
     pub conservative_max_quote_raw_per_whole_base: U256,
     pub source_pools: Vec<Address>,
     pub pool_rates_sorted: Vec<String>,
@@ -199,8 +200,12 @@ pub fn identity_block_fx_rate(
     })
 }
 
-/// Derives a deterministic, block-specific FX rate (both median reference AND conservative max
-/// pool rate) from `>= 2` independently validated pools using `ExactBlockRpcQuoter` provenance only.
+/// Derives a deterministic, block-specific FX rate from `>= 2` independently validated pools using
+/// `ExactBlockRpcQuoter` provenance only:
+/// - `quote_raw_per_whole_base` (central median): deterministic median of each pool's
+///   smallest-input accepted sample rate (sorted by `(amount_in, rate)`).
+/// - `conservative_max_quote_raw_per_whole_base`: maximum rate across ALL accepted samples
+///   within each pool, and then across all accepted pools.
 pub fn derive_block_fx_rate(
     expected_chain_id: u64,
     expected_block_number: u64,
@@ -278,6 +283,7 @@ pub fn derive_block_fx_rate(
 
     let mut max_intra_bps: Option<u64> = None;
     let mut selected_rates: Vec<(U256, Address)> = Vec::with_capacity(by_pool.len());
+    let mut conservative_max_rate: Option<U256> = None;
 
     for (pool, mut samples) in by_pool {
         samples.sort_by_key(|(amt, rate)| (*amt, *rate));
@@ -294,6 +300,15 @@ pub fn derive_block_fx_rate(
             }
             max_intra_bps = Some(max_intra_bps.unwrap_or(0).max(impact));
         }
+        let conservative_pool_rate = samples
+            .iter()
+            .map(|(_, rate)| *rate)
+            .max()
+            .ok_or(FxError::ZeroQuoteAmount)?;
+        conservative_max_rate = Some(conservative_max_rate.map_or(conservative_pool_rate, |cur| {
+            cur.max(conservative_pool_rate)
+        }));
+        // Median uses each pool's smallest-input sample rate deterministically.
         selected_rates.push((samples[0].1, pool));
     }
 
@@ -317,6 +332,8 @@ pub fn derive_block_fx_rate(
             limit_bps: MAX_FX_CROSS_POOL_DISPERSION_BPS,
         });
     }
+    let conservative_max_quote_raw_per_whole_base =
+        conservative_max_rate.ok_or(FxError::ZeroQuoteAmount)?;
 
     Ok(BlockFxRate {
         chain_id: expected_chain_id,
@@ -326,7 +343,7 @@ pub fn derive_block_fx_rate(
         quote_asset: expected_quote.clone(),
         direction: FxDirection::QuoteRawPerWholeBase,
         quote_raw_per_whole_base: median,
-        conservative_max_quote_raw_per_whole_base: max_pool_rate,
+        conservative_max_quote_raw_per_whole_base,
         source_pools: selected_rates.iter().map(|(_, p)| *p).collect(),
         pool_rates_sorted: selected_rates.iter().map(|(r, _)| r.to_string()).collect(),
         intra_pool_max_impact_bps: max_intra_bps,
@@ -639,6 +656,108 @@ mod tests {
         assert_eq!(c.converted_token_raw, 2_020_000_000);
         assert_eq!(c.converted_token_raw_conservative_max, 2_040_000_000);
         assert!(c.converted_token_raw_conservative_max > c.converted_token_raw);
+    }
+
+    #[test]
+    fn test_conservative_max_rate_selects_highest_sample_for_both_orderings() {
+        let small_in = 10_000_000_000_000_000u128; // 0.01 WETH
+        let large_in = 50_000_000_000_000_000u128; // 0.05 WETH
+
+        // Case A: Larger input yields a HIGHER quote-per-base rate than the smaller input.
+        // Pool 1: small = 2000 USDC/ETH, large = 2030 USDC/ETH (150 bps <= 200 bps).
+        // Pool 2: small = 2010 USDC/ETH, large = 2010 USDC/ETH.
+        // Median uses smallest-probe rates: (2000 + 2010) / 2 = 2005 USDC/ETH.
+        // Conservative max MUST select 2030 USDC/ETH (from Pool 1's larger input), NOT 2010.
+        let fx_large_higher = derive_block_fx_rate(
+            8453,
+            100,
+            bh(0xaa),
+            &weth(),
+            &usdc(),
+            &[
+                mk_q(1, &weth(), &usdc(), small_in, 20_000_000),
+                mk_q(1, &weth(), &usdc(), large_in, 101_500_000),
+                mk_q(2, &weth(), &usdc(), small_in, 20_100_000),
+                mk_q(2, &weth(), &usdc(), large_in, 100_500_000),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            fx_large_higher.quote_raw_per_whole_base,
+            U256::from(2_005_000_000u64)
+        );
+        assert_eq!(
+            fx_large_higher.conservative_max_quote_raw_per_whole_base,
+            U256::from(2_030_000_000u64)
+        );
+        let cost_large_higher = convert_eth_wei_to_token_raw_checked(
+            1_000_000_000_000_000_000,
+            Some(&fx_large_higher),
+            8453,
+            100,
+            bh(0xaa),
+            &weth(),
+            &usdc(),
+            CostProvenance::EstimatedHistoricalOracle,
+        )
+        .unwrap();
+        assert_eq!(cost_large_higher.converted_token_raw, 2_005_000_000);
+        assert_eq!(
+            cost_large_higher.converted_token_raw_conservative_max,
+            2_030_000_000
+        );
+        assert!(
+            cost_large_higher.converted_token_raw_conservative_max
+                >= cost_large_higher.converted_token_raw
+        );
+
+        // Case B: Smaller input yields a HIGHER quote-per-base rate than the larger input.
+        // Pool 1: small = 2030 USDC/ETH, large = 2000 USDC/ETH (150 bps <= 200 bps).
+        // Pool 2: small = 2010 USDC/ETH, large = 2005 USDC/ETH.
+        // Median uses smallest-probe rates: (2030 + 2010) / 2 = 2020 USDC/ETH.
+        // Conservative max MUST select 2030 USDC/ETH (from Pool 1's smaller input).
+        let fx_small_higher = derive_block_fx_rate(
+            8453,
+            100,
+            bh(0xaa),
+            &weth(),
+            &usdc(),
+            &[
+                mk_q(1, &weth(), &usdc(), small_in, 20_300_000),
+                mk_q(1, &weth(), &usdc(), large_in, 100_000_000),
+                mk_q(2, &weth(), &usdc(), small_in, 20_100_000),
+                mk_q(2, &weth(), &usdc(), large_in, 100_250_000),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            fx_small_higher.quote_raw_per_whole_base,
+            U256::from(2_020_000_000u64)
+        );
+        assert_eq!(
+            fx_small_higher.conservative_max_quote_raw_per_whole_base,
+            U256::from(2_030_000_000u64)
+        );
+        let cost_small_higher = convert_eth_wei_to_token_raw_checked(
+            1_000_000_000_000_000_000,
+            Some(&fx_small_higher),
+            8453,
+            100,
+            bh(0xaa),
+            &weth(),
+            &usdc(),
+            CostProvenance::EstimatedHistoricalOracle,
+        )
+        .unwrap();
+        assert_eq!(cost_small_higher.converted_token_raw, 2_020_000_000);
+        assert_eq!(
+            cost_small_higher.converted_token_raw_conservative_max,
+            2_030_000_000
+        );
+        assert!(
+            cost_small_higher.converted_token_raw_conservative_max
+                >= cost_small_higher.converted_token_raw
+        );
     }
 
     #[test]
