@@ -1,12 +1,18 @@
+use alloy::consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+use alloy::eips::eip2718::Encodable2718;
 use alloy::eips::BlockId;
-use alloy::primitives::{Address, B256, U256};
+use alloy::network::TxSignerSync;
+use alloy::primitives::{Address, Bytes, TxKind, B256, U256};
 use alloy::providers::{Provider, ProviderBuilder};
+use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use shared::calldata::encode_execute_arbitrage_multi;
 use shared::opportunity_verifier::{compute_post_tax_net_wei, quote_leg_at_block, VerifiedSwapLeg};
 use shared::pool_state::PoolProtocol;
 use shared::tx_cost::{IGasPriceOracleCost, BASE_GAS_PRICE_ORACLE_ADDRESS};
+use shared::types::{DexKind, SwapLegSpec};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -14,10 +20,15 @@ use std::str::FromStr;
 const BASE_CHAIN_ID: u64 = 8453;
 const DEFAULT_RPC_URL: &str = "https://base-mainnet.public.blastapi.io";
 const BALANCER_V2_VAULT: &str = "0xBA12222222228d8Ba445958a75a0704d566BF2C8";
+// Public Anvil/Hardhat throwaway account #0 key — strictly in-memory for offline EIP-1559 RLP
+// envelope byte sizing (ZERO real funds, ZERO mainnet broadcast).
+const ANVIL_THROW_AWAY_KEY: &str =
+    "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+const ANVIL_DUMMY_EXEC_ADDR: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 
-// Calibrated median gas from Phase 0.8.0.2.4.1 isolated Anvil fork runs of FlashArbExecutor.sol.
-const CALIBRATED_MEDIAN_GAS_UNITS: u64 = 396_040;
-const CALIBRATED_SIGNED_TX_L1_FALLBACK_WEI: u128 = 1_219_030_195;
+// PROVISIONAL common estimate ONLY: median measured gas from Phase 0.8.0.2.4.1 Anvil fork
+// executions of FlashArbExecutor.sol on 3 WETH/USDC pools (NOT validated for all 1,152 routes).
+const PROVISIONAL_REF_GAS_UNITS: u64 = 396_040;
 
 // Canonical Base Mainnet DEX factories / routers / quoters.
 const UNI_V2_FACTORY: &str = "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6";
@@ -139,11 +150,29 @@ sol! {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TokenInfo {
-    symbol: String,
+    expected_symbol: String,
+    onchain_symbol: Option<String>,
+    symbol_lookup_status: String,
+    symbol_matches_expected: Option<bool>,
+    symbol_error: Option<String>,
     address: String,
     decimals: u8,
-    balancer_vault_balance_raw: String,
+    balancer_vault_balance_raw: Option<String>,
+    balancer_balance_status: String,
+    balancer_balance_error: Option<String>,
     borrowable_from_balancer: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProtocolGasReference {
+    route_family: String,
+    sample_count: usize,
+    min_gas: Option<u64>,
+    p50_gas: Option<u64>,
+    p90_gas: Option<u64>,
+    max_gas: Option<u64>,
+    status: String,
+    source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,13 +232,16 @@ struct CandidateEvaluation {
     rpc_leg1_out_raw: String,
     rpc_leg2_out_raw: String,
     gross_spread_raw: String,
-    estimated_l2_fee_eth_wei: String,
-    estimated_l1_fee_eth_wei: String,
-    calibrated_gas_units: u64,
+    estimated_l2_fee_eth_wei: Option<String>,
+    estimated_l1_fee_eth_wei: Option<String>,
+    l1_fee_method: String,
+    provisional_gas_units: u64,
+    gas_assumption_label: String,
+    balancer_fee_status: String,
     net_positive_at_0_gwei: Option<bool>,
     pre_tax_net_0_gwei_raw: Option<String>,
     post_tax_net_0_gwei_raw: Option<String>,
-    independently_verified_rpc: bool,
+    exact_block_rpc_quote_completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,7 +279,13 @@ struct ExpandedUniverseReport {
     eval_wall_ms: u64,
     positive_gross_candidates_count: usize,
     positive_net_candidates_0_gwei_count: usize,
-    independently_verified_candidate_count: usize,
+    incomplete_cost_candidates_count: usize,
+    exact_block_rpc_quote_completed_count: usize,
+    balancer_fee_lookup_status: String,
+    balancer_fee_pct_e18: Option<String>,
+    balancer_fee_error: Option<String>,
+    l1_fee_method: String,
+    protocol_gas_references: Vec<ProtocolGasReference>,
     cost_model_assumptions: Vec<String>,
     limitations: Vec<String>,
     validated_pools: Vec<ValidatedPoolRecord>,
@@ -306,6 +344,131 @@ fn generate_validated_routes(
         }
     }
     (routes, rejected)
+}
+
+fn pair_tokens_match(tk0: Address, tk1: Address, expected_a: Address, expected_b: Address) -> bool {
+    (tk0 == expected_a && tk1 == expected_b) || (tk0 == expected_b && tk1 == expected_a)
+}
+
+fn build_signed_eip1559_envelope_for_l1(
+    to: Address,
+    borrow_token: Address,
+    inter_token: Address,
+    loan_wei: u128,
+    leg1: SwapLegSpec,
+    leg2: SwapLegSpec,
+    min_onchain_profit: U256,
+    base_fee_wei: u128,
+    gas_limit: u64,
+) -> Result<(Bytes, Bytes)> {
+    let calldata = encode_execute_arbitrage_multi(
+        borrow_token,
+        loan_wei,
+        leg1,
+        leg2,
+        inter_token,
+        min_onchain_profit,
+    )?;
+    let signer = PrivateKeySigner::from_str(ANVIL_THROW_AWAY_KEY)?;
+    let mut tx = TxEip1559 {
+        chain_id: BASE_CHAIN_ID,
+        nonce: 1,
+        gas_limit,
+        max_fee_per_gas: base_fee_wei.saturating_add(10_000_000),
+        max_priority_fee_per_gas: 1_000_000,
+        to: TxKind::Call(to),
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input: calldata.clone(),
+    };
+    let sig = signer.sign_transaction_sync(&mut tx)?;
+    let signed = tx.into_signed(sig);
+    let mut raw = Vec::new();
+    TxEnvelope::Eip1559(signed).encode_2718(&mut raw);
+    Ok((calldata, Bytes::from(raw)))
+}
+
+/// Fail-closed WETH net-profit calculation: returns `None` if Balancer fee or L1 fee is unavailable.
+/// Never substitutes zero for missing fee evidence.
+fn evaluate_weth_net_profit(
+    gross_wei: u128,
+    loan_wei: u128,
+    bal_fee_pct_e18: Option<U256>,
+    l2_eth_wei: Option<u128>,
+    l1_eth_wei: Option<u128>,
+) -> (Option<bool>, Option<String>, Option<String>) {
+    let (Some(p), Some(l2), Some(l1)) = (bal_fee_pct_e18, l2_eth_wei, l1_eth_wei) else {
+        return (None, None, None);
+    };
+    let scale = U256::from(1_000_000_000_000_000_000u128);
+    let Some(ff_u256) = U256::from(loan_wei)
+        .checked_mul(p)
+        .and_then(|v| v.checked_add(scale - U256::from(1u8)))
+        .map(|v| v / scale)
+    else {
+        return (None, None, None);
+    };
+    let Ok(ff) = u128::try_from(ff_u256) else {
+        return (None, None, None);
+    };
+    let pre = (gross_wei as i128)
+        .saturating_sub(ff as i128)
+        .saturating_sub(l2 as i128)
+        .saturating_sub(l1 as i128);
+    let post = if pre > 0 {
+        match compute_post_tax_net_wei(pre as u128) {
+            Ok((_, n)) => n as i128,
+            Err(_) => return (None, None, None),
+        }
+    } else {
+        pre
+    };
+    (Some(pre > 0), Some(pre.to_string()), Some(post.to_string()))
+}
+
+fn known_protocol_gas_references() -> Vec<ProtocolGasReference> {
+    vec![
+        ProtocolGasReference {
+            route_family: "UniswapV3->UniswapV3 (WETH/USDC)".to_string(),
+            sample_count: 4,
+            min_gas: Some(331_408),
+            p50_gas: Some(338_338),
+            p90_gas: Some(345_256),
+            max_gas: Some(345_256),
+            status: "MEASURED_PHASE_0_8_0_2_4_1_ANVIL_FORK".to_string(),
+            source: "reports/phase_0_8_0_2_4_1_exact_execution_cost_validation.json (idx 13-16)".to_string(),
+        },
+        ProtocolGasReference {
+            route_family: "AerodromeV2->UniswapV3 (WETH/USDC)".to_string(),
+            sample_count: 12,
+            min_gas: Some(396_040),
+            p50_gas: Some(396_040),
+            p90_gas: Some(427_084),
+            max_gas: Some(427_084),
+            status: "MEASURED_PHASE_0_8_0_2_4_1_ANVIL_FORK".to_string(),
+            source: "reports/phase_0_8_0_2_4_1_exact_execution_cost_validation.json (idx 0,2,4,6,8,10-12,17-20)".to_string(),
+        },
+        ProtocolGasReference {
+            route_family: "UniswapV3->AerodromeV2 (WETH/USDC)".to_string(),
+            sample_count: 5,
+            min_gas: Some(434_612),
+            p50_gas: Some(434_612),
+            p90_gas: Some(434_612),
+            max_gas: Some(434_612),
+            status: "MEASURED_PHASE_0_8_0_2_4_1_ANVIL_FORK".to_string(),
+            source: "reports/phase_0_8_0_2_4_1_exact_execution_cost_validation.json (idx 1,3,5,7,9)".to_string(),
+        },
+        ProtocolGasReference {
+            route_family: "UniswapV2 / AerodromeCL / non-WETH-USDC pairs".to_string(),
+            sample_count: 0,
+            min_gas: None,
+            p50_gas: None,
+            p90_gas: None,
+            max_gas: None,
+            status: "UNMEASURED_PROVISIONAL_ESTIMATE".to_string(),
+            source: "Uses provisional 396,040 median reference only until candidate-level fork simulation runs.".to_string(),
+        },
+    ]
 }
 
 fn is_valid_nonzero_liquidity(raw: U256) -> bool {
@@ -418,7 +581,7 @@ async fn main() -> Result<()> {
     .await?;
     let snapshot_hash: B256 = blk.header.hash;
     let bid = BlockId::Hash(snapshot_hash.into());
-    let base_fee_wei = blk.header.base_fee_per_gas.map(|v| v as u128).unwrap_or(0);
+    let base_fee_opt = blk.header.base_fee_per_gas.map(|v| v as u128);
 
     let vault_addr = Address::from_str(BALANCER_V2_VAULT)?;
     let uni_v2_fac = IUniV2Factory::new(Address::from_str(UNI_V2_FACTORY)?, &provider);
@@ -442,28 +605,45 @@ async fn main() -> Result<()> {
             Ok(erc.decimals().block(bid).call().await?._0)
         })
         .await?;
-        let onchain_sym = retry_rpc(max_retries, "erc20_symbol", || async {
-            Ok(erc.symbol().block(bid).call().await?._0)
-        })
-        .await
-        .unwrap_or_else(|_| sym.to_string());
-        let bal = retry_rpc(max_retries, "balancer_balance", || async {
-            Ok(erc.balanceOf(vault_addr).block(bid).call().await?._0)
-        })
-        .await
-        .unwrap_or(U256::ZERO);
-        let borrowable =
-            !bal.is_zero() && matches!(sym, "WETH" | "USDC" | "cbBTC" | "DAI" | "USDbC");
+        let (onchain_symbol, symbol_lookup_status, symbol_matches_expected, symbol_error) =
+            match retry_rpc(max_retries, "erc20_symbol", || async {
+                Ok(erc.symbol().block(bid).call().await?._0)
+            })
+            .await
+            {
+                Ok(s) => {
+                    let matched = s.eq_ignore_ascii_case(sym);
+                    (Some(s), "OK".to_string(), Some(matched), None)
+                }
+                Err(e) => (None, "FAILED".to_string(), None, Some(e.to_string())),
+            };
+        let (bal_opt, bal_status, bal_err) =
+            match retry_rpc(max_retries, "balancer_balance", || async {
+                Ok(erc.balanceOf(vault_addr).block(bid).call().await?._0)
+            })
+            .await
+            {
+                Ok(b) => (Some(b), "OK".to_string(), None),
+                Err(e) => (None, "FAILED".to_string(), Some(e.to_string())),
+            };
+        let borrowable = bal_opt.map(|b| !b.is_zero()).unwrap_or(false)
+            && matches!(sym, "WETH" | "USDC" | "cbBTC" | "DAI" | "USDbC");
         if borrowable {
             borrowable_symbols.insert(sym.to_string());
         }
         token_addrs.insert(sym.to_string(), addr);
         token_decs.insert(addr, (sym.to_string(), dec));
         token_records.push(TokenInfo {
-            symbol: onchain_sym,
+            expected_symbol: sym.to_string(),
+            onchain_symbol,
+            symbol_lookup_status,
+            symbol_matches_expected,
+            symbol_error,
             address: format!("{addr:?}"),
             decimals: dec,
-            balancer_vault_balance_raw: bal.to_string(),
+            balancer_vault_balance_raw: bal_opt.map(|b| b.to_string()),
+            balancer_balance_status: bal_status,
+            balancer_balance_error: bal_err,
             borrowable_from_balancer: borrowable,
         });
     }
@@ -523,7 +703,9 @@ async fn main() -> Result<()> {
                     .await;
                     match (fac_ok, res, t0, t1) {
                         (true, Ok((r0, r1)), Ok(tk0), Ok(tk1))
-                            if is_valid_nonzero_liquidity(r0) && is_valid_nonzero_liquidity(r1) =>
+                            if pair_tokens_match(tk0, tk1, addr_a, addr_b)
+                                && is_valid_nonzero_liquidity(r0)
+                                && is_valid_nonzero_liquidity(r1) =>
                         {
                             if let (Some((s0, d0)), Some((s1, d1))) =
                                 (token_decs.get(&tk0), token_decs.get(&tk1))
@@ -622,7 +804,8 @@ async fn main() -> Result<()> {
                         .await;
                         match (fac_ok, liq, fee_onchain, t0, t1) {
                             (true, Ok(l), Ok(f), Ok(tk0), Ok(tk1))
-                                if is_valid_nonzero_liquidity(l) =>
+                                if pair_tokens_match(tk0, tk1, addr_a, addr_b)
+                                    && is_valid_nonzero_liquidity(l) =>
                             {
                                 if let (Some((s0, d0)), Some((s1, d1))) =
                                     (token_decs.get(&tk0), token_decs.get(&tk1))
@@ -730,7 +913,8 @@ async fn main() -> Result<()> {
                         .await;
                         match (fac_ok, res, fee_bps, t0, t1) {
                             (true, Ok((r0, r1)), Ok(fb), Ok(tk0), Ok(tk1))
-                                if is_valid_nonzero_liquidity(r0)
+                                if pair_tokens_match(tk0, tk1, addr_a, addr_b)
+                                    && is_valid_nonzero_liquidity(r0)
                                     && is_valid_nonzero_liquidity(r1)
                                     && fb > 0 =>
                             {
@@ -832,7 +1016,9 @@ async fn main() -> Result<()> {
                         .await;
                         match (fac_ok, liq, fee_pips, t0, t1) {
                             (true, Ok(l), Ok(fp), Ok(tk0), Ok(tk1))
-                                if is_valid_nonzero_liquidity(l) && fp > 0 =>
+                                if pair_tokens_match(tk0, tk1, addr_a, addr_b)
+                                    && is_valid_nonzero_liquidity(l)
+                                    && fp > 0 =>
                             {
                                 if let (Some((s0, d0)), Some((s1, d1))) =
                                     (token_decs.get(&tk0), token_decs.get(&tk1))
@@ -933,36 +1119,38 @@ async fn main() -> Result<()> {
         idx += 1;
     }
 
-    let bal_fee_pct = match retry_rpc(max_retries, "bal_col", || async {
-        Ok(vault.getProtocolFeesCollector().block(bid).call().await?._0)
-    })
-    .await
-    {
-        Ok(col) => {
-            let c = IProtocolFeesCollectorBal::new(col, &provider);
-            retry_rpc(max_retries, "bal_pct", || async {
-                Ok(c.getFlashLoanFeePercentage().block(bid).call().await?._0)
-            })
-            .await
-            .ok()
-        }
-        Err(_) => None,
-    };
-    let est_l1_eth_wei: u128 = retry_rpc(max_retries, "oracle_l1_fee", || async {
-        let dummy = alloy::primitives::Bytes::from(vec![0xab_u8; 560]); // ~452B calldata + ~108B EIP-1559 envelope
-        Ok(oracle.getL1Fee(dummy).block(bid).call().await?._0)
-    })
-    .await
-    .ok()
-    .and_then(|v| u128::try_from(v).ok())
-    .unwrap_or(CALIBRATED_SIGNED_TX_L1_FALLBACK_WEI);
+    // Fail closed on Balancer flash-loan fee lookup: never convert failure into zero.
+    let (bal_fee_pct, balancer_fee_lookup_status, balancer_fee_error) =
+        match retry_rpc(max_retries, "bal_col", || async {
+            Ok(vault.getProtocolFeesCollector().block(bid).call().await?._0)
+        })
+        .await
+        {
+            Ok(col) => {
+                let c = IProtocolFeesCollectorBal::new(col, &provider);
+                match retry_rpc(max_retries, "bal_pct", || async {
+                    Ok(c.getFlashLoanFeePercentage().block(bid).call().await?._0)
+                })
+                .await
+                {
+                    Ok(pct) => (Some(pct), "OK".to_string(), None),
+                    Err(e) => (None, "UNAVAILABLE".to_string(), Some(e.to_string())),
+                }
+            }
+            Err(e) => (None, "UNAVAILABLE".to_string(), Some(e.to_string())),
+        };
 
-    let est_l2_eth_wei = base_fee_wei.saturating_mul(CALIBRATED_MEDIAN_GAS_UNITS as u128);
+    // Fail closed on L1 fee estimation: use actual ABI-encoded executeArbitrageMulti + signed
+    // EIP-1559 envelope (no repeated-byte dummy payloads, no hardcoded fallback).
+    let est_l2_eth_wei_opt =
+        base_fee_opt.map(|bf| bf.saturating_mul(PROVISIONAL_REF_GAS_UNITS as u128));
+    let l1_fee_method_default = "EXACT_ENCODED_SIGNED_EIP1559_ENVELOPE".to_string();
 
     let mut total_quote_attempts = 0usize;
     let mut quote_failures = 0usize;
     let mut pos_gross_candidates: Vec<CandidateEvaluation> = Vec::new();
     let mut pos_net_0_gwei = 0usize;
+    let mut incomplete_cost_candidates = 0usize;
 
     for r in &routes_to_eval {
         let leg1 = &verified_legs_by_pool[&r.leg1_pool];
@@ -1001,37 +1189,82 @@ async fn main() -> Result<()> {
             };
             if q2 > loan {
                 let gross = q2 - loan;
-                let (net_pos_opt, pre_str, post_str) = if r.borrow_symbol == "WETH" {
-                    let ff = bal_fee_pct
-                        .map(|p| {
-                            let scale = U256::from(1_000_000_000_000_000_000u128);
-                            u128::try_from(
-                                U256::from(loan)
-                                    .saturating_mul(p)
-                                    .saturating_add(scale - U256::from(1u8))
-                                    / scale,
-                            )
-                            .unwrap_or(0)
-                        })
-                        .unwrap_or(0);
-                    let pre = (gross as i128)
-                        .saturating_sub(ff as i128)
-                        .saturating_sub(est_l2_eth_wei as i128)
-                        .saturating_sub(est_l1_eth_wei as i128);
-                    let post = if pre > 0 {
-                        compute_post_tax_net_wei(pre as u128)
+                let spec1 = SwapLegSpec {
+                    kind: match leg1.protocol {
+                        PoolProtocol::UniswapV2 => DexKind::UniswapV2,
+                        PoolProtocol::UniswapV3 => DexKind::UniswapV3,
+                        PoolProtocol::AerodromeV2 => DexKind::AerodromeV2,
+                        PoolProtocol::AerodromeCL => DexKind::AerodromeCL,
+                    },
+                    router: leg1.router_or_quoter,
+                    factory: leg1.factory,
+                    fee_or_tick_spacing: leg1.fee_or_tick_spacing,
+                    stable: leg1.stable,
+                };
+                let spec2 = SwapLegSpec {
+                    kind: match leg2.protocol {
+                        PoolProtocol::UniswapV2 => DexKind::UniswapV2,
+                        PoolProtocol::UniswapV3 => DexKind::UniswapV3,
+                        PoolProtocol::AerodromeV2 => DexKind::AerodromeV2,
+                        PoolProtocol::AerodromeCL => DexKind::AerodromeCL,
+                    },
+                    router: leg2.router_or_quoter,
+                    factory: leg2.factory,
+                    fee_or_tick_spacing: leg2.fee_or_tick_spacing,
+                    stable: leg2.stable,
+                };
+                let (est_l1_opt, row_l1_method) = match base_fee_opt {
+                    Some(bf) => match build_signed_eip1559_envelope_for_l1(
+                        Address::from_str(ANVIL_DUMMY_EXEC_ADDR)?,
+                        b_addr,
+                        i_addr,
+                        loan,
+                        spec1,
+                        spec2,
+                        U256::from(1u8),
+                        bf,
+                        PROVISIONAL_REF_GAS_UNITS,
+                    ) {
+                        Ok((_cd, signed_raw)) => {
+                            let l1 = retry_rpc(max_retries, "oracle_exact_signed_l1", || async {
+                                Ok(oracle
+                                    .getL1Fee(signed_raw.clone())
+                                    .block(bid)
+                                    .call()
+                                    .await?
+                                    ._0)
+                            })
+                            .await
                             .ok()
-                            .map(|(_, n)| n as i128)
-                            .unwrap_or(pre)
-                    } else {
-                        pre
-                    };
-                    if pre > 0 {
+                            .and_then(|v| u128::try_from(v).ok());
+                            if l1.is_some() {
+                                (l1, "EXACT_ENCODED_SIGNED_EIP1559_ENVELOPE".to_string())
+                            } else {
+                                (None, "UNAVAILABLE".to_string())
+                            }
+                        }
+                        Err(_) => (None, "UNAVAILABLE".to_string()),
+                    },
+                    None => (None, "UNAVAILABLE".to_string()),
+                };
+
+                let (net_pos_opt, pre_str, post_str) = if r.borrow_symbol == "WETH" {
+                    let res = evaluate_weth_net_profit(
+                        gross,
+                        loan,
+                        bal_fee_pct,
+                        est_l2_eth_wei_opt,
+                        est_l1_opt,
+                    );
+                    if res.0 == Some(true) {
                         pos_net_0_gwei += 1;
+                    } else if res.0.is_none() {
+                        incomplete_cost_candidates += 1;
                     }
-                    (Some(pre > 0), Some(pre.to_string()), Some(post.to_string()))
+                    res
                 } else {
                     // Non-WETH borrow assets require an exact-block token/ETH rate; fail closed as None.
+                    incomplete_cost_candidates += 1;
                     (None, None, None)
                 };
                 pos_gross_candidates.push(CandidateEvaluation {
@@ -1048,13 +1281,18 @@ async fn main() -> Result<()> {
                     rpc_leg1_out_raw: q1.to_string(),
                     rpc_leg2_out_raw: q2.to_string(),
                     gross_spread_raw: gross.to_string(),
-                    estimated_l2_fee_eth_wei: est_l2_eth_wei.to_string(),
-                    estimated_l1_fee_eth_wei: est_l1_eth_wei.to_string(),
-                    calibrated_gas_units: CALIBRATED_MEDIAN_GAS_UNITS,
+                    estimated_l2_fee_eth_wei: est_l2_eth_wei_opt.map(|v| v.to_string()),
+                    estimated_l1_fee_eth_wei: est_l1_opt.map(|v| v.to_string()),
+                    l1_fee_method: row_l1_method,
+                    provisional_gas_units: PROVISIONAL_REF_GAS_UNITS,
+                    gas_assumption_label:
+                        "PROVISIONAL_COMMON_ESTIMATE_FROM_PHASE_0_8_0_2_4_1_WETH_USDC_FORK_MEDIAN"
+                            .to_string(),
+                    balancer_fee_status: balancer_fee_lookup_status.clone(),
                     net_positive_at_0_gwei: net_pos_opt,
                     pre_tax_net_0_gwei_raw: pre_str,
                     post_tax_net_0_gwei_raw: post_str,
-                    independently_verified_rpc: true,
+                    exact_block_rpc_quote_completed: true,
                 });
             }
         }
@@ -1099,16 +1337,23 @@ async fn main() -> Result<()> {
         eval_wall_ms,
         positive_gross_candidates_count: pos_gross_candidates.len(),
         positive_net_candidates_0_gwei_count: pos_net_0_gwei,
-        independently_verified_candidate_count: pos_gross_candidates.len(),
+        incomplete_cost_candidates_count: incomplete_cost_candidates,
+        exact_block_rpc_quote_completed_count: pos_gross_candidates.len(),
+        balancer_fee_lookup_status,
+        balancer_fee_pct_e18: bal_fee_pct.map(|v| v.to_string()),
+        balancer_fee_error,
+        l1_fee_method: l1_fee_method_default,
+        protocol_gas_references: known_protocol_gas_references(),
         cost_model_assumptions: vec![
-            "Gas: calibrated median 396,040 units from Phase 0.8.0.2.4.1 Anvil fork simulations of FlashArbExecutor.sol.".to_string(),
-            "L1 data fee: Base GasPriceOracle.getL1Fee on a 560-byte signed-tx-sized payload at snapshot_block.".to_string(),
-            "Flash-loan fee: Balancer V2 getFlashLoanFeePercentage() at snapshot_block.".to_string(),
+            "Gas: 396,040 units is a PROVISIONAL reference estimate from Phase 0.8.0.2.4.1 WETH/USDC Anvil fork simulations only (NOT validated for all 1,152 routes or unmeasured UniV2/AeroCL pairs).".to_string(),
+            "L1 data fee: Base GasPriceOracle.getL1Fee on actual ABI-encoded executeArbitrageMulti calldata inside a signed EIP-1559 envelope (no repeated-byte dummy payloads, no hardcoded fallback).".to_string(),
+            "Flash-loan fee: Balancer V2 getFlashLoanFeePercentage() at snapshot_block; fails closed as UNAVAILABLE (never zero) on RPC failure.".to_string(),
             "Priority fee floor: 0 gwei (base fee only). Positive-net at 0 gwei does NOT guarantee inclusion.".to_string(),
             "Non-WETH borrow net profitability is left null/None when exact token/ETH conversion rate is not queried.".to_string(),
         ],
         limitations: vec![
             "Single-block exact RPC snapshot evaluation across a bounded stratified route sample (not a 30-day multi-block replay).".to_string(),
+            "exact_block_rpc_quote_completed indicates same-provider exact-block RPC quotes succeeded; it is NOT independent-provider verification or execution verification.".to_string(),
             "Only 4 DEX protocol families supported by FlashArbExecutor.sol are included; unsupported protocols are explicitly listed.".to_string(),
             "Finding positive-gross candidates in an expanded universe does NOT establish net profitability or winning arbitrage execution.".to_string(),
         ],
@@ -1186,5 +1431,83 @@ mod tests {
     fn test_zero_liquidity_excluded() {
         assert!(!is_valid_nonzero_liquidity(U256::ZERO));
         assert!(is_valid_nonzero_liquidity(U256::from(1u8)));
+    }
+
+    #[test]
+    fn test_missing_balancer_fee_or_l1_fee_fails_closed() {
+        // Missing Balancer fee must return (None, None, None), never treat fee as zero.
+        let r1 = evaluate_weth_net_profit(
+            10_000_000_000_000,
+            10_000_000_000_000_000,
+            None,
+            Some(1_000_000_000_000),
+            Some(1_000_000_000),
+        );
+        assert_eq!(r1, (None, None, None));
+
+        // Missing L1 fee must also return (None, None, None).
+        let r2 = evaluate_weth_net_profit(
+            10_000_000_000_000,
+            10_000_000_000_000_000,
+            Some(U256::ZERO),
+            Some(1_000_000_000_000),
+            None,
+        );
+        assert_eq!(r2, (None, None, None));
+
+        // Explicit verified zero fee succeeds and computes net cleanly.
+        let r3 = evaluate_weth_net_profit(
+            10_000_000_000_000,
+            10_000_000_000_000_000,
+            Some(U256::ZERO),
+            Some(1_000_000_000_000),
+            Some(1_000_000_000),
+        );
+        assert_eq!(r3.0, Some(true));
+        assert!(r3.1.is_some());
+        assert!(r3.2.is_some());
+    }
+
+    #[test]
+    fn test_signed_eip1559_envelope_matches_phase_0_8_0_2_4_1_structure() {
+        let leg1 = SwapLegSpec {
+            kind: DexKind::UniswapV3,
+            router: Address::from_str("0x2626664c2603336E57B271c5C0b26F421741e481").unwrap(),
+            factory: Address::from_str(UNI_V3_FACTORY).unwrap(),
+            fee_or_tick_spacing: 500,
+            stable: false,
+        };
+        let leg2 = SwapLegSpec {
+            kind: DexKind::AerodromeV2,
+            router: Address::from_str(AERO_V2_ROUTER).unwrap(),
+            factory: Address::from_str(AERO_V2_FACTORY).unwrap(),
+            fee_or_tick_spacing: 0,
+            stable: false,
+        };
+        let (cd, raw) = build_signed_eip1559_envelope_for_l1(
+            Address::from_str(ANVIL_DUMMY_EXEC_ADDR).unwrap(),
+            Address::from_str("0x4200000000000000000000000000000000000006").unwrap(),
+            Address::from_str("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913").unwrap(),
+            50_000_000_000_000_000,
+            leg1,
+            leg2,
+            U256::from(1u8),
+            5_000_000,
+            PROVISIONAL_REF_GAS_UNITS,
+        )
+        .unwrap();
+        assert_eq!(cd.len(), 452);
+        assert_eq!(raw[0], 0x02); // EIP-1559 type byte
+        assert!(raw.len() > cd.len() + 90);
+    }
+
+    #[test]
+    fn test_pair_tokens_match_rejects_mismatched_pool() {
+        let a = Address::repeat_byte(0x11);
+        let b = Address::repeat_byte(0x22);
+        let c = Address::repeat_byte(0x33);
+        assert!(pair_tokens_match(a, b, a, b));
+        assert!(pair_tokens_match(b, a, a, b));
+        assert!(!pair_tokens_match(a, c, a, b));
     }
 }
