@@ -1432,3 +1432,32 @@
     - `batch_size=50` (`20` batches): `p95=549`, `p99=570 ms`, `25 rps`.
     - `batch_size=100` (`20` batches): `p95=467`, `p99=493 ms`, `29 rps`.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains blocked pending bounded retry/pacing on dynamic-fee batches and reviewer sign-off.
+
+---
+
+### Step 116 — Phase 0.8.0.2.2.4: Adaptive Dynamic-Fee Retries, 99% Coverage Gate, Strict `stable` Check, Stratified Parity, and Fee-Flip Regression Test
+- **Code Commit:** `ef08842`
+- **CI Run:** `52079260070` (`Rust Test Suite`: passed in 1m38s, `Foundry Test Suite`: passed in 22s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --workspace --locked --offline`: `173` passed, `0` failed, `0` ignored (`72` in `shared`, including `test_dynamic_fee_change_flips_gross_profitability_regression`; new tests in `phase_0_8_research`: `test_dynamic_fee_target_rejects_missing_aero_v2_stable_flag`, `test_parse_fee_hex_response_and_coverage_gate`, `test_select_stratified_candidates_covers_terciles_and_directions`).
+  - `cargo build --release --locked --offline --bin phase_0_8_research`: passed.
+- **Implemented Improvements:**
+  - `crates/shared/src/local_quoter.rs`: Added `test_dynamic_fee_change_flips_gross_profitability_regression` using the exact block `75828573` state of `AerodromeCL` `0xb2cc22...` (proving `fee=115` yields `> loan` false positive while `fee=146` yields exact RPC output `9,999,818,339,062,514 < loan`).
+  - `bot/src/bin/phase_0_8_research.rs`:
+    - Added `build_dynamic_fee_target` rejecting missing `AerodromeV2` `stable` flags (also fixed `resolve_exact_pool_fee`).
+    - Added `parse_fee_hex_response` rejecting empty, non-hex, missing-`0x`, or overflowing fee responses.
+    - Added adaptive-batch dynamic-fee retry loop (`50 -> 25 -> 10 -> 1` with backoff and per-item retry on partial failures) and `DynamicFeeFailureBreakdown` (`batch_level_failures`, `individual_rpc_errors`, `malformed_return_data`, `timeouts`).
+    - Added `compute_fee_coverage_bps` enforcing `>= 99%` (`9900` bps) historical fee coverage (`stage_a_dynamic_fee_complete`).
+    - Added `select_stratified_candidates` (early/middle/late terciles, both borrow directions, distinct pools, near-boundary gross margins) and `StageBParityCoverage` (`by_protocol`, `by_pool`, `by_borrow_direction`, `by_block_tercile`).
+- **500-Block Base Mainnet Smoke Benchmark (`reports/phase_0_8_0_2_2_smoke_benchmark.json`, `75839172..=75839672`, `https://base-mainnet.public.blastapi.io`):**
+  - **Baseline Parity (block `75839172`, 24 legs):** `24 / 24` exact-wei matches (`parity_max_diff_bps_x100: 0`).
+  - **Stage A:** `500` blocks reconstructed (`130` decoded events from `175` logs, `stage_a_state_reconstruction_ok: true`), `8 / 8` spot-check validations matched (`0` mismatches).
+  - **Dynamic Fee Reconstruction:** `3,500 / 3,500` succeeded (`stage_a_dynamic_fee_coverage_bps: 10000`, `stage_a_dynamic_fee_complete: true`, `stage_a_dynamic_fee_unavailable: 0`, `stage_a_dynamic_fee_changes_detected: 467`); `1,449` transient individual RPC errors on `batch_size=50` were automatically retried and fully recovered at `batch_size=25`.
+  - **Stage B Distinct-Block Historical Evaluation:** `264,000 / 264,000` `WETH` + `264,000 / 264,000` `USDC` = `528,000 / 528,000` (`100.00%`) completed with `0` skips and `0` positive-gross candidates in this 500-block window.
+  - **20-Batch JSON-RPC Benchmarks (`3,600` total requests, `0` partial failures, `0` rate-limit errors):**
+    - `batch_size=10` (`20` batches): `p95=384`, `p99=386 ms`, `14 rps`.
+    - `batch_size=20` (`20` batches): `p95=404`, `p99=425 ms`, `20 rps`.
+    - `batch_size=50` (`20` batches): `p95=436`, `p99=450 ms`, `26 rps`.
+    - `batch_size=100` (`20` batches): `p95=536`, `p99=602 ms`, `28 rps`.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection awaits reviewer authorization.
