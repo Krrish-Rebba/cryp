@@ -2106,3 +2106,18 @@
   - `DAI`: `FAILED_CLOSED` (`InsufficientPools { got: 0, required: 2 }`): all `4` `DAI/WETH` pools rejected for `INTRA_POOL_IMPACT_EXCEEDED`: `0x7518...590` (`7,655` bps), `0x93e8...8f5` (`628` bps), `0xdcf8...4ef` (`5,299` bps), `0x48ad...8af` (`7,108` bps).
 - **Local Verification:** `cargo fmt --all -- --check` passed; `cargo test --package shared fx_evidence --locked --offline`: `3 / 3` passed; `cargo build --release --locked --offline --bin phase_0_8_0_2_9_fx_validation`: passed with zero warnings.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, branch unmerged pending independent review.
+
+---
+
+### Step 144 — Phase 0.8.0.2.9.2: Conservative Max Rate Across All Accepted Pool Samples
+- **Branch:** `feat/phase-0-8-0-2-9-fx-cost-model` (not merged to `main`).
+- **Preservation Note:** Original `reports/phase_0_8_0_2_9_fx_cost_validation.json`, `reports/phase_0_8_0_2_9_1_fx_cost_validation_corrected.json`, Steps 142–143, and unrelated working-tree files remain untouched.
+- **Code Commit:** `696fe0c` (`crates/shared/src/fx_evidence.rs`).
+- **Defect Fixed:** Previously `derive_block_fx_rate()` derived `conservative_max_quote_raw_per_whole_base` from `selected_rates`, which only contained each pool's smallest-input sample (`samples[0].1`). Now it computes `samples.iter().map(|(_, rate)| *rate).max()` per pool and takes the maximum across all accepted pools.
+- **Median Rule Preserved:** `quote_raw_per_whole_base` (central median) and `cross_pool_dispersion_bps` continue to use each pool's smallest-input accepted sample deterministically (sorted by `(amount_in, rate)`), now explicitly documented.
+- **Regression Test Added:** `test_conservative_max_rate_selects_highest_sample_for_both_orderings` covers:
+  - Case A: larger input yields higher rate (`2030` vs `2000`) -> median `2005`, conservative max `2030`, conservative cost `>=` median cost.
+  - Case B: smaller input yields higher rate (`2030` vs `2000`) -> median `2020`, conservative max `2030`, conservative cost `>=` median cost.
+- **Local Verification:** `cargo fmt --all -- --check` passed (`exit 0`); `cargo test --workspace --locked`: `212 passed, 0 failed` (incl. `4/4` `fx_evidence::tests`); `cargo build --release --locked --bin phase_0_8_0_2_9_fx_validation`: passed (`exit 0`).
+- **CI Note:** `.github/workflows/ci.yml` triggers only on `push` / `pull_request` to `main`; no feature-branch CI run was triggered for `696fe0c`.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, branch unmerged pending independent review.
