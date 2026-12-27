@@ -1762,3 +1762,34 @@
     - By borrow symbol: `WETH: 9`, `USDC: 6`, `DAI: 3`.
     - By protocol combo: `UniswapV2->UniswapV3: 18` (explicitly disclosed: because registry ordering lists `UniswapV2` pools first in each pair, this 22-route sample only selected `UniswapV2->UniswapV3` routes; therefore `historical_fee_lookups_total = 0` live, while mutable `AerodromeCL`/`AerodromeV2` historical fee resolution is implemented and unit-tested).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
+
+---
+
+### Step 127 — Phase 0.8.0.2.6.2: Protocol-Stratified Historical Quote Validation (`v3`)
+- **Preservation Note:** Existing `multiblock_route_eval.rs`, `multiblock_route_eval_v2.rs`, their reports (`phase_0_8_0_2_6_multiblock_route_eval.json`, `phase_0_8_0_2_6_1_multiblock_route_eval_v2.json`), and Steps 125–126 remain completely untouched.
+- **Code Commit:** `c0da239` (`bot/src/bin/multiblock_route_eval_v3.rs`, separate from this report commit)
+- **CI Run:** `52116241845` (`Rust Test Suite`: passed in 1m19s, `Foundry Test Suite`: passed in 22s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --workspace --locked --offline`: `197` passed, `0` failed (including `3 / 3` new tests in `multiblock_route_eval_v3`: `test_protocol_first_selector_guarantees_every_combo`, `test_code_existence_strict_states`, `test_checked_cost_funnel_positive_gross_tax_and_overflow`).
+  - `cargo build --release --locked --offline --bin multiblock_route_eval_v3`: passed.
+- **Report:** `reports/phase_0_8_0_2_6_2_protocol_stratified_eval_v3.json` (`https://base-mainnet.public.blastapi.io` primary, `https://base-rpc.publicnode.com` secondary; `--routes-per-block 16`).
+  - **Protocol-First Stratification:** **`15 / 15` distinct available directional protocol combinations sampled** (`0` unavailable target combos; `1,152` eligible routes from `8 / 8` verified tokens and `92` registry pools).
+  - **Batched `eth_getCode` Historical Pool Existence (All `92` Registry Pools × `3` Windows):** **`276 / 276` `EXISTED`** (`0` `NOT_YET_DEPLOYED`, `0` `INVALID_BYTECODE`, `0` `RPC_LOOKUP_FAILED`).
+  - **Historical Aerodrome Fee Validation (`blockHash`):** **`45 / 45` `OK`** (`AerodromeCL: 21`, `AerodromeV2: 24`; `0` unavailable, `0` changed from snapshot). Explicitly distinguishes:
+    - `audit_fee_value` queried separately at exact `blockHash` (`AERODROME_CL_POOL_FEE_AT_BLOCK_HASH` / `AERODROME_V2_FACTORY_GETFEE_AT_BLOCK_HASH`),
+    - `quote_fee_consumption = INTERNAL_ONCHAIN_ROUTER_OR_QUOTER_AT_BLOCK_HASH`,
+    - `fee_proven_matching_quote = false` (until local-quoter parity cross-check is attached).
+  - **Quote Funnels (`3` windows: `75917691`, `75918691`, `75919691`):**
+    - `early_window_minus_2000` (`75917691`): `baseFee=5,000,000`, `balancer_fee=OK (0)`, `16 / 16` ok (`0` fail, `0` skips, `0` pos-gross).
+    - `middle_window_minus_1000` (`75918691`): `baseFee=5,000,000`, `balancer_fee=OK (0)`, `16 / 16` ok (`0` fail, `0` skips, `0` pos-gross).
+    - `late_window_snapshot` (`75919691`): `baseFee=5,000,000`, `balancer_fee=OK (0)`, `16 / 16` ok (`0` fail, `0` skips, `0` pos-gross).
+    - **Totals:** `48 / 48` successful exact-block quote pairs (`0` failed, `0` zero-output skipped, `0` unavailable state skipped), `0` positive-gross, `0` cost-complete, `0` positive-net at `0 gwei`, `0` execution-simulated.
+  - **Cost Funnel Note:** Checked-arithmetic cost funnel was **not exercised live** (`0` positive-gross candidates in this sample); synthetic positive-gross, tax, missing-input, non-WETH, and overflow handling are verified in unit tests.
+  - **Independent Second-Provider Verification (`https://base-rpc.publicnode.com`):** **`48 / 48` exact-wei matches on both legs** (`0` mismatches, `0` failures).
+    - By window: `early_window_minus_2000: 16`, `middle_window_minus_1000: 16`, `late_window_snapshot: 16`.
+    - By pair (`11 / 11` pairs): `USDC/WETH: 18`; `AERO/USDC`, `AERO/WETH`, `DAI/USDC`, `DAI/WETH`, `USDC/USDbC`, `USDC/cbBTC`, `USDbC/WETH`, `WETH/cbBTC`, `WETH/cbETH`, `WETH/wstETH` (`3` each).
+    - By protocol combo (`15 / 15` combos): `AerodromeCL->AerodromeV2: 6`; all other `14` combos (`3` each).
+    - By borrow symbol (`5 / 5` borrowable symbols): `WETH: 27`, `USDC: 9`, `DAI: 6`, `USDbC: 3`, `cbBTC: 3`.
+- **Limitations:** 3 separated single-block windows over a protocol-stratified sample (`16` of `1,152` routes/block); not a full 30-day contiguous replay; does not claim Base arbitrage is unprofitable generally.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
