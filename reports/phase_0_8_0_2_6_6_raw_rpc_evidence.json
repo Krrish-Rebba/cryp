@@ -1,0 +1,292 @@
+{
+  "rpc_endpoint_redacted": "https://base-mainnet.public.blastapi.io",
+  "windows": [
+    [
+      "early_window_minus_2000",
+      75917691,
+      "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d"
+    ],
+    [
+      "middle_window_minus_1000",
+      75918691,
+      "0x39c1c77afe9febc40d10264027b4d0a6c0b15b384bc605767ce1c5a0cda0093c"
+    ],
+    [
+      "late_window_snapshot",
+      75919691,
+      "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3"
+    ]
+  ],
+  "raw_calls": [
+    {
+      "label": "AerodromeV2_early_window_minus_2000_factory_impl",
+      "block_number": 75917691,
+      "block_hash": "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_call",
+        "params": [
+          {
+            "to": "0x420dd381b31aef6683db6b902084cb0ffece40da",
+            "data": "0x5c60da1b"
+          },
+          {
+            "blockHash": "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d"
+          }
+        ]
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": "0x000000000000000000000000a4e46b4f701c62e14df11b48dce76a7d793cd6d7"
+      }
+    },
+    {
+      "label": "AerodromeV2_early_window_minus_2000_impl_getCode",
+      "block_number": 75917691,
+      "block_hash": "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "eth_getCode",
+        "params": [
+          "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+          {
+            "blockHash": "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d"
+          }
+        ]
+      },
+      "response_result_len_bytes": 21057,
+      "response_result_prefix": "0x60806040523480156200001157600080fd5b50600436106200036a5760003560",
+      "response_result_suffix": "64736f6c63430008130033a2646970667358221220c07dfc7f33168ee9ed70224f07e30193416994e9ede62c1f4c6f34515fb5181b64736f6c63430008130033",
+      "response_jsonrpc": "2.0",
+      "response_id": 2
+    },
+    {
+      "label": "AerodromeCL_early_window_minus_2000_factory_impl",
+      "block_number": 75917691,
+      "block_hash": "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "eth_call",
+        "params": [
+          {
+            "to": "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a",
+            "data": "0xcefa7799"
+          },
+          {
+            "blockHash": "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d"
+          }
+        ]
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": "0x000000000000000000000000ec8e5342b19977b4ef8892e02d8daecfa1315831"
+      }
+    },
+    {
+      "label": "AerodromeCL_early_window_minus_2000_impl_getCode",
+      "block_number": 75917691,
+      "block_hash": "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "eth_getCode",
+        "params": [
+          "0xec8e5342b19977b4ef8892e02d8daecfa1315831",
+          {
+            "blockHash": "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d"
+          }
+        ]
+      },
+      "response_result_len_bytes": 24279,
+      "response_result_prefix": "0x608060405234801561001057600080fd5b50600436106102695760003560e01c",
+      "response_result_suffix": "60608101919091529056fea2646970667358221220906b305a6de66ea648a9477a316ac116f4677e4d1e2d20911772df97e207370064736f6c63430007060033",
+      "response_jsonrpc": "2.0",
+      "response_id": 4
+    },
+    {
+      "label": "AerodromeV2_middle_window_minus_1000_factory_impl",
+      "block_number": 75918691,
+      "block_hash": "0x39c1c77afe9febc40d10264027b4d0a6c0b15b384bc605767ce1c5a0cda0093c",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "eth_call",
+        "params": [
+          {
+            "to": "0x420dd381b31aef6683db6b902084cb0ffece40da",
+            "data": "0x5c60da1b"
+          },
+          {
+            "blockHash": "0x39c1c77afe9febc40d10264027b4d0a6c0b15b384bc605767ce1c5a0cda0093c"
+          }
+        ]
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": "0x000000000000000000000000a4e46b4f701c62e14df11b48dce76a7d793cd6d7"
+      }
+    },
+    {
+      "label": "AerodromeV2_middle_window_minus_1000_impl_getCode",
+      "block_number": 75918691,
+      "block_hash": "0x39c1c77afe9febc40d10264027b4d0a6c0b15b384bc605767ce1c5a0cda0093c",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "eth_getCode",
+        "params": [
+          "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+          {
+            "blockHash": "0x39c1c77afe9febc40d10264027b4d0a6c0b15b384bc605767ce1c5a0cda0093c"
+          }
+        ]
+      },
+      "response_result_len_bytes": 21057,
+      "response_result_prefix": "0x60806040523480156200001157600080fd5b50600436106200036a5760003560",
+      "response_result_suffix": "64736f6c63430008130033a2646970667358221220c07dfc7f33168ee9ed70224f07e30193416994e9ede62c1f4c6f34515fb5181b64736f6c63430008130033",
+      "response_jsonrpc": "2.0",
+      "response_id": 6
+    },
+    {
+      "label": "AerodromeCL_middle_window_minus_1000_factory_impl",
+      "block_number": 75918691,
+      "block_hash": "0x39c1c77afe9febc40d10264027b4d0a6c0b15b384bc605767ce1c5a0cda0093c",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "eth_call",
+        "params": [
+          {
+            "to": "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a",
+            "data": "0xcefa7799"
+          },
+          {
+            "blockHash": "0x39c1c77afe9febc40d10264027b4d0a6c0b15b384bc605767ce1c5a0cda0093c"
+          }
+        ]
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": "0x000000000000000000000000ec8e5342b19977b4ef8892e02d8daecfa1315831"
+      }
+    },
+    {
+      "label": "AerodromeCL_middle_window_minus_1000_impl_getCode",
+      "block_number": 75918691,
+      "block_hash": "0x39c1c77afe9febc40d10264027b4d0a6c0b15b384bc605767ce1c5a0cda0093c",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "eth_getCode",
+        "params": [
+          "0xec8e5342b19977b4ef8892e02d8daecfa1315831",
+          {
+            "blockHash": "0x39c1c77afe9febc40d10264027b4d0a6c0b15b384bc605767ce1c5a0cda0093c"
+          }
+        ]
+      },
+      "response_result_len_bytes": 24279,
+      "response_result_prefix": "0x608060405234801561001057600080fd5b50600436106102695760003560e01c",
+      "response_result_suffix": "60608101919091529056fea2646970667358221220906b305a6de66ea648a9477a316ac116f4677e4d1e2d20911772df97e207370064736f6c63430007060033",
+      "response_jsonrpc": "2.0",
+      "response_id": 8
+    },
+    {
+      "label": "AerodromeV2_late_window_snapshot_factory_impl",
+      "block_number": 75919691,
+      "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "eth_call",
+        "params": [
+          {
+            "to": "0x420dd381b31aef6683db6b902084cb0ffece40da",
+            "data": "0x5c60da1b"
+          },
+          {
+            "blockHash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3"
+          }
+        ]
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": "0x000000000000000000000000a4e46b4f701c62e14df11b48dce76a7d793cd6d7"
+      }
+    },
+    {
+      "label": "AerodromeV2_late_window_snapshot_impl_getCode",
+      "block_number": 75919691,
+      "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "eth_getCode",
+        "params": [
+          "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+          {
+            "blockHash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3"
+          }
+        ]
+      },
+      "response_result_len_bytes": 21057,
+      "response_result_prefix": "0x60806040523480156200001157600080fd5b50600436106200036a5760003560",
+      "response_result_suffix": "64736f6c63430008130033a2646970667358221220c07dfc7f33168ee9ed70224f07e30193416994e9ede62c1f4c6f34515fb5181b64736f6c63430008130033",
+      "response_jsonrpc": "2.0",
+      "response_id": 10
+    },
+    {
+      "label": "AerodromeCL_late_window_snapshot_factory_impl",
+      "block_number": 75919691,
+      "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "eth_call",
+        "params": [
+          {
+            "to": "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a",
+            "data": "0xcefa7799"
+          },
+          {
+            "blockHash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3"
+          }
+        ]
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "result": "0x000000000000000000000000ec8e5342b19977b4ef8892e02d8daecfa1315831"
+      }
+    },
+    {
+      "label": "AerodromeCL_late_window_snapshot_impl_getCode",
+      "block_number": 75919691,
+      "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "eth_getCode",
+        "params": [
+          "0xec8e5342b19977b4ef8892e02d8daecfa1315831",
+          {
+            "blockHash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3"
+          }
+        ]
+      },
+      "response_result_len_bytes": 24279,
+      "response_result_prefix": "0x608060405234801561001057600080fd5b50600436106102695760003560e01c",
+      "response_result_suffix": "60608101919091529056fea2646970667358221220906b305a6de66ea648a9477a316ac116f4677e4d1e2d20911772df97e207370064736f6c63430007060033",
+      "response_jsonrpc": "2.0",
+      "response_id": 12
+    }
+  ]
+}

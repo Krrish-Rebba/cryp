@@ -1,0 +1,177 @@
+{
+  "chain_id": 8453,
+  "phase": "0.8.0.2.6.6",
+  "title": "Reproducible Implementation Build Verification",
+  "overall_source_build_reproducibility_status": "IDENTITY_INCOMPLETE",
+  "raw_rpc_evidence_file": "reports/phase_0_8_0_2_6_6_raw_rpc_evidence.json",
+  "raw_rpc_evidence_count": 12,
+  "implementations": [
+    {
+      "protocol": "AerodromeV2",
+      "implementation_address": "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+      "factory": "0x420dd381b31aef6683db6b902084cb0ffece40da",
+      "factory_selector": "implementation() [0x5c60da1b]",
+      "historical_runtime_len_bytes": 21057,
+      "historical_runtime_keccak256": "0xd22754a0a3b39db7298dbbc2be1e34b34320988ea67065c85fa28ae66c02d31e",
+      "cbor_metadata_len_bytes": 51,
+      "cbor_metadata_hex": "a2646970667358221220c07dfc7f33168ee9ed70224f07e30193416994e9ede62c1f4c6f34515fb5181b64736f6c6343000813",
+      "sourcify_match_id": "59572",
+      "sourcify_verified_at": "2024-08-08T10:40:23Z",
+      "sourcify_creation_match": "match",
+      "sourcify_runtime_match": "match",
+      "sourcify_onchain_eq_historical_rpc_byte_for_byte": true,
+      "contract_name": "Pool",
+      "fully_qualified_name": "Pool.sol:Pool",
+      "compiler": "solc",
+      "compiler_version": "0.8.19+commit.7dd6d404",
+      "compiler_settings": {
+        "metadata": {
+          "bytecodeHash": "ipfs"
+        },
+        "libraries": {},
+        "optimizer": {
+          "runs": 200,
+          "enabled": true
+        },
+        "evmVersion": "paris",
+        "remappings": []
+      },
+      "sources_count": 1,
+      "sourcify_transformations": [
+        {
+          "id": "4333",
+          "type": "replace",
+          "offset": 12799,
+          "reason": "immutable"
+        },
+        {
+          "id": "4335",
+          "type": "replace",
+          "offset": 12756,
+          "reason": "immutable"
+        },
+        {
+          "id": "4337",
+          "type": "replace",
+          "offset": 12713,
+          "reason": "immutable"
+        },
+        {
+          "id": "4340",
+          "type": "replace",
+          "offset": 5663,
+          "reason": "immutable"
+        },
+        {
+          "id": "4343",
+          "type": "replace",
+          "offset": 5708,
+          "reason": "immutable"
+        },
+        {
+          "id": "4349",
+          "type": "replace",
+          "offset": 12881,
+          "reason": "immutable"
+        },
+        {
+          "id": "4351",
+          "type": "replace",
+          "offset": 12921,
+          "reason": "immutable"
+        },
+        {
+          "id": "1",
+          "type": "replace",
+          "offset": 21004,
+          "reason": "cborAuxdata"
+        },
+        {
+          "id": "2",
+          "type": "replace",
+          "offset": 20951,
+          "reason": "cborAuxdata"
+        }
+      ],
+      "recompiled_vs_onchain_len_match": true,
+      "recompiled_vs_onchain_raw_exact_match": false,
+      "recompiled_vs_onchain_diff_byte_count": 183,
+      "local_solc_reproduction_status": "IDENTITY_INCOMPLETE",
+      "local_solc_reproduction_note": "Exact historical compiler 0.8.19+commit.7dd6d404 was not executed locally in this environment; Sourcify recompiled bytecode matches historical runtime outside 9 declared immutable/cborAuxdata transformation slot(s) (183 differing raw byte(s))."
+    },
+    {
+      "protocol": "AerodromeCL",
+      "implementation_address": "0xec8e5342b19977b4ef8892e02d8daecfa1315831",
+      "factory": "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a",
+      "factory_selector": "poolImplementation() [0xcefa7799]",
+      "historical_runtime_len_bytes": 24279,
+      "historical_runtime_keccak256": "0x772fb5c610b40a122036f544e5b9b5bce6becb19db9524331289d1aaed2d5888",
+      "cbor_metadata_len_bytes": 51,
+      "cbor_metadata_hex": "a2646970667358221220906b305a6de66ea648a9477a316ac116f4677e4d1e2d20911772df97e207370064736f6c6343000706",
+      "sourcify_match_id": "4300095",
+      "sourcify_verified_at": "2024-08-09T01:52:14Z",
+      "sourcify_creation_match": "match",
+      "sourcify_runtime_match": "match",
+      "sourcify_onchain_eq_historical_rpc_byte_for_byte": true,
+      "contract_name": "CLPool",
+      "fully_qualified_name": "contracts/core/CLPool.sol:CLPool",
+      "compiler": "solc",
+      "compiler_version": "0.7.6+commit.7338295f",
+      "compiler_settings": {
+        "metadata": {
+          "bytecodeHash": "ipfs"
+        },
+        "libraries": {
+          "contracts/periphery/libraries/NFTSVG.sol": {
+            "NFTSVG": "0xe1c8e08dd0641c568c2abe78a745ea60aaf92c04"
+          },
+          "contracts/periphery/libraries/NFTDescriptor.sol": {
+            "NFTDescriptor": "0x0681d141da398e567a677f0eaf13c8815c4ec818"
+          }
+        },
+        "optimizer": {
+          "runs": 200,
+          "enabled": true
+        },
+        "evmVersion": "istanbul",
+        "remappings": [
+          ":@ensdomains/=node_modules/@ensdomains/",
+          ":@nomad-xyz/=lib/ExcessivelySafeCall/",
+          ":@openzeppelin/=lib/openzeppelin-contracts/",
+          ":@solidity-parser/=node_modules/solhint/node_modules/@solidity-parser/",
+          ":@uniswap/=lib/solidity-lib/",
+          ":ExcessivelySafeCall/=lib/ExcessivelySafeCall/src/",
+          ":base64-sol/=lib/base64/",
+          ":base64/=lib/base64/",
+          ":ds-test/=lib/forge-std/lib/ds-test/src/",
+          ":forge-std/=lib/forge-std/src/",
+          ":hardhat/=node_modules/hardhat/",
+          ":openzeppelin-contracts/=lib/openzeppelin-contracts/contracts/",
+          ":solidity-lib/=lib/solidity-lib/contracts/"
+        ]
+      },
+      "sources_count": 33,
+      "sourcify_transformations": [
+        {
+          "id": "1",
+          "type": "replace",
+          "offset": 24226,
+          "reason": "cborAuxdata"
+        }
+      ],
+      "recompiled_vs_onchain_len_match": true,
+      "recompiled_vs_onchain_raw_exact_match": false,
+      "recompiled_vs_onchain_diff_byte_count": 30,
+      "local_solc_reproduction_status": "IDENTITY_INCOMPLETE",
+      "local_solc_reproduction_note": "Exact historical compiler 0.7.6+commit.7338295f was not executed locally in this environment; Sourcify recompiled bytecode matches historical runtime outside 1 declared immutable/cborAuxdata transformation slot(s) (30 differing raw byte(s))."
+    }
+  ],
+  "exact_discrepancy_summary": "Both AerodromeV2 (0xa4e46b4f...) and AerodromeCL (0xec8e5342...) achieve Sourcify match (creationMatch=match, runtimeMatch=match), and Sourcify onchainBytecode equals our historical Base Mainnet eth_getCode byte-for-byte for both. However, neither achieves raw exact_match or local solc reproduction in this environment: AerodromeV2 differs at declared immutable + cborAuxdata slots (solc 0.8.19+commit.7dd6d404), and AerodromeCL differs at its cborAuxdata trailer (solc 0.7.6+commit.7338295f). Criteria are NOT loosened; status remains IDENTITY_INCOMPLETE.",
+  "safety_state": {
+    "dry_run": true,
+    "research_mode": true,
+    "deployed_capital_inr": 0,
+    "live_broadcasting": false,
+    "thirty_day_collection_status": "PAUSED_PENDING_INDEPENDENT_REVIEW"
+  }
+}

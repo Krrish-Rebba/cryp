@@ -1874,3 +1874,27 @@
   3. **Second-Provider Quote Agreement (`v3`, `c0da239` / `866072c`, CI `52116241845`):** `48 / 48` exact-wei matches on both legs across `15/15` protocol combos, `11/11` pairs, and `5/5` borrowable symbols (`blastapi.io` vs `publicnode.com`).
   4. **Execution Economics:** `NOT_ESTABLISHED` (`0` positive-gross, `0` cost-complete, `0` positive-net at `0 gwei`, `0` execution-simulated).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
+
+---
+
+### Step 131 — Phase 0.8.0.2.6.6: Reproducible Implementation Build Verification & Raw RPC Evidence
+- **Preservation Note:** Existing `v1`–`v5` code, fixtures, reports, and Steps 125–130 remain completely untouched. No Rust or Solidity source code was modified.
+- **Artifacts:**
+  - `reports/phase_0_8_0_2_6_6_reproducible_impl_verification.json`
+  - `reports/phase_0_8_0_2_6_6_raw_rpc_evidence.json` (`12` replayable raw JSON-RPC requests/responses: both Aerodrome factories + both implementation `eth_getCode` calls across all 3 historical block hashes `75917691`, `75918691`, `75919691`).
+- **Embedded On-Chain CBOR Metadata Trailers Extracted Directly from Historical Runtime Bytecode:**
+  - `AerodromeV2` (`0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7`, `21,057` bytes, `0xd22754a0...d31e`): `cbor_meta_len=51`, embedded `solc 0.8.19`, `cbor_hex=a2646970667358221220c07dfc7f33168ee9ed70224f07e30193416994e9ede62c1f4c6f34515fb5181b64736f6c6343000813`.
+  - `AerodromeCL` (`0xec8e5342b19977b4ef8892e02d8daecfa1315831`, `24,279` bytes, `0x772fb5c6...888`): `cbor_meta_len=51`, embedded `solc 0.7.6`, `cbor_hex=a2646970667358221220906b305a6de66ea648a9477a316ac116f4677e4d1e2d20911772df97e207370064736f6c6343000706`.
+- **Sourcify v2 Verified Metadata & Exact Byte-Level Discrepancy Audit:**
+  - **`AerodromeV2` (`Pool.sol:Pool`, Sourcify `matchId: 59572`, verified `2024-08-08T10:40:23Z`):**
+    - `creationMatch: "match"`, `runtimeMatch: "match"`.
+    - `solc 0.8.19+commit.7dd6d404`, `optimizer: {enabled: true, runs: 200}`, `evmVersion: "paris"`, `metadata: {bytecodeHash: "ipfs"}`, `1` source file.
+    - `sourcify.onchainBytecode == historical eth_getCode`: **`True`** (`21,057` bytes).
+    - `recompiledBytecode vs onchainBytecode`: **`183` differing raw bytes** across `9` declared transformations (`7` `immutable` slots at `5663, 5708, 12713, 12756, 12799, 12881, 12921`; `2` `cborAuxdata` slots at `20951, 21004`).
+  - **`AerodromeCL` (`contracts/core/CLPool.sol:CLPool`, Sourcify `matchId: 4300095`, verified `2024-08-09T01:52:14Z`):**
+    - `creationMatch: "match"`, `runtimeMatch: "match"`.
+    - `solc 0.7.6+commit.7338295f`, `optimizer: {enabled: true, runs: 200}`, `evmVersion: "istanbul"`, `metadata: {bytecodeHash: "ipfs"}`, `33` source files, linked libraries `NFTSVG` (`0xe1c8e08dd0641c568c2abe78a745ea60aaf92c04`) & `NFTDescriptor` (`0x0681d141da398e567a677f0eaf13c8815c4ec818`).
+    - `sourcify.onchainBytecode == historical eth_getCode`: **`True`** (`24,279` bytes).
+    - `recompiledBytecode vs onchainBytecode`: **`30` differing raw bytes** inside `1` declared `cborAuxdata` trailer (`offset: 24226`); all `24,226` executable bytes match.
+- **Strict Reproducibility Verdict:** **`IDENTITY_INCOMPLETE`** — criteria were NOT loosened. Neither raw unmasked runtime bytecode equals Sourcify's unmasked `recompiledBytecode`, and neither historical compiler (`0.8.19` / `0.7.6`) was executed locally in this environment.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
