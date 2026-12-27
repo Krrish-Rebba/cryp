@@ -275,14 +275,25 @@ pub struct BatchBenchmarkStats {
 }
 
 impl BatchBenchmarkStats {
+    /// Nearest-rank ceiling percentile over observed batch latencies.
     pub fn percentile_ms(&self, pct: usize) -> u64 {
-        if self.latencies_ms.is_empty() {
-            return 0;
+        if self.latencies_ms.is_empty() || pct == 0 {
+            return self.latencies_ms.iter().copied().min().unwrap_or(0);
         }
         let mut sorted = self.latencies_ms.clone();
         sorted.sort_unstable();
-        let idx = ((sorted.len() - 1) * pct) / 100;
+        let rank = (sorted.len() * pct).div_ceil(100);
+        let idx = rank.saturating_sub(1).min(sorted.len() - 1);
         sorted[idx]
+    }
+
+    /// Returns `Some(percentile)` only when `latencies_ms.len() >= min_samples`.
+    pub fn checked_percentile_ms(&self, pct: usize, min_samples: usize) -> Option<u64> {
+        if self.latencies_ms.len() < min_samples {
+            None
+        } else {
+            Some(self.percentile_ms(pct))
+        }
     }
 }
 
@@ -408,5 +419,26 @@ mod tests {
         assert_eq!(sched.current_pacing_ms(), 200);
         sched.record_clean_batch();
         assert_eq!(sched.current_pacing_ms(), 150);
+    }
+
+    #[test]
+    fn test_batch_percentile_nearest_rank_and_sample_gating() {
+        let small = BatchBenchmarkStats {
+            latencies_ms: vec![657, 696, 710, 717, 760, 1123],
+            ..Default::default()
+        };
+        assert_eq!(small.percentile_ms(50), 710);
+        assert_eq!(small.percentile_ms(95), 1123);
+        assert_eq!(small.percentile_ms(99), 1123);
+        assert_eq!(small.checked_percentile_ms(95, 20), None);
+        assert_eq!(small.checked_percentile_ms(99, 20), None);
+
+        let sufficient = BatchBenchmarkStats {
+            latencies_ms: (1..=20).map(|x| x * 10).collect(),
+            ..Default::default()
+        };
+        assert_eq!(sufficient.checked_percentile_ms(50, 20), Some(100));
+        assert_eq!(sufficient.checked_percentile_ms(95, 20), Some(190));
+        assert_eq!(sufficient.checked_percentile_ms(99, 20), Some(200));
     }
 }

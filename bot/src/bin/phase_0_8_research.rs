@@ -2000,7 +2000,7 @@ async fn main() -> Result<()> {
             continue;
         }
         expected_prev_hash = Some(blk.header.hash);
-        raw_logs.sort_by_key(|l| (l.transaction_index.unwrap_or(0), l.log_index.unwrap_or(0)));
+        sort_logs_canonical(&mut raw_logs)?;
 
         let mut events: Vec<PoolLogEvent> = Vec::new();
         for log in &raw_logs {
@@ -2275,13 +2275,140 @@ struct CpuMicrobenchmarkReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BatchBenchmarkSummary {
     stats: BatchBenchmarkStats,
+    sample_count: usize,
     min_ms: u64,
-    p50_ms: u64,
-    p95_ms: u64,
-    p99_ms: u64,
+    median_ms: u64,
+    p95_ms: Option<u64>,
+    p99_ms: Option<u64>,
     max_ms: u64,
     sustained_wall_ms: u64,
     sustained_rps: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StageBRpcCandidateCheck {
+    block_number: u64,
+    block_hash: B256,
+    borrow_asset: String,
+    leg1_pool: Address,
+    leg2_pool: Address,
+    loan_amount_wei: u128,
+    local_leg1_out: u128,
+    local_leg2_out: u128,
+    rpc_leg1_out: Option<u128>,
+    rpc_leg2_out: Option<u128>,
+    leg1_exact_match: bool,
+    leg2_exact_match: bool,
+    rpc_positive_gross: bool,
+    status: String,
+}
+
+fn extract_log_order_key(log: &alloy::rpc::types::Log) -> Result<(u64, u64, u64)> {
+    let bnum = log
+        .block_number
+        .context("Fail-closed: log missing block_number for canonical ordering")?;
+    let tx_idx = log
+        .transaction_index
+        .context("Fail-closed: log missing transaction_index for canonical ordering")?;
+    let log_idx = log
+        .log_index
+        .context("Fail-closed: log missing log_index for canonical ordering")?;
+    Ok((bnum, tx_idx, log_idx))
+}
+
+fn sort_logs_canonical(logs: &mut [alloy::rpc::types::Log]) -> Result<()> {
+    for log in logs.iter() {
+        let _ = extract_log_order_key(log)?;
+    }
+    logs.sort_by_key(|l| {
+        (
+            l.block_number.expect("checked"),
+            l.transaction_index.expect("checked"),
+            l.log_index.expect("checked"),
+        )
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_rpc_candidate_parity(
+    block_number: u64,
+    block_hash: B256,
+    borrow_asset: &str,
+    leg1_pool: Address,
+    leg2_pool: Address,
+    loan_amount_wei: u128,
+    local_leg1_out: u128,
+    local_leg2_out: u128,
+    rpc_leg1_res: Result<u128, String>,
+    rpc_leg2_res: Option<Result<u128, String>>,
+) -> StageBRpcCandidateCheck {
+    match rpc_leg1_res {
+        Err(_) => StageBRpcCandidateCheck {
+            block_number,
+            block_hash,
+            borrow_asset: borrow_asset.to_string(),
+            leg1_pool,
+            leg2_pool,
+            loan_amount_wei,
+            local_leg1_out,
+            local_leg2_out,
+            rpc_leg1_out: None,
+            rpc_leg2_out: None,
+            leg1_exact_match: false,
+            leg2_exact_match: false,
+            rpc_positive_gross: false,
+            status: "LEG1_RPC_FAILED_SKIPPED_DEPENDENCY".to_string(),
+        },
+        Ok(r1) => match rpc_leg2_res {
+            Some(Ok(r2)) => {
+                let leg1_exact_match = r1 == local_leg1_out;
+                let leg2_exact_match = r2 == local_leg2_out;
+                let rpc_positive_gross = r2 > loan_amount_wei;
+                let status = if leg1_exact_match && leg2_exact_match {
+                    if rpc_positive_gross {
+                        "EXACT_MATCH_POSITIVE_GROSS".to_string()
+                    } else {
+                        "EXACT_MATCH_NOT_POSITIVE_GROSS".to_string()
+                    }
+                } else {
+                    "QUOTE_MISMATCH".to_string()
+                };
+                StageBRpcCandidateCheck {
+                    block_number,
+                    block_hash,
+                    borrow_asset: borrow_asset.to_string(),
+                    leg1_pool,
+                    leg2_pool,
+                    loan_amount_wei,
+                    local_leg1_out,
+                    local_leg2_out,
+                    rpc_leg1_out: Some(r1),
+                    rpc_leg2_out: Some(r2),
+                    leg1_exact_match,
+                    leg2_exact_match,
+                    rpc_positive_gross,
+                    status,
+                }
+            }
+            Some(Err(_)) | None => StageBRpcCandidateCheck {
+                block_number,
+                block_hash,
+                borrow_asset: borrow_asset.to_string(),
+                leg1_pool,
+                leg2_pool,
+                loan_amount_wei,
+                local_leg1_out,
+                local_leg2_out,
+                rpc_leg1_out: Some(r1),
+                rpc_leg2_out: None,
+                leg1_exact_match: r1 == local_leg1_out,
+                leg2_exact_match: false,
+                rpc_positive_gross: false,
+                status: "LEG2_RPC_FAILED".to_string(),
+            },
+        },
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2312,7 +2439,11 @@ struct SmokeBenchmarkReport {
     stage_a_wall_ms: u64,
     stage_b_historical_weth_borrow: StageBHistoricalDirectionReport,
     stage_b_historical_usdc_borrow: StageBHistoricalDirectionReport,
-    stage_b_rpc_verified_candidates: usize,
+    stage_b_rpc_candidate_checks: Vec<StageBRpcCandidateCheck>,
+    stage_b_rpc_exact_matches: usize,
+    stage_b_rpc_mismatches: usize,
+    stage_b_rpc_positive_gross_confirmed: usize,
+    stage_b_rpc_failures: usize,
     stage_b_rpc_skipped_dependency: usize,
     cpu_microbenchmark_repeated_state: CpuMicrobenchmarkReport,
 }
@@ -2455,13 +2586,15 @@ where
         ((stats.succeeded_requests as u128 * 1000) / sustained_wall_ms as u128) as u64;
     let min_ms = stats.latencies_ms.iter().copied().min().unwrap_or(0);
     let max_ms = stats.latencies_ms.iter().copied().max().unwrap_or(0);
-    let p50_ms = stats.percentile_ms(50);
-    let p95_ms = stats.percentile_ms(95);
-    let p99_ms = stats.percentile_ms(99);
+    let sample_count = stats.latencies_ms.len();
+    let median_ms = stats.percentile_ms(50);
+    let p95_ms = stats.checked_percentile_ms(95, 20);
+    let p99_ms = stats.checked_percentile_ms(99, 20);
     Ok(BatchBenchmarkSummary {
         stats,
+        sample_count,
         min_ms,
-        p50_ms,
+        median_ms,
         p95_ms,
         p99_ms,
         max_ms,
@@ -2649,9 +2782,7 @@ where
             for log in logs {
                 if let Some(&proto) = proto_map.get(&log.address()) {
                     if let Some(ev) = decode_pool_log(&log, proto)? {
-                        let bnum = log.block_number.context("Log missing block_number")?;
-                        let tx_idx = log.transaction_index.unwrap_or(0);
-                        let log_idx = log.log_index.unwrap_or(0);
+                        let (bnum, tx_idx, log_idx) = extract_log_order_key(&log)?;
                         stage_a_decoded_events += 1;
                         events_by_block
                             .entry(bnum)
@@ -2805,13 +2936,28 @@ where
     }
     let mut stage_a_blocks_reconstructed = 0usize;
     let mut stage_a_state_reconstruction_ok = true;
-    let mut hist_positive_candidates: Vec<(
+    #[allow(clippy::type_complexity)]
+    let mut weth_hist_candidates: Vec<(
         u64,
         B256,
         &DiscoveredPoolEntry,
         &DiscoveredPoolEntry,
         Address,
         Address,
+        u128,
+        u128,
+        u128,
+    )> = Vec::new();
+    #[allow(clippy::type_complexity)]
+    let mut usdc_hist_candidates: Vec<(
+        u64,
+        B256,
+        &DiscoveredPoolEntry,
+        &DiscoveredPoolEntry,
+        Address,
+        Address,
+        u128,
+        u128,
         u128,
     )> = Vec::new();
     let mut reconstructed_checkpoints: HashMap<(u64, Address), ProtocolPoolState> = HashMap::new();
@@ -2875,9 +3021,18 @@ where
                 };
                 if q2.amount_out > loan {
                     weth_hist.positive_gross_candidates += 1;
-                    if hist_positive_candidates.len() < 10 {
-                        hist_positive_candidates
-                            .push((bnum, bhash, leg1_entry, leg2_entry, weth, usdc, loan));
+                    if weth_hist_candidates.len() < 5 {
+                        weth_hist_candidates.push((
+                            bnum,
+                            bhash,
+                            leg1_entry,
+                            leg2_entry,
+                            weth,
+                            usdc,
+                            loan,
+                            q1.amount_out,
+                            q2.amount_out,
+                        ));
                     }
                 } else {
                     weth_hist.prefilter_rejected += 1;
@@ -2922,9 +3077,18 @@ where
                 };
                 if q2.amount_out > loan {
                     usdc_hist.positive_gross_candidates += 1;
-                    if hist_positive_candidates.len() < 10 {
-                        hist_positive_candidates
-                            .push((bnum, bhash, leg1_entry, leg2_entry, usdc, weth, loan));
+                    if usdc_hist_candidates.len() < 5 {
+                        usdc_hist_candidates.push((
+                            bnum,
+                            bhash,
+                            leg1_entry,
+                            leg2_entry,
+                            usdc,
+                            weth,
+                            loan,
+                            q1.amount_out,
+                            q2.amount_out,
+                        ));
                     }
                 } else {
                     usdc_hist.prefilter_rejected += 1;
@@ -2964,35 +3128,92 @@ where
     }
     let stage_a_wall_ms = stage_a_t0.elapsed().as_millis() as u64;
 
-    // Verify any positive-gross historical candidates via exact-block RPC
-    let mut rpc_verified = 0usize;
-    let mut rpc_skipped_dep = 0usize;
-    for &(_bnum, bhash, leg1_entry, leg2_entry, borrow_tok, inter_tok, loan) in
-        &hist_positive_candidates
+    // Verify sampled positive-gross historical candidates from BOTH directions via exact-block RPC
+    let mut sampled_candidates = Vec::new();
+    for c in weth_hist_candidates {
+        sampled_candidates.push(("WETH", c));
+    }
+    for c in usdc_hist_candidates {
+        sampled_candidates.push(("USDC", c));
+    }
+
+    let mut stage_b_rpc_candidate_checks = Vec::new();
+    let mut stage_b_rpc_exact_matches = 0usize;
+    let mut stage_b_rpc_mismatches = 0usize;
+    let mut stage_b_rpc_positive_gross_confirmed = 0usize;
+    let mut stage_b_rpc_failures = 0usize;
+    let mut stage_b_rpc_skipped_dependency = 0usize;
+
+    for (
+        borrow_asset,
+        (bnum, bhash, leg1_entry, leg2_entry, borrow_tok, inter_tok, loan, local_out1, local_out2),
+    ) in sampled_candidates
     {
         let bid = BlockId::Hash(bhash.into());
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         let q1_res = retry_async(cli.max_retries, "stage_b_rpc_leg1", || async {
             quote_leg_at_block(provider, &leg1_entry.leg, borrow_tok, inter_tok, loan, bid).await
         })
-        .await;
-        match q1_res {
-            Ok(out1) if out1 > 0 => {
+        .await
+        .map_err(|e| e.to_string());
+
+        let q2_res = match &q1_res {
+            Ok(out1) => {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                if retry_async(cli.max_retries, "stage_b_rpc_leg2", || async {
-                    quote_leg_at_block(provider, &leg2_entry.leg, inter_tok, borrow_tok, out1, bid)
+                Some(
+                    retry_async(cli.max_retries, "stage_b_rpc_leg2", || async {
+                        quote_leg_at_block(
+                            provider,
+                            &leg2_entry.leg,
+                            inter_tok,
+                            borrow_tok,
+                            *out1,
+                            bid,
+                        )
                         .await
-                })
-                .await
-                .is_ok()
-                {
-                    rpc_verified += 1;
+                    })
+                    .await
+                    .map_err(|e| e.to_string()),
+                )
+            }
+            Err(_) => None,
+        };
+
+        let check = evaluate_rpc_candidate_parity(
+            bnum,
+            bhash,
+            borrow_asset,
+            leg1_entry.pool_id.address,
+            leg2_entry.pool_id.address,
+            loan,
+            local_out1,
+            local_out2,
+            q1_res,
+            q2_res,
+        );
+        match check.status.as_str() {
+            "EXACT_MATCH_POSITIVE_GROSS" => {
+                stage_b_rpc_exact_matches += 1;
+                stage_b_rpc_positive_gross_confirmed += 1;
+            }
+            "EXACT_MATCH_NOT_POSITIVE_GROSS" => {
+                stage_b_rpc_exact_matches += 1;
+            }
+            "QUOTE_MISMATCH" => {
+                stage_b_rpc_mismatches += 1;
+                if check.rpc_positive_gross {
+                    stage_b_rpc_positive_gross_confirmed += 1;
                 }
             }
+            "LEG1_RPC_FAILED_SKIPPED_DEPENDENCY" => {
+                stage_b_rpc_failures += 1;
+                stage_b_rpc_skipped_dependency += 1;
+            }
             _ => {
-                rpc_skipped_dep += 1;
+                stage_b_rpc_failures += 1;
             }
         }
+        stage_b_rpc_candidate_checks.push(check);
     }
 
     // 4. Separate Repeated-Baseline-State CPU Microbenchmark (NOT historical replay)
@@ -3028,10 +3249,10 @@ where
         evals_per_sec: ((cpu_evals as u128 * 1000) / cpu_wall_ms as u128) as u64,
     };
 
-    // 5. Multi-batch JSON-RPC batch-size benchmark (10, 20, 50, 100) with p50/p95/p99
+    // 5. Multi-batch JSON-RPC batch-size benchmark (20 batches each at 10, 20, 50, 100)
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     let mut batch_benchmarks = Vec::new();
-    for &(bs, total) in &[(10usize, 100usize), (20, 200), (50, 300), (100, 500)] {
+    for &(bs, total) in &[(10usize, 200usize), (20, 400), (50, 1000), (100, 2000)] {
         let stats = benchmark_header_batch_size(provider, from_block, total, bs).await?;
         batch_benchmarks.push(stats);
     }
@@ -3063,8 +3284,12 @@ where
         stage_a_wall_ms,
         stage_b_historical_weth_borrow: weth_hist,
         stage_b_historical_usdc_borrow: usdc_hist,
-        stage_b_rpc_verified_candidates: rpc_verified,
-        stage_b_rpc_skipped_dependency: rpc_skipped_dep,
+        stage_b_rpc_candidate_checks,
+        stage_b_rpc_exact_matches,
+        stage_b_rpc_mismatches,
+        stage_b_rpc_positive_gross_confirmed,
+        stage_b_rpc_failures,
+        stage_b_rpc_skipped_dependency,
         cpu_microbenchmark_repeated_state,
     };
 
@@ -3732,5 +3957,81 @@ mod tests {
         assert_eq!(cov_skip.skipped_dependency_quotes, 1);
         assert_eq!(cov_skip.quote_attempt_success_rate.denominator, 1);
         assert_eq!(cov_skip.quote_attempt_success_rate.rate_bps, Some(0));
+    }
+
+    #[test]
+    fn test_canonical_log_ordering_rejects_missing_indices() {
+        let mut valid_log = alloy::rpc::types::Log::default();
+        valid_log.block_number = Some(100);
+        valid_log.transaction_index = Some(2);
+        valid_log.log_index = Some(5);
+        assert_eq!(extract_log_order_key(&valid_log).unwrap(), (100, 2, 5));
+
+        let mut missing_tx_idx = valid_log.clone();
+        missing_tx_idx.transaction_index = None;
+        assert!(extract_log_order_key(&missing_tx_idx).is_err());
+
+        let mut missing_log_idx = valid_log.clone();
+        missing_log_idx.log_index = None;
+        assert!(extract_log_order_key(&missing_log_idx).is_err());
+
+        let mut batch = vec![valid_log, missing_tx_idx];
+        assert!(sort_logs_canonical(&mut batch).is_err());
+    }
+
+    #[test]
+    fn test_evaluate_rpc_candidate_parity_distinguishes_exact_mismatch_and_failures() {
+        let p1 = Address::repeat_byte(0x11);
+        let p2 = Address::repeat_byte(0x22);
+
+        let exact_pos = evaluate_rpc_candidate_parity(
+            100,
+            B256::ZERO,
+            "WETH",
+            p1,
+            p2,
+            1_000,
+            2_000,
+            1_050,
+            Ok(2_000),
+            Some(Ok(1_050)),
+        );
+        assert_eq!(exact_pos.status, "EXACT_MATCH_POSITIVE_GROSS");
+        assert!(
+            exact_pos.leg1_exact_match
+                && exact_pos.leg2_exact_match
+                && exact_pos.rpc_positive_gross
+        );
+
+        let mismatch_pos = evaluate_rpc_candidate_parity(
+            100,
+            B256::ZERO,
+            "USDC",
+            p1,
+            p2,
+            1_000,
+            2_000,
+            1_050,
+            Ok(1_999),
+            Some(Ok(1_040)),
+        );
+        assert_eq!(mismatch_pos.status, "QUOTE_MISMATCH");
+        assert!(!mismatch_pos.leg1_exact_match);
+        assert!(mismatch_pos.rpc_positive_gross);
+
+        let skipped = evaluate_rpc_candidate_parity(
+            100,
+            B256::ZERO,
+            "WETH",
+            p1,
+            p2,
+            1_000,
+            2_000,
+            1_050,
+            Err("revert".to_string()),
+            None,
+        );
+        assert_eq!(skipped.status, "LEG1_RPC_FAILED_SKIPPED_DEPENDENCY");
+        assert!(!skipped.rpc_positive_gross);
     }
 }
