@@ -1736,3 +1736,29 @@
   - **Independent Second-Provider Checks (`https://base-rpc.publicnode.com`):** **`6 / 6` exact-wei matches on both legs** (`0` mismatches, `0` failures).
 - **Limitations:** 3 separated single-block windows over a bounded stratified sample (`22` of `1,152` routes/block); not a full contiguous 30-day replay. Does not claim Base arbitrage is unprofitable generally.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
+
+---
+
+### Step 126 — Phase 0.8.0.2.6.1: Historical Protocol Fee Audit, Pool Existence Checks & Stratified Second-RPC Verification (`v2`)
+- **Preservation Note:** Existing `multiblock_route_eval.rs`, `reports/phase_0_8_0_2_6_multiblock_route_eval.json`, and Step 125 remain completely untouched.
+- **Code Commit:** `3ed90dd` (`bot/src/bin/multiblock_route_eval_v2.rs`, separate from this report commit)
+- **CI Run:** `52114893109` (`Rust Test Suite`: passed in 1m25s, `Foundry Test Suite`: passed in 26s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --bin multiblock_route_eval_v2 --locked --offline`: `4 / 4` passed (`test_pool_existence_distinguishes_unborn_from_rpc_failure`, `test_historical_fee_record_tracks_changes_and_unavailable`, `test_stratified_selection_covers_diverse_pairs_combos_and_borrows`, `test_cost_funnel_fails_closed_for_missing_inputs_and_non_weth`).
+  - `cargo build --release --locked --offline --bin multiblock_route_eval_v2`: passed with zero warnings.
+- **Audit of `quote_leg_at_block()` Fee Mutability:**
+  - `UniswapV2`: static `30` bps embedded in pair contract.
+  - `UniswapV3`: immutable fee tier tied to pool deployment identity.
+  - `AerodromeV2`: mutable factory fee (`getFee(pool, stable)`) — resolved explicitly at exact `blockHash` and fails closed on error.
+  - `AerodromeCL`: mutable pool dynamic fee (`pool.fee()`) — resolved explicitly at exact `blockHash` and fails closed on error (quoter uses immutable `tickSpacing`).
+- **Report:** `reports/phase_0_8_0_2_6_1_multiblock_route_eval_v2.json` (`https://base-mainnet.public.blastapi.io` primary, `https://base-rpc.publicnode.com` secondary).
+  - **Historical Pool Existence (`eth_getCode` at exact `blockHash`):** **`78 / 78` existed** (`0` not-yet-deployed, `0` RPC lookup failures).
+  - **Quote Funnels (`3` windows × `22` routes):** `66 / 66` successful exact-block quote pairs (`0` failed, `0` zero-output skipped, `0` unavailable state skipped), `0` positive-gross, `0` cost-complete, `0` positive-net at `0 gwei`, `0` execution-simulated.
+  - **Cost Funnel Note:** Cost funnel was **not exercised live** because `0` positive-gross candidates occurred in this sample; unit tests verify fail-closed handling for missing Balancer fee, missing L1 fee, missing base fee, and non-WETH borrow assets.
+  - **Truly Stratified Second-Provider Verification (`18 / 18` exact-wei matches on both legs, `0` mismatches, `0` failures):**
+    - By window: `early_window_minus_2000: 6`, `middle_window_minus_1000: 6`, `late_window_snapshot: 6`.
+    - By pair (`6` distinct pairs): `AERO/USDC: 3`, `AERO/WETH: 3`, `DAI/USDC: 3`, `DAI/WETH: 3`, `USDC/USDbC: 3`, `USDC/WETH: 3`.
+    - By borrow symbol: `WETH: 9`, `USDC: 6`, `DAI: 3`.
+    - By protocol combo: `UniswapV2->UniswapV3: 18` (explicitly disclosed: because registry ordering lists `UniswapV2` pools first in each pair, this 22-route sample only selected `UniswapV2->UniswapV3` routes; therefore `historical_fee_lookups_total = 0` live, while mutable `AerodromeCL`/`AerodromeV2` historical fee resolution is implemented and unit-tested).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
