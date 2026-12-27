@@ -1370,3 +1370,33 @@
   - `batch_size=50` (`6` batches, `300` reqs): `p50=710 ms`, `p95=760 ms`, `p99=760 ms`, `21 rps`, `0` errors.
   - `batch_size=100` (`5` batches, `500` reqs): `p50=742 ms`, `p95=799 ms`, `p99=799 ms`, `26 rps`, `0` errors.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection not started pending review.
+
+---
+
+### Step 114 — Phase 0.8.0.2.2.2: Verification Semantics, Strict Log Ordering, Both-Direction RPC Candidate Parity, and 20-Batch Nearest-Rank Percentiles
+- **Code Commit:** `685e505`
+- **CI Run:** `52075372098` (`Rust Test Suite`: passed in 1m9s, `Foundry Test Suite`: passed in 25s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --workspace --locked --offline`: `169` passed, `0` failed, `0` ignored (`71` in `shared`, including `test_batch_percentile_nearest_rank_and_sample_gating`; new tests `test_canonical_log_ordering_rejects_missing_indices` and `test_evaluate_rpc_candidate_parity_distinguishes_exact_mismatch_and_failures` in `phase_0_8_research`).
+  - `cargo build --release --locked --offline --bin phase_0_8_research`: passed.
+- **Implemented Fixes:**
+  - `crates/shared/src/rpc_batch.rs`: Changed `BatchBenchmarkStats::percentile_ms` to nearest-rank ceiling indexing and added `checked_percentile_ms(pct, min_samples)` returning `Option<u64>` (gating `p95`/`p99` on `sample_count >= 20`).
+  - `bot/src/bin/phase_0_8_research.rs`:
+    - Replaced `unwrap_or(0)` log-index sorting with fail-closed `extract_log_order_key` and `sort_logs_canonical` in both the main historical collector and Stage A smoke benchmark.
+    - Added `StageBRpcCandidateCheck` and `evaluate_rpc_candidate_parity` comparing both `rpc_leg1_out` vs `local_leg1_out` and `rpc_leg2_out` vs `local_leg2_out` plus `rpc_leg2_out > loan_amount_wei`, reporting `EXACT_MATCH_POSITIVE_GROSS`, `EXACT_MATCH_NOT_POSITIVE_GROSS`, `QUOTE_MISMATCH`, `LEG1_RPC_FAILED_SKIPPED_DEPENDENCY`, and `LEG2_RPC_FAILED` separately.
+    - Sampled candidates separately from both `WETH` (up to 5) and `USDC` (up to 5) borrowing directions.
+    - Updated `BatchBenchmarkSummary` with `sample_count`, `min_ms`, `median_ms`, `p95_ms: Option<u64>`, `p99_ms: Option<u64>`, `max_ms`, and increased benchmark runs to `20` batches at each batch size (`10, 20, 50, 100`).
+- **500-Block Base Mainnet Smoke Benchmark (`reports/phase_0_8_0_2_2_smoke_benchmark.json`, `75828272..=75828772`, `https://base-mainnet.public.blastapi.io`):**
+  - **Baseline Parity (block `75828272`, 24 legs):** `24 / 24` exact-wei matches (`parity_max_diff_bps_x100: 0`).
+  - **Stage A:** `500` blocks reconstructed (`54` decoded events, `stage_a_state_reconstruction_ok: true`), `8 / 8` spot-check validations matched (`0` mismatches).
+  - **Stage B RPC Candidate Parity (7 sampled candidates across both WETH and USDC directions):**
+    - `stage_b_rpc_exact_matches: 5` (all `0xcdac0d...` and `0xb4cb80...` candidates).
+    - `stage_b_rpc_mismatches: 2` (both on `AerodromeCL` `0xb2cc22...` at blocks `75828445` and `75828573`, ~`0.31 bps` lower on-chain — consistent with dynamic fee drift after baseline block `75828272`; the `75828573` mismatch flipped `rpc_positive_gross` to `false`: `9,999,818,339,062,514 < 10,000,000,000,000,000`).
+    - `stage_b_rpc_positive_gross_confirmed: 6`, `stage_b_rpc_failures: 0`, `stage_b_rpc_skipped_dependency: 0`.
+  - **20-Batch JSON-RPC Benchmarks (`3,600` total requests, `0` partial failures, `0` rate-limit errors):**
+    - `batch_size=10` (`20` batches, `200` reqs): `min=343`, `median=363`, `p95=466`, `p99=573`, `max=573 ms`, `14 rps`.
+    - `batch_size=20` (`20` batches, `400` reqs): `min=338`, `median=354`, `p95=365`, `p99=592`, `max=592 ms`, `20 rps`.
+    - `batch_size=50` (`20` batches, `1,000` reqs): `min=365`, `median=397`, `p95=598`, `p99=638`, `max=638 ms`, `25 rps`.
+    - `batch_size=100` (`20` batches, `2,000` reqs): `min=389`, `median=430`, `p95=540`, `p99=550`, `max=550 ms`, `28 rps`.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection not started pending review.
