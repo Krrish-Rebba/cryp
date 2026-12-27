@@ -2070,3 +2070,19 @@
   - `AerodromeV2->AerodromeCL`: **`492,798`** gas (delta `+1,496,009,126,958,936` wei)
   - The remaining `8` combos (`AerodromeCL->*`, `UniswapV3->*`) had `whale_imbalance_applied = False` (whale swap reverted or timed out inside the ephemeral fork on CL pools); not counted as arb failures or successes.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection paused pending Phase `0.8.0.2.9` (FX & cost model) and Phase `0.8.0.2.10` (1-day pilot).
+
+---
+
+### Step 142 — Phase 0.8.0.2.9: Generic Block-Specific FX Evidence & Cost-Model Validation
+- **Branch:** `feat/phase-0-8-0-2-9-fx-cost-model` (separate branch; `main` untouched).
+- **Code Commit:** `5fac0e2` (`crates/shared/src/fx_evidence.rs`, `crates/shared/src/lib.rs`, `bot/src/bin/phase_0_8_0_2_9_fx_validation.rs`; zero breaking changes to `historical_replay.rs`, `tx_cost.rs`, `tax.rs`, or `exact_execution_cost_validation.rs`).
+- **Local Verification:** `cargo fmt --all -- --check` passed; `cargo test --package shared fx_evidence --locked --offline`: `3 / 3` passed; `cargo build --release --locked --offline --bin phase_0_8_0_2_9_fx_validation`: passed with zero warnings.
+- **Report:** `reports/phase_0_8_0_2_9_fx_cost_validation.json` (Base Mainnet snapshot block `75919691`, `0x4ce09083...`).
+- **Live Results Across All `5` Borrowable Assets (`verified = 4/5`, `failed_closed = 1/5`):**
+  - **`WETH` (18 dec): `VERIFIED`** — exact `1:1` identity (`1e18`), example cost `2,108,937,094,229` wei.
+  - **`USDC` (6 dec): `VERIFIED`** — `4` independent pools, dispersion `136` bps, max intra-pool impact `0` bps, example cost `3,355` raw USDC (`ceil`).
+  - **`USDbC` (6 dec): `VERIFIED`** — `3` independent pools, dispersion `39` bps, max intra-pool impact `191` bps, example cost `3,346` raw USDbC (`ceil`).
+  - **`cbBTC` (8 dec): `VERIFIED`** — `4` independent pools, dispersion `127` bps, max intra-pool impact `38` bps, example cost `7` sats (`ceil`).
+  - **`DAI` (18 dec): `FAILED_CLOSED`** (`InsufficientPools { got: 0, required: 2 }`) — all `4` `DAI/WETH` pools quoted `8/8`, and all exceeded the `200 bps` intra-pool impact ceiling at `0.01`/`0.05 WETH` probe size (shallow `DAI/WETH` liquidity on Base). Future follow-up: two-hop `DAI/USDC × USDC/WETH` derivation with explicit path provenance.
+- **Cost Provenance Disclosure:** Example cost conversions use `CostProvenance::HypotheticalScenario` (`421,546` L2 gas at block `baseFee` + `1,207,094,229` wei example L1 fee); not actual executed trade costs.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 1-day pilot and 30-day collection remain paused pending independent review.
