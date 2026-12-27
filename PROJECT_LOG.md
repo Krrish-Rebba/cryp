@@ -2048,3 +2048,25 @@
     - `UniswapV3->*` (`AERO/USDC`): `1,885,004`–`1,885,126` (near `2M` gas cap)
 - **Classification & Follow-Up:** Classified as **`MEASURED_REVERTING_GAS_NOT_SUCCESSFUL_FULL_PATH`**. Next step (`0.8.0.2.8.1`) should decode exact revert reasons via `eth_call` and measure successful full-path execution gas (not reverting gas) before Phase `0.8.0.2.9` (FX & cost-model validation) and Phase `0.8.0.2.10` (1-day historical pilot).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection paused.
+
+---
+
+### Step 141 — Phase 0.8.0.2.8.1: Revert Diagnosis & Valid Successful-Path Full Execution Gas Calibration
+- **Preservation Note:** Original `route_family_gas_calibration.rs`, `reports/phase_0_8_0_2_8_route_family_gas_calibration.json`, and Steps 125–140 remain untouched.
+- **Code Commit:** `4539825` (`bot/src/bin/route_family_gas_diag_v2.rs`; CI run `52153015196` passed: `Rust Test Suite` in 1m27s, `Foundry Test Suite` in 27s).
+- **Report:** `reports/phase_0_8_0_2_8_1_revert_and_successful_gas_calibration.json`
+- **1. Balancer Flash-Loan Fee Proven Directly at Block `75919691` (`0x4ce09083...`):**
+  - `Vault.getProtocolFeesCollector()` (`0xd2946c2b`) → `0xce88686553686da562ce7cea497ce749da109f9f`.
+  - `Collector.getFlashLoanFeePercentage()` (`0xd877845c`) → **`0` (`0x0000...0000`, genuinely `0%` on Base Mainnet)**.
+- **2. Exact Decoded Revert Reasons (`15 / 15` Unmodified Historical State via `eth_call`):**
+  - **`{"Unprofitable trade": 15}`** — every single one of the `15` route families reached `FlashArbExecutor.sol`'s final balance/profit guard cleanly.
+- **3. Genuinely Successful (`status=0x1`, `executor` balance = `0`, `minOnChainProfit = 1`, positive profit delta!) Full-Path Gas (`7 / 15` Combos, `USDC/WETH`, `borrow=WETH`):**
+  - `UniswapV2->UniswapV3`: **`324,301`** gas (delta `+475,070,349,444,755` wei)
+  - `AerodromeV2->UniswapV2`: **`382,081`** gas (delta `+1,482,919,636,418,322` wei)
+  - `AerodromeV2->UniswapV3`: **`385,521`** gas (delta `+1,502,933,438,468,274` wei)
+  - `UniswapV2->AerodromeV2`: **`386,202`** gas (delta `+459,449,934,074,645` wei)
+  - `UniswapV2->AerodromeCL`: **`421,546`** gas (delta `+471,421,899,507,987` wei)
+  - `AerodromeV2->AerodromeV2`: **`448,671`** gas (delta `+1,490,126,158,813,820` wei)
+  - `AerodromeV2->AerodromeCL`: **`492,798`** gas (delta `+1,496,009,126,958,936` wei)
+  - The remaining `8` combos (`AerodromeCL->*`, `UniswapV3->*`) had `whale_imbalance_applied = False` (whale swap reverted or timed out inside the ephemeral fork on CL pools); not counted as arb failures or successes.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection paused pending Phase `0.8.0.2.9` (FX & cost model) and Phase `0.8.0.2.10` (1-day pilot).
