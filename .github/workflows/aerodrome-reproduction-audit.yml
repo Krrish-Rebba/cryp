@@ -1,0 +1,49 @@
+name: Aerodrome Reproduction Audit
+
+on:
+  push:
+    paths:
+      - "scripts/verify_aerodrome_reproduction_v4.py"
+      - "scripts/test_verify_aerodrome_reproduction_v4.py"
+      - "reports/archive/**"
+      - ".github/workflows/aerodrome-reproduction-audit.yml"
+  pull_request:
+    paths:
+      - "scripts/verify_aerodrome_reproduction_v4.py"
+      - "scripts/test_verify_aerodrome_reproduction_v4.py"
+      - "reports/archive/**"
+      - ".github/workflows/aerodrome-reproduction-audit.yml"
+  workflow_dispatch:
+
+jobs:
+  verify-reproduction:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download and verify pinned official Linux solc binaries
+        run: |
+          mkdir -p "$HOME/.svm/0.8.19" "$HOME/.svm/0.7.6"
+          curl -fsSL "https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.8.19+commit.7dd6d404" -o "$HOME/.svm/0.8.19/solc-0.8.19"
+          echo "7a5c1d3dc9a8eba62bb2ec37192c9178ae5fe8a54a56e5573fd3c9c17cd9eb48  $HOME/.svm/0.8.19/solc-0.8.19" | sha256sum -c -
+          chmod +x "$HOME/.svm/0.8.19/solc-0.8.19"
+
+          curl -fsSL "https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.7.6+commit.7338295f" -o "$HOME/.svm/0.7.6/solc-0.7.6"
+          echo "bd69ea85427bf2f4da74cb426ad951dd78db9dfdd01d791208eccc2d4958a6bb  $HOME/.svm/0.7.6/solc-0.7.6" | sha256sum -c -
+          chmod +x "$HOME/.svm/0.7.6/solc-0.7.6"
+
+      - name: Run hardened offline verifier v4 under python -O
+        env:
+          SVM_HOME: ${{ env.HOME }}/.svm
+        run: |
+          python -O scripts/verify_aerodrome_reproduction_v4.py --output /tmp/v4_audit.json
+
+      - name: Run v4 regression test suite under python -O
+        env:
+          SVM_HOME: ${{ env.HOME }}/.svm
+        run: |
+          python -O scripts/test_verify_aerodrome_reproduction_v4.py -v
