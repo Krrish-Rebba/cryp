@@ -1522,3 +1522,31 @@
     - `test_adaptive_fee_retry_recovers_batch_partial_malformed_timeout_and_short_response`: `#[tokio::test]` exercising the production `run_adaptive_fee_retry_rounds()` across batch error, malformed hex, RPC error, incomplete response cardinality (`1` of `2` returned), timeout, and full recovery.
 - **Preserved Benchmark Evidence:** `reports/phase_0_8_0_2_2_smoke_benchmark.json` from `40745d3` (`75844417..=75844917`, `VALIDATED_COMPLETE`, `501` headers, `500` reconstructed blocks, `3,500 / 3,500` fees, `16 / 16` state checks, `24 / 24` predetermined parity checks) is preserved in git history without overwriting. Note: the reviewer requested rerunning the benchmark once convenient to confirm the stricter gate passes live as well.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection awaits reviewer authorization.
+
+---
+
+### Step 119 — Phase 0.8.0.2.2.5.1 Final Hardening & Fresh 500-Block Benchmark Under Strict Gate
+- **Code Commit:** `4ee99c0`
+- **CI Run:** `52088736510` (`Rust Test Suite`: passed in 1m20s, `Foundry Test Suite`: passed in 24s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --workspace --locked --offline`: `177` passed, `0` failed, `0` ignored.
+  - `cargo build --release --locked --offline --bin phase_0_8_research`: passed.
+- **Implemented Fix (`bot/src/bin/phase_0_8_research.rs`):**
+  - Added fail-closed overlong-response rejection (`received > chunk.len()`) in `run_adaptive_fee_retry_rounds()` (increments `batch_level_failures` and re-queues the entire chunk).
+  - Added `test_adaptive_fee_retry_rejects_overlong_batch_response_and_recovers` verifying a `3`-entry response for a `2`-item batch is rejected and recovered on retry (`batch_level_failures: 1`, `ok: [(10, 0x92), (20, 0x92)]`).
+- **Fresh 500-Block Smoke Benchmark Under Strict Gate (`reports/phase_0_8_0_2_2_5_1_smoke_benchmark.json`, `75867624..=75868124`, `https://base-mainnet.public.blastapi.io`):**
+  - **`historical_evaluation_status`:** `VALIDATED_COMPLETE` (earlier `40745d3` report `reports/phase_0_8_0_2_2_smoke_benchmark.json` preserved untouched).
+  - **Baseline Parity (`75867624`):** `24 / 24` exact-wei matches.
+  - **Stage A:** `501` headers verified (`stage_a_continuity_ok: true`), `100` `eth_getLogs` calls, `139` logs, `117` decoded events, `500` blocks reconstructed (`stage_a_state_reconstruction_ok: true`), `16 / 16` state validation matches (`0` mismatches).
+  - **Dynamic Fee Reconstruction (production `run_adaptive_fee_retry_rounds()`):** `3,500 / 3,500` succeeded (`10000` bps, `stage_a_dynamic_fee_complete: true`, `476` fee changes detected); `1,698` individual RPC errors (`1,530 -> 168 -> 0` across `batch_size=50 -> 25 -> 10`) were retried and recovered with `0` batch failures, `0` malformed return data, and `0` timeouts.
+  - **Stage B Historical Evaluation:** `264,000` `WETH` (`14` positive-gross candidates, `0` skips) + `264,000` `USDC` (`7` positive-gross candidates, `0` skips) = `528,000` completed (`0` skips).
+  - **Predetermined Historical Parity (independent of profitability):** `24 / 24` exact-wei matches (`0` mismatches).
+  - **Stratified Positive-Gross Candidate RPC Parity:** `7 / 7` exact-wei matches on both legs (`7` confirmed positive gross, `0` mismatches, `0` RPC failures, `0` skipped dependencies).
+  - **20-Batch JSON-RPC Benchmarks (`3,600` requests, `0` partial failures, `0` rate-limit errors):**
+    - `batch_size=10` (`200` reqs): `p95=404 ms`, `p99=806 ms`, `14 rps`.
+    - `batch_size=20` (`400` reqs): `p95=375 ms`, `p99=381 ms`, `20 rps`.
+    - `batch_size=50` (`1,000` reqs): `p95=452 ms`, `p99=609 ms`, `25 rps`.
+    - `batch_size=100` (`2,000` reqs): `p95=689 ms`, `p99=706 ms`, `28 rps`.
+  - **Repeated-State CPU Microbenchmark:** `52,800` evaluations in `2,494 ms` (`21,170 evals/s`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
