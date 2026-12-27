@@ -2086,3 +2086,23 @@
   - **`DAI` (18 dec): `FAILED_CLOSED`** (`InsufficientPools { got: 0, required: 2 }`) — all `4` `DAI/WETH` pools quoted `8/8`, and all exceeded the `200 bps` intra-pool impact ceiling at `0.01`/`0.05 WETH` probe size (shallow `DAI/WETH` liquidity on Base). Future follow-up: two-hop `DAI/USDC × USDC/WETH` derivation with explicit path provenance.
 - **Cost Provenance Disclosure:** Example cost conversions use `CostProvenance::HypotheticalScenario` (`421,546` L2 gas at block `baseFee` + `1,207,094,229` wei example L1 fee); not actual executed trade costs.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 1-day pilot and 30-day collection remain paused pending independent review.
+
+---
+
+### Step 143 — Phase 0.8.0.2.9.1: Wrapped-Native Identity Binding, Conservative Max Rate & Pool Diagnostics
+- **Branch:** `feat/phase-0-8-0-2-9-fx-cost-model` (not merged to `main`).
+- **Preservation Note:** Original `reports/phase_0_8_0_2_9_fx_cost_validation.json` and Step 142 remain untouched.
+- **Code Commit:** `55a1963` (`crates/shared/src/fx_evidence.rs`, `bot/src/bin/phase_0_8_0_2_9_fx_validation.rs`).
+- **Fixes Applied:**
+  1. `convert_eth_wei_to_token_raw_checked` now requires explicit `expected_wrapped_native: &AssetIdentity`, validates `fx.base_asset == *expected_wrapped_native` (exact address, chain, decimals — not just `18` decimals), and restricts `IdentityOneToOne` strictly to `expected_target == expected_wrapped_native` (rejecting `DAI` identity and arbitrary 18-dec base assets).
+  2. Added `conservative_max_quote_raw_per_whole_base` (highest accepted pool rate) on `BlockFxRate` and `converted_token_raw_conservative_max` on `ConvertedCost` alongside the median ceiling conversion.
+  3. Added per-pool `pool_diagnostics` capturing exact `small_out_raw`, `large_out_raw`, `intra_pool_impact_bps`, `accepted`, and `rejection_reason`.
+  4. Added explicit `rpc_chain_id_verified == 8453` and `registry_chain_id_verified == 8453` checks before accepting the snapshot.
+- **Report:** `reports/phase_0_8_0_2_9_1_fx_cost_validation_corrected.json` (Base Mainnet snapshot `75919691`, `0x4ce09083...`).
+  - `WETH`: `VERIFIED` (`med=2,108,937,094,229` == `max=2,108,937,094,229` wei).
+  - `USDC`: `VERIFIED` (`med=3,355` vs `max=3,357` raw USDC).
+  - `USDbC`: `VERIFIED` (`med=3,346` vs `max=3,355` raw USDbC).
+  - `cbBTC`: `VERIFIED` (`med=7` vs `max=7` sats).
+  - `DAI`: `FAILED_CLOSED` (`InsufficientPools { got: 0, required: 2 }`): all `4` `DAI/WETH` pools rejected for `INTRA_POOL_IMPACT_EXCEEDED`: `0x7518...590` (`7,655` bps), `0x93e8...8f5` (`628` bps), `0xdcf8...4ef` (`5,299` bps), `0x48ad...8af` (`7,108` bps).
+- **Local Verification:** `cargo fmt --all -- --check` passed; `cargo test --package shared fx_evidence --locked --offline`: `3 / 3` passed; `cargo build --release --locked --offline --bin phase_0_8_0_2_9_fx_validation`: passed with zero warnings.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, branch unmerged pending independent review.
