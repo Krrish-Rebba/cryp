@@ -1824,3 +1824,37 @@
   - **5. Execution Evidence (Separate Measurement):** `0` positive-gross, `0` cost-complete, `0` positive-net at `0 gwei`, `0` execution-simulated.
   - **6. Checked Arithmetic Cleanup:** Replaced `saturating_add` in `build_representative_signed_envelope_checked` and `saturating_pow` in `default_loan_for_symbol_checked` with explicit checked arithmetic and overflow errors.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
+
+---
+
+### Step 129 — Phase 0.8.0.2.6.4: UniswapV3 Runtime Identity Verification Correction (`v5`)
+- **Preservation Note:** Existing `multiblock_route_eval.rs`, `v2`, `v3`, `v4`, all prior reports, and Steps 125–128 remain completely untouched.
+- **Code Commit:** `183bd6d` (`bot/src/bin/multiblock_route_eval_v5.rs` and `bot/fixtures/univ3_base_masked_template.bin`, separate from this report commit)
+- **CI Run:** `52121785513` (`Rust Test Suite`: passed in 1m17s, `Foundry Test Suite`: passed in 22s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --workspace --locked --offline`: `204` passed, `0` failed (including `3 / 3` new tests in `multiblock_route_eval_v5` using the real 22,142-byte Base Mainnet masked template fixture: `test_real_univ3_template_two_different_immutables_pass`, `test_modified_executable_byte_and_wrong_immutable_fail`, `test_all_v5_failure_classifications_and_malformed_bytecode`).
+  - `cargo build --release --locked --offline --bin multiblock_route_eval_v5`: passed.
+- **Canonical UniswapV3 Masked Template Specification:**
+  - Length: **`22,142` bytes** (`bot/fixtures/univ3_base_masked_template.bin`).
+  - Masked `keccak256` hash: **`0x625b6d8f5997d0c283ff977419660c618cb36c48553129d0ecbb8c7bcde0c9ca`**.
+  - All **`27` `PUSH32` (`0x7f`) immutable word slots** validated against exact expected pool values before masking:
+    - `factory` (`3`): `8315`, `8829`, `10457`
+    - `token0` (`6`): `2258`, `4853`, `6740`, `7822`, `9150`, `15650`
+    - `token1` (`6`): `4551`, `6789`, `7924`, `9284`, `10529`, `15979`
+    - `self` / `original` (`1`): `11259`
+    - `fee` (`4`): `3311`, `6603`, `6658`, `10565`
+    - `tickSpacing` (`4`): `3072`, `10493`, `19402`, `19452`
+    - `maxLiquidityPerTick` (`3`): `8174`, `19295`, `19350`
+- **Report:** `reports/phase_0_8_0_2_6_4_univ3_runtime_identity.json` (`https://base-mainnet.public.blastapi.io`, same 3 historical block hashes as `v4`: `75917691`, `75918691`, `75919691`).
+  - **Overall Outcomes (`276` checks):** **`276 / 276` `VERIFIED`** (`0` `NOT_YET_DEPLOYED`, `0` `INVALID_BYTECODE`, `0` `UNEXPECTED_BYTECODE`, `0` `FACTORY_MISMATCH`, `0` `TOKEN_MISMATCH`, `0` `CONFIG_MISMATCH`, `0` `IMPLEMENTATION_MISMATCH`, `0` `RPC_LOOKUP_FAILED`, `0` `IDENTITY_INCOMPLETE`).
+  - **By Protocol:**
+    - `UniswapV3`: **`126 / 126` `VERIFIED`** (`42` distinct raw runtime hashes, all `126` matched masked template `0x625b6d8f...c9ca` + all 27 immutable extractions + `factory()`, reverse `getPool()`, `token0()`, `token1()`, `fee()`).
+    - `AerodromeV2`: **`60 / 60` `VERIFIED`** (`1` EIP-1167 proxy hash; implementation `0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7`, `21,057` bytes, `keccak256 = 0xd22754a0a3b39db7298dbbc2be1e34b34320988ea67065c85fa28ae66c02d31e`, `VERIFIED_NONEMPTY_RUNTIME` across all 3 windows).
+    - `AerodromeCL`: **`57 / 57` `VERIFIED`** (`1` EIP-1167 proxy hash; implementation `0xec8e5342b19977b4ef8892e02d8daecfa1315831`, `24,279` bytes, `keccak256 = 0x772fb5c610b40a122036f544e5b9b5bce6becb19db9524331289d1aaed2d5888`, `VERIFIED_NONEMPTY_RUNTIME` across all 3 windows).
+    - `UniswapV2`: **`33 / 33` `VERIFIED`** (`1` exact runtime hash).
+- **Preserved Historical Evidence & Limitations:**
+  - `v4` (`reports/phase_0_8_0_2_6_3_pool_identity_and_fee_parity.json`): Aerodrome fee-to-quote parity `18/18` exact-wei (incl. 2 live dynamic-fee changes on `0xb2cc224c...`: `169->247` and `169->278` pips). Not re-run in `v5`.
+  - `v3` (`reports/phase_0_8_0_2_6_2_protocol_stratified_eval_v3.json`): `48/48` second-provider quote agreement.
+  - EIP-1167 proxy implementation checks verify nonempty historical runtime bytecode and record `keccak256` hash; they do not compare against an external audited source-build artifact.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
