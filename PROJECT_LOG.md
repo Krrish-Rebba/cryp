@@ -1584,3 +1584,40 @@
   4. Candidate parity coverage: `21 / 21` positive-gross candidates in this 500-block window matched RPC on both legs at observation block.
   5. No realized execution evidence: scenario costs and next-block quotes do not establish transaction inclusion, ordering victory, or realized net profit.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
+
+---
+
+### Step 121 — Phase 0.8.0.2.4: Candidate Economics Calibration (Actual Calldata, Measured Priority Fees, Gas Sensitivity, Loan-Size Sweeps)
+- **Code Commit:** `89ac725` (`bot/src/bin/candidate_economics_calibration.rs`, separate from this research-artifact commit)
+- **CI Run:** `52102043698` (`Rust Test Suite`: passed in 1m30s, `Foundry Test Suite`: passed in 24s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --workspace --locked --offline`: `181` passed, `0` failed, `0` ignored (3 new tests in `candidate_economics_calibration`).
+  - `cargo build --release --locked --offline --bin candidate_economics_calibration`: passed with zero warnings.
+- **Calibration Report:** `reports/phase_0_8_0_2_4_candidate_economics_calibration.json` (all prior reports preserved untouched).
+  - **Scope:** All `21` candidates from `reports/phase_0_8_0_2_3_candidate_economics.json` (`75867624..=75868124`, `3` unique verified pools, `12` unique observation blocks).
+  - **Actual Encoded Calldata vs Synthetic `452`-Byte `0xaa` Payload:**
+    - All `21` actual `IFlashArbExecutor::executeArbitrageMulti` calldatas are `452` bytes (`HISTORICALLY_RECONSTRUCTED_ACTUAL_ABI_ENCODING`), and their Base `GasPriceOracle.getL1Fee` estimates are **32%–75% higher** than the old synthetic `0xaa` payload due to lower OP-Stack FastLZ compressibility:
+      - `idx=0` (WETH, `75867854`): actual `754,188,947` wei vs synthetic `441,764,616` wei (`+70.7%`).
+      - `idx=1` (USDC, `75867854`): actual `772,665,752` wei vs synthetic `441,764,616` wei (`+74.9%`).
+      - `idx=14` (WETH, `75868096`): actual `602,071,096` wei vs synthetic `455,276,688` wei (`+32.2%`).
+  - **Measured Included-Transaction Priority Fees (`n=491` non-deposit txs across the `12` candidate blocks):**
+    - `min=0`, `p10=1`, `p25=1,000,000` (`0.001 gwei`), **`p50=2,488,358` (`~0.00249 gwei`)**, `p75=15,625,001` (`~0.0156 gwei`), `p90=41,836,283` (`~0.0418 gwei`), `max=3,334,589,327` wei.
+    - Note: Phase 0.8.0.2.3's `0.001 gwei` baseline equals the **p25**, which is *below* the observed median (`0.00249 gwei`).
+  - **Comparable Direct-Router Tx Receipts:** `n=0` in the `12` candidate blocks (modern Base flow routes via Universal Router / aggregators rather than the 3 legacy direct routers; reported honestly as `None`).
+  - **2D Gas (`150k..=450k`) × Priority-Fee (`0..=0.05 gwei`) Sensitivity (`21/21` complete evidence, `0` incomplete):**
+    - `250k @ 0 gwei`: **`0 / 21` profitable**
+    - `250k @ observed_p50 (~0.00249 gwei)`: **`0 / 21` profitable**
+    - `300k @ 0.001 gwei`: **`0 / 21` profitable**
+    - `200k @ 0 gwei`: **`1 / 21` profitable** (`idx=14`)
+    - `150k @ 0 gwei`: **`8 / 21` profitable** (`idx=0, 2, 4, 6, 8, 14, 15, 16`)
+    - **Breakeven gas units (best candidates):**
+      - `idx=14` (`WETH`, `0.05`): `244,690` at `0 gwei` / `203,908` at `0.001 gwei`.
+      - `idx=15` (`USDC`, `25`): `170,624` at `0 gwei` / `142,186` at `0.001 gwei`.
+      - `idx=16` (`USDC`, `100`): `168,362` at `0 gwei` / `140,302` at `0.001 gwei`.
+      - `idx=0` (`WETH`, `0.01`): `164,524` at `0 gwei` / `137,103` at `0.001 gwei`.
+  - **Loan-Size Sweep (`32` exact on-chain re-quoted points across the `4` unique routes, no linearity assumption):**
+    - Proves diminishing returns / slippage above small loans (e.g., `USDC` `75868096` peaks at `50 USDC` with gross `2,036` → `+45` = `+$0.000045` at `250k @ 0 gwei`, `-831` at `300k @ 0.001 gwei`; `100 USDC` falls to gross `1,341`; `>= 250 USDC` negative gross).
+    - `sweep_profitable_at_250k_0_gwei`: `1 / 32`; `sweep_profitable_at_300k_0_001_gwei`: `0 / 32`.
+  - **Overall Conclusion:** `SENSITIVE_TO_GAS_OR_CALLDATA_ASSUMPTIONS` (strictly because aggressive lower-bound `150k–200k @ 0 gwei` cells flip `8/21` candidates positive and `50 USDC` hits `+$0.000045` at `250k @ 0 gwei`). Under every realistic scenario (`>= 250k` gas or `>= observed p25/p50` priority fee), **`0 / 21` candidates are profitable**. Does NOT establish realizable profitability.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
