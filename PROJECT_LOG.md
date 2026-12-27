@@ -1659,3 +1659,35 @@
     - Loan-size sweeps (`32` points): **`0 / 32`** profitable at `0 gwei`, **`0 / 32`** at `0.001 gwei`.
   - **Overall Conclusion:** **`ROBUST_NEGATIVE_WITH_MEASURED_FORK_GAS_AND_SIGNED_TX_L1`**. The earlier `SENSITIVE` result in Phase 0.8.0.2.4 was strictly an artifact of untested `150k–200k` gas guesses. All `21` candidates and all `32` sweep points are robustly negative with actual measured `FlashArbExecutor.sol` fork gas and full signed EIP-1559 L1 data fees.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
+
+---
+
+### Step 123 — Phase 0.8.0.2.5: Expanded Base Mainnet Market Universe (`92` Validated Pools, `1,152` Directional Routes)
+- **Phase 0.8.0.2.4.1 Qualifications Recorded (Phase Accepted & Closed):**
+  1. The `21/21` successful fork simulations used diagnostic `1 wei` `_minOnChainProfit`; production `_minOnChainProfit` reverted all `21/21`.
+  2. Competitive priority fees (`DEX_UNIVERSAL_ROUTER_OR_SWAP_TX` and `MULTISWAP_ARB_LIKE_TX`) remain unmeasured (`n = 0`).
+  3. Phase 0.8.0.2.4.1 covered only `3` pools, `12` blocks, `21` candidates, and `32` loan-size sweep points.
+- **Code Commit:** `5558266` (`bot/src/bin/expanded_market_universe.rs`, separate from this research-artifact commit)
+- **CI Run:** `52108181447` (`Rust Test Suite`: passed in 1m42s, `Foundry Test Suite`: passed in 24s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --bin expanded_market_universe --locked --offline`: `2 / 2` passed (`185` total workspace tests expected across all crates).
+  - `cargo build --release --locked --offline --bin expanded_market_universe`: passed with zero warnings.
+- **Expanded Registry & Evaluation Report:** `reports/phase_0_8_0_2_5_expanded_market_universe.json` (snapshot block `75919691`, `https://base-mainnet.public.blastapi.io`; all prior reports preserved untouched).
+  - **Tokens Verified On-Chain (`8` canonical Base tokens, `decimals()`, `symbol()`, `balanceOf(BALANCER_V2_VAULT)`):**
+    - Borrowable from Balancer V2 Vault: `WETH` (`20.18 WETH`), `USDC` (`53,860 USDC`), `cbBTC` (`0.0156 cbBTC`), `DAI` (`1,205.6 DAI`), `USDbC` (`1,275.3 USDbC`).
+    - Non-borrowable (excluded from borrow leg): `cbETH`, `wstETH`, `AERO`.
+  - **Registry Discovery Stats (`discovery_wall_ms: 309,979`):**
+    - `attempted_factory_lookups: 132`, `zero_address_no_pool: 36`, `rpc_lookup_failures: 0`, `excluded_pools: 4` (explicitly logged zero/unavailable liquidity or fee pools).
+    - **`total_validated_pools: 92`** (`12` baseline `USDC/WETH` + **`80` newly validated** across `10` new pairs).
+    - **By protocol:** `UniswapV3: 42`, `AerodromeV2: 20`, `AerodromeCL: 19`, `UniswapV2: 11`.
+    - **By pair:** `USDC/WETH: 12`, `AERO/USDC: 11`, `USDC/cbBTC: 9`, `USDC/USDbC: 8`, `USDbC/WETH: 8`, `WETH/cbBTC: 8`, `WETH/cbETH: 8`, `WETH/wstETH: 8`, `AERO/WETH: 7`, `DAI/WETH: 7`, `DAI/USDC: 6`.
+  - **Directional Routes (`total_validated_routes: 1,152`, `invalid_or_duplicate_routes_rejected: 0`):**
+    - Note: `USDC/WETH` contains `264` bidirectional routes (`132` WETH-borrow + `132` USDC-borrow); baseline constant `132` reflects single-direction count in Phase 0.8.0.2.2.
+    - **By pair:** `USDC/WETH: 264`, `USDC/cbBTC: 144`, `USDC/USDbC: 112`, `USDbC/WETH: 112`, `WETH/cbBTC: 112`, `AERO/USDC: 110`, `DAI/WETH: 84`, `DAI/USDC: 60`, `WETH/cbETH: 56`, `WETH/wstETH: 56`, `AERO/WETH: 42`.
+  - **Unsupported Protocols Explicitly Excluded:** Uniswap V4, Curve/StableSwap, Balancer V2 swap pools (lender only), Maverick / PancakeSwap V3 / SushiSwap V3.
+  - **Cross-Pair Stratified Snapshot Evaluation (`block 75919691`, `eval_wall_ms: 345,891`):**
+    - `eval_routes_checked: 66` (round-robin across all `11` pairs), `eval_total_quote_attempts: 132`, `eval_quote_failures: 1` (`AerodromeV2 getAmountsOut failed`).
+    - `positive_gross_candidates_count: 0`, `positive_net_candidates_0_gwei_count: 0` (using calibrated `396,040` gas median + signed-tx-sized L1 fee).
+- **Limitations:** Single-block snapshot over a bounded stratified sample (`66` of `1,152` routes); not a multi-block historical replay. Does not establish profitability or non-profitability of Base arbitrage generally.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
