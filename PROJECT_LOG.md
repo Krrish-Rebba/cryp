@@ -1793,3 +1793,34 @@
     - By borrow symbol (`5 / 5` borrowable symbols): `WETH: 27`, `USDC: 9`, `DAI: 6`, `USDbC: 3`, `cbBTC: 3`.
 - **Limitations:** 3 separated single-block windows over a protocol-stratified sample (`16` of `1,152` routes/block); not a full 30-day contiguous replay; does not claim Base arbitrage is unprofitable generally.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
+
+---
+
+### Step 128 — Phase 0.8.0.2.6.3: Historical Pool Identity & Aerodrome Fee-to-Quote Parity (`v4`)
+- **Preservation Note:** Existing `multiblock_route_eval.rs`, `multiblock_route_eval_v2.rs`, `multiblock_route_eval_v3.rs`, their reports, and Steps 125–127 remain completely untouched.
+- **Code Commit:** `da150ad` (`bot/src/bin/multiblock_route_eval_v4.rs`, separate from this report commit)
+- **CI Run:** `52118900332` (`Rust Test Suite`: passed in 1m21s, `Foundry Test Suite`: passed in 25s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --workspace --locked --offline`: `201` passed, `0` failed (including `4 / 4` new tests in `multiblock_route_eval_v4`: `test_pool_identity_classifier_rejects_code_only_and_each_mismatch`, `test_eip1167_minimal_proxy_detection_and_bytecode_decode`, `test_aerodrome_dynamic_fee_change_regression_cl_and_v2`, `test_checked_envelope_and_loan_scale_reject_overflow`).
+  - `cargo build --release --locked --offline --bin multiblock_route_eval_v4`: passed.
+  - Local `forge` invoked from workspace root failed due to import paths/Unicode workspace path; Foundry contracts (unchanged) passed in GitHub Actions CI run `52118900332`.
+- **Report:** `reports/phase_0_8_0_2_6_3_pool_identity_and_fee_parity.json` (`https://base-mainnet.public.blastapi.io` primary, `https://base-rpc.publicnode.com` secondary; `--parity-pools-per-proto 3`).
+  - **1. Historical Pool Identity (`92` pools × `3` windows = `276` checks at exact `blockHash`):**
+    - **`153 / 276` `VERIFIED`**, `0` `NOT_YET_DEPLOYED`, `0` `INVALID_BYTECODE`, **`123` `UNEXPECTED_BYTECODE`**, **`0` `FACTORY_MISMATCH`**, **`0` `TOKEN_MISMATCH`**, **`0` `CONFIG_MISMATCH`**, **`0` `RPC_LOOKUP_FAILED`**.
+    - **Proxy Detection:** `117` EIP-1167 minimal proxy checks (`0` EIP-1967):
+      - `AerodromeCL` (`57/57 VERIFIED`): `1` runtime hash (`0xacd6710f7037ad095b1e4d5f8ee5b2681069cb4dd316e77e4e0cb8f85716a2a1`), `1` EIP-1167 implementation (`0xec8e5342b19977b4ef8892e02d8daecfa1315831`).
+      - `AerodromeV2` (`60/60 VERIFIED`): `1` runtime hash (`0x7dd6ffe6daf4e82054c91becd71b8c9ba0a135f0f403da1ef7b0f81bb8ba4408`), `1` EIP-1167 implementation (`0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7`).
+      - `UniswapV2` (`33/33 VERIFIED`): `1` runtime hash (`0x5b83bdbcc56b2e630f2807bbadd2b0c21619108066b92a58de081261089e9ce5`).
+    - **Exact Explanation for `123` `UNEXPECTED_BYTECODE` Flags:** All `123` are `UniswapV3` checks from factory `0x33128a8fc17869897dce68ed026d694621f6fdfd`. Every one of the `126/126` `UniswapV3` checks passed `factory()`, reverse `factory.getPool()`, `token0()`, `token1()`, and `fee()` tier checks (`0` mismatches). Because `UniswapV3` embeds immutable constructor arguments directly in deployed runtime bytecode, all `42` distinct pools have `42` distinct `keccak256` hashes; `3` matched the single arbitrary dominant hash and `41 × 3 = 123` were flagged `UNEXPECTED_BYTECODE` by the unmasked cohort-hash check. A future check should mask immutable slots or verify against factory deployment-code hash instead of raw runtime hash.
+  - **2. Historical Aerodrome Fee Retrieval (`blockHash`):** **`18 / 18` `OK`** (`AerodromeCL: 9`, `AerodromeV2: 9`; `0` unavailable, **`2` live dynamic-fee changes vs registry snapshot**).
+  - **3. Independent Aerodrome Fee-to-Quote Parity (`quote_pool_local` vs `quote_leg_at_block`):** **`18 / 18` `PARITY_EXACT_MATCH`** (`0` mismatches, `0` unavailable; `AerodromeCL: 9/9`, `AerodromeV2: 9/9`):
+    - **Live Dynamic-Fee-Change Parity (`0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59`, `AerodromeCL`, `USDC/WETH`, snapshot fee `169` pips):**
+      - `75917691`: historical fee **`247` pips** (`changed=true`) → local `15938698` == RPC `15938698` (`abs_diff_wei=0`).
+      - `75918691`: historical fee **`278` pips** (`changed=true`) → local `15912372` == RPC `15912372` (`abs_diff_wei=0`).
+      - `75919691`: historical fee `169` pips (`changed=false`) → local `15917224` == RPC `15917224` (`abs_diff_wei=0`).
+    - Also verified a **2-tick crossing** (`0xaad23a67f2ac693abbe543489aeb3f24f561d517`, `AerodromeCL`, `ticks_crossed=2`, `397819 == 397819`, `abs_diff_wei=0`) and **AerodromeV2 stable** (`0x3548029694fbb241d45fb24ba0cd9c9d4e745f16`, `5` bps, `15845699 == 15845699`, `abs_diff_wei=0`).
+  - **4. Provider Agreement (Separate Measurement):** Preserved `v3` report (`reports/phase_0_8_0_2_6_2_protocol_stratified_eval_v3.json`) stands as historical evidence (`48/48` exact-wei matches across `15/15` protocol combos, `11/11` pairs, `5/5` borrow symbols). `v4_secondary_checks_count = 0`.
+  - **5. Execution Evidence (Separate Measurement):** `0` positive-gross, `0` cost-complete, `0` positive-net at `0 gwei`, `0` execution-simulated.
+  - **6. Checked Arithmetic Cleanup:** Replaced `saturating_add` in `build_representative_signed_envelope_checked` and `saturating_pow` in `default_loan_for_symbol_checked` with explicit checked arithmetic and overflow errors.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
