@@ -109,6 +109,7 @@ struct CliArgs {
     summary_out: Option<PathBuf>,
     smoke_benchmark: bool,
     benchmark_out: Option<PathBuf>,
+    audit_candidates_out: Option<PathBuf>,
 }
 
 fn parse_cli_args<I, S>(args: I) -> Result<CliArgs>
@@ -131,6 +132,7 @@ where
     let mut summary_out = None;
     let mut smoke_benchmark = false;
     let mut benchmark_out = None;
+    let mut audit_candidates_out = None;
 
     let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
     let mut i = 1;
@@ -223,6 +225,14 @@ where
                     items.get(i).context("--benchmark-out requires a path")?,
                 ));
             }
+            "--audit-candidates-out" => {
+                i += 1;
+                audit_candidates_out = Some(PathBuf::from(
+                    items
+                        .get(i)
+                        .context("--audit-candidates-out requires a path")?,
+                ));
+            }
             other => bail!("Unknown argument '{other}'"),
         }
         i += 1;
@@ -250,6 +260,7 @@ where
         summary_out,
         smoke_benchmark,
         benchmark_out,
+        audit_candidates_out,
     })
 }
 
@@ -2720,6 +2731,208 @@ where
     (succeeded, pending, breakdown)
 }
 
+const SCENARIO_GAS_UNITS: u64 = 300_000;
+const SCENARIO_PRIORITY_FEES_WEI: &[(u128, &str)] = &[
+    (0, "0_gwei_base_fee_only_floor"),
+    (1_000_000, "0.001_gwei_low"),
+    (10_000_000, "0.01_gwei_moderate"),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScenarioCostRow {
+    priority_fee_label: String,
+    priority_fee_wei_per_gas: u128,
+    scenario_gas_units: u64,
+    l2_execution_fee_eth_wei: u128,
+    l1_data_fee_eth_wei: u128,
+    l2_execution_fee_borrow_unit: u128,
+    l1_data_fee_borrow_unit: u128,
+    flash_fee_borrow_unit: u128,
+    gross_spread_borrow_unit: i128,
+    pre_tax_net_borrow_unit: i128,
+    tax_borrow_unit: u128,
+    post_tax_net_borrow_unit: i128,
+    verdict: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CandidateEconomicsAuditEntry {
+    index: usize,
+    block_number: u64,
+    block_hash: B256,
+    borrow_asset: String,
+    leg1_pool: Address,
+    leg2_pool: Address,
+    loan_amount_unit: u128,
+    local_leg1_out: u128,
+    local_leg2_out: u128,
+    obs_rpc_leg1_out: Option<u128>,
+    obs_rpc_leg2_out: Option<u128>,
+    obs_leg1_exact_match: bool,
+    obs_leg2_exact_match: bool,
+    obs_rpc_positive_gross: bool,
+    obs_gross_spread_borrow_unit: Option<i128>,
+    obs_base_fee_per_gas_wei: Option<u128>,
+    obs_balancer_fee_pct_e18: Option<String>,
+    obs_balancer_fee_source: String,
+    obs_l1_fee_eth_wei: Option<u128>,
+    obs_l1_fee_source: String,
+    obs_ref_usdc_per_eth_e6: Option<u128>,
+    obs_ref_rate_source: Option<String>,
+    obs_scenarios: Vec<ScenarioCostRow>,
+    obs_primary_verdict: String,
+    next_block_number: u64,
+    next_block_hash: Option<B256>,
+    next_parent_hash_ok: bool,
+    next_rpc_leg1_out: Option<u128>,
+    next_rpc_leg2_out: Option<u128>,
+    next_gross_spread_borrow_unit: Option<i128>,
+    spread_survived_next_block: bool,
+    next_base_fee_per_gas_wei: Option<u128>,
+    next_balancer_fee_pct_e18: Option<String>,
+    next_l1_fee_eth_wei: Option<u128>,
+    next_scenarios: Vec<ScenarioCostRow>,
+    next_primary_verdict: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CandidateEconomicsAuditReport {
+    chain_id: u64,
+    from_block: u64,
+    to_block: u64,
+    rpc_url_redacted: String,
+    cost_disclosure: String,
+    scenario_gas_units: u64,
+    total_positive_gross_candidates: usize,
+    obs_rpc_both_legs_exact_matches: usize,
+    obs_rpc_mismatches: usize,
+    obs_rpc_failures: usize,
+    obs_positive_net_at_0_gwei: usize,
+    obs_positive_net_at_0_001_gwei: usize,
+    obs_positive_net_at_0_01_gwei: usize,
+    obs_negative_net_at_0_001_gwei: usize,
+    obs_incomplete_cost_evidence: usize,
+    next_spread_survived_count: usize,
+    next_spread_closed_count: usize,
+    next_positive_net_at_0_001_gwei: usize,
+    next_negative_net_at_0_001_gwei: usize,
+    next_incomplete_cost_evidence: usize,
+    research_limitations: Vec<String>,
+    candidates: Vec<CandidateEconomicsAuditEntry>,
+}
+
+fn convert_eth_wei_to_borrow_unit(
+    eth_wei: u128,
+    borrow_asset: &str,
+    ref_usdc_per_eth_e6: Option<u128>,
+) -> Option<u128> {
+    if borrow_asset == "WETH" {
+        Some(eth_wei)
+    } else {
+        let rate = ref_usdc_per_eth_e6?;
+        // Ceiling division so gas/L1 costs are never understated in USDC (6 decimals).
+        let num = U256::from(eth_wei).checked_mul(U256::from(rate))?;
+        let denom = U256::from(1_000_000_000_000_000_000u128);
+        let q = num.checked_add(denom - U256::from(1u8))? / denom;
+        u128::try_from(q).ok()
+    }
+}
+
+fn compute_flash_fee_ceil(loan: u128, fee_pct_e18: U256) -> Option<u128> {
+    if fee_pct_e18.is_zero() {
+        return Some(0);
+    }
+    let scale = U256::from(1_000_000_000_000_000_000u128);
+    let num = U256::from(loan).checked_mul(fee_pct_e18)?;
+    let q = num.checked_add(scale - U256::from(1u8))? / scale;
+    u128::try_from(q).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_candidate_cost_scenario(
+    borrow_asset: &str,
+    loan: u128,
+    rpc_leg2_out: Option<u128>,
+    base_fee_per_gas_wei: Option<u128>,
+    balancer_fee_pct_e18: Option<U256>,
+    l1_fee_eth_wei: Option<u128>,
+    ref_usdc_per_eth_e6: Option<u128>,
+    is_next_block: bool,
+) -> (Vec<ScenarioCostRow>, String) {
+    let Some(leg2_out) = rpc_leg2_out else {
+        return (Vec::new(), "INCOMPLETE_COST_EVIDENCE".to_string());
+    };
+    let gross_signed = (leg2_out as i128) - (loan as i128);
+    if is_next_block && gross_signed <= 0 {
+        return (Vec::new(), "SPREAD_CLOSED_NEXT_BLOCK".to_string());
+    }
+    let (Some(base_fee), Some(fee_pct), Some(l1_eth)) =
+        (base_fee_per_gas_wei, balancer_fee_pct_e18, l1_fee_eth_wei)
+    else {
+        return (Vec::new(), "INCOMPLETE_COST_EVIDENCE".to_string());
+    };
+    let Some(flash_fee) = compute_flash_fee_ceil(loan, fee_pct) else {
+        return (Vec::new(), "INCOMPLETE_COST_EVIDENCE".to_string());
+    };
+    let Some(l1_borrow) = convert_eth_wei_to_borrow_unit(l1_eth, borrow_asset, ref_usdc_per_eth_e6)
+    else {
+        return (Vec::new(), "INCOMPLETE_COST_EVIDENCE".to_string());
+    };
+
+    let mut rows = Vec::with_capacity(SCENARIO_PRIORITY_FEES_WEI.len());
+    for &(prio_wei, label) in SCENARIO_PRIORITY_FEES_WEI {
+        let Some(eff_gas_price) = base_fee.checked_add(prio_wei) else {
+            return (Vec::new(), "INCOMPLETE_COST_EVIDENCE".to_string());
+        };
+        let Some(l2_eth) = eff_gas_price.checked_mul(SCENARIO_GAS_UNITS as u128) else {
+            return (Vec::new(), "INCOMPLETE_COST_EVIDENCE".to_string());
+        };
+        let Some(l2_borrow) =
+            convert_eth_wei_to_borrow_unit(l2_eth, borrow_asset, ref_usdc_per_eth_e6)
+        else {
+            return (Vec::new(), "INCOMPLETE_COST_EVIDENCE".to_string());
+        };
+        let total_cost = (flash_fee as i128)
+            .saturating_add(l2_borrow as i128)
+            .saturating_add(l1_borrow as i128);
+        let pre_tax_net = gross_signed.saturating_sub(total_cost);
+        let (tax, post_tax_net) = if pre_tax_net > 0 {
+            match shared::opportunity_verifier::compute_post_tax_net_wei(pre_tax_net as u128) {
+                Ok((t, net)) => (t, net as i128),
+                Err(_) => return (Vec::new(), "INCOMPLETE_COST_EVIDENCE".to_string()),
+            }
+        } else {
+            (0, pre_tax_net)
+        };
+        let verdict = if pre_tax_net > 0 {
+            "POSITIVE_NET_SCENARIO".to_string()
+        } else {
+            "NEGATIVE_NET_AFTER_COSTS".to_string()
+        };
+        rows.push(ScenarioCostRow {
+            priority_fee_label: label.to_string(),
+            priority_fee_wei_per_gas: prio_wei,
+            scenario_gas_units: SCENARIO_GAS_UNITS,
+            l2_execution_fee_eth_wei: l2_eth,
+            l1_data_fee_eth_wei: l1_eth,
+            l2_execution_fee_borrow_unit: l2_borrow,
+            l1_data_fee_borrow_unit: l1_borrow,
+            flash_fee_borrow_unit: flash_fee,
+            gross_spread_borrow_unit: gross_signed,
+            pre_tax_net_borrow_unit: pre_tax_net,
+            tax_borrow_unit: tax,
+            post_tax_net_borrow_unit: post_tax_net,
+            verdict,
+        });
+    }
+
+    let primary_verdict = rows
+        .get(1)
+        .map(|r| r.verdict.clone())
+        .unwrap_or_else(|| "INCOMPLETE_COST_EVIDENCE".to_string());
+    (rows, primary_verdict)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SmokeBenchmarkReport {
     chain_id: u64,
@@ -3283,6 +3496,19 @@ where
         u128,
         u128,
     )> = Vec::new();
+    #[allow(clippy::type_complexity)]
+    let mut all_positive_gross_candidates: Vec<(
+        &'static str,
+        u64,
+        B256,
+        &DiscoveredPoolEntry,
+        &DiscoveredPoolEntry,
+        Address,
+        Address,
+        u128,
+        u128,
+        u128,
+    )> = Vec::new();
     let mut reconstructed_checkpoints: HashMap<(u64, Address), ProtocolPoolState> = HashMap::new();
 
     // Batch-fetch historical per-block dynamic fees for all AerodromeCL and AerodromeV2 pools
@@ -3469,6 +3695,20 @@ where
                 };
                 if q2.amount_out > loan {
                     weth_hist.positive_gross_candidates += 1;
+                    if all_positive_gross_candidates.len() < 500 {
+                        all_positive_gross_candidates.push((
+                            "WETH",
+                            bnum,
+                            bhash,
+                            leg1_entry,
+                            leg2_entry,
+                            weth,
+                            usdc,
+                            loan,
+                            q1.amount_out,
+                            q2.amount_out,
+                        ));
+                    }
                     let key_exists = weth_hist_candidates.iter().any(|c| {
                         block_tercile(c.0, from_block, to_block)
                             == block_tercile(bnum, from_block, to_block)
@@ -3552,6 +3792,20 @@ where
                 };
                 if q2.amount_out > loan {
                     usdc_hist.positive_gross_candidates += 1;
+                    if all_positive_gross_candidates.len() < 500 {
+                        all_positive_gross_candidates.push((
+                            "USDC",
+                            bnum,
+                            bhash,
+                            leg1_entry,
+                            leg2_entry,
+                            usdc,
+                            weth,
+                            loan,
+                            q1.amount_out,
+                            q2.amount_out,
+                        ));
+                    }
                     let key_exists = usdc_hist_candidates.iter().any(|c| {
                         block_tercile(c.0, from_block, to_block)
                             == block_tercile(bnum, from_block, to_block)
@@ -3908,11 +4162,14 @@ where
     };
 
     // 5. Multi-batch JSON-RPC batch-size benchmark (20 batches each at 10, 20, 50, 100)
-    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    // Skip when running a dedicated candidate-economics audit to conserve RPC rate-limit budget.
     let mut batch_benchmarks = Vec::new();
-    for &(bs, total) in &[(10usize, 200usize), (20, 400), (50, 1000), (100, 2000)] {
-        let stats = benchmark_header_batch_size(provider, from_block, total, bs).await?;
-        batch_benchmarks.push(stats);
+    if cli.audit_candidates_out.is_none() {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        for &(bs, total) in &[(10usize, 200usize), (20, 400), (50, 1000), (100, 2000)] {
+            let stats = benchmark_header_batch_size(provider, from_block, total, bs).await?;
+            batch_benchmarks.push(stats);
+        }
     }
 
     let expected_blocks = headers.len().saturating_sub(1);
@@ -3993,6 +4250,446 @@ where
         }
     }
     std::fs::write(&out_path, &json)?;
+
+    if let Some(audit_out_path) = cli.audit_candidates_out.as_ref() {
+        let mut balancer_cache: HashMap<u64, Option<U256>> = HashMap::new();
+        let mut base_fee_cache: HashMap<u64, (Option<B256>, Option<B256>, Option<u128>)> =
+            HashMap::new();
+        let mut l1_fee_cache: HashMap<u64, Option<u128>> = HashMap::new();
+        let mut ref_rate_cache: HashMap<u64, Option<u128>> = HashMap::new();
+        let oracle_addr = Address::from_str(BASE_GAS_PRICE_ORACLE_ADDRESS)?;
+        let oracle = IGasPriceOracleCost::new(oracle_addr, provider);
+        let synthetic_452 = Bytes::from(vec![0xaa_u8; 452]);
+
+        let fetch_header_info = |bnum: u64| {
+            let p = provider;
+            let max_r = cli.max_retries;
+            async move {
+                let blk = retry_async(max_r, "audit_get_block_header", || async {
+                    p.get_block_by_number(bnum.into(), false.into())
+                        .await?
+                        .with_context(|| format!("block {bnum} missing"))
+                })
+                .await;
+                match blk {
+                    Ok(b) => (
+                        Some(b.header.hash),
+                        Some(b.header.parent_hash),
+                        b.header.base_fee_per_gas.map(|v| v as u128),
+                    ),
+                    Err(_) => (None, None, None),
+                }
+            }
+        };
+
+        let mut audit_entries = Vec::with_capacity(all_positive_gross_candidates.len());
+        let mut obs_rpc_both_legs_exact_matches = 0usize;
+        let mut obs_rpc_mismatches = 0usize;
+        let mut obs_rpc_failures = 0usize;
+        let mut obs_positive_net_at_0_gwei = 0usize;
+        let mut obs_positive_net_at_0_001_gwei = 0usize;
+        let mut obs_positive_net_at_0_01_gwei = 0usize;
+        let mut obs_negative_net_at_0_001_gwei = 0usize;
+        let mut obs_incomplete_cost_evidence = 0usize;
+        let mut next_spread_survived_count = 0usize;
+        let mut next_spread_closed_count = 0usize;
+        let mut next_positive_net_at_0_001_gwei = 0usize;
+        let mut next_negative_net_at_0_001_gwei = 0usize;
+        let mut next_incomplete_cost_evidence = 0usize;
+
+        for (
+            idx,
+            &(
+                borrow_asset,
+                bnum,
+                bhash,
+                leg1_entry,
+                leg2_entry,
+                borrow_tok,
+                inter_tok,
+                loan,
+                local_out1,
+                local_out2,
+            ),
+        ) in all_positive_gross_candidates.iter().enumerate()
+        {
+            let next_bnum = bnum + 1;
+
+            // Header info (actual baseFeePerGas & parent hash continuity)
+            if !base_fee_cache.contains_key(&bnum) {
+                let info = fetch_header_info(bnum).await;
+                base_fee_cache.insert(bnum, info);
+            }
+            if !base_fee_cache.contains_key(&next_bnum) {
+                let info = fetch_header_info(next_bnum).await;
+                base_fee_cache.insert(next_bnum, info);
+            }
+            let (_obs_h, _obs_ph, obs_base_fee) = base_fee_cache[&bnum];
+            let (next_h, next_ph, next_base_fee) = base_fee_cache[&next_bnum];
+            let next_parent_hash_ok = next_ph == Some(bhash);
+
+            // Historical Balancer flash-loan fee percentage
+            if !balancer_cache.contains_key(&bnum) {
+                let ev = resolve_balancer_financing(provider, bnum, bhash, cli.max_retries).await;
+                let pct = match ev.fee_evidence {
+                    FinancingFeeEvidence::VerifiedOnChain { fee_bps, .. } => {
+                        Some(U256::from(fee_bps) * U256::from(100_000_000_000_000u128))
+                    }
+                    FinancingFeeEvidence::AssumedScenario { .. }
+                    | FinancingFeeEvidence::Unknown { .. } => None,
+                };
+                balancer_cache.insert(bnum, pct);
+            }
+            if !balancer_cache.contains_key(&next_bnum) {
+                if let Some(nh) = next_h {
+                    let ev =
+                        resolve_balancer_financing(provider, next_bnum, nh, cli.max_retries).await;
+                    let pct = match ev.fee_evidence {
+                        FinancingFeeEvidence::VerifiedOnChain { fee_bps, .. } => {
+                            Some(U256::from(fee_bps) * U256::from(100_000_000_000_000u128))
+                        }
+                        FinancingFeeEvidence::AssumedScenario { .. }
+                        | FinancingFeeEvidence::Unknown { .. } => None,
+                    };
+                    balancer_cache.insert(next_bnum, pct);
+                } else {
+                    balancer_cache.insert(next_bnum, None);
+                }
+            }
+            let obs_bal_pct = balancer_cache[&bnum];
+            let next_bal_pct = balancer_cache[&next_bnum];
+
+            // Historical Base L1 data fee estimate (452-byte synthetic calldata)
+            if !l1_fee_cache.contains_key(&bnum) {
+                let l1 = retry_async(cli.max_retries, "audit_get_l1_fee_obs", || async {
+                    Ok(oracle
+                        .getL1Fee(synthetic_452.clone())
+                        .block(BlockId::Hash(bhash.into()))
+                        .call()
+                        .await?
+                        ._0)
+                })
+                .await
+                .ok()
+                .and_then(|v| u128::try_from(v).ok());
+                l1_fee_cache.insert(bnum, l1);
+            }
+            if !l1_fee_cache.contains_key(&next_bnum) {
+                let l1 = if let Some(nh) = next_h {
+                    retry_async(cli.max_retries, "audit_get_l1_fee_next", || async {
+                        Ok(oracle
+                            .getL1Fee(synthetic_452.clone())
+                            .block(BlockId::Hash(nh.into()))
+                            .call()
+                            .await?
+                            ._0)
+                    })
+                    .await
+                    .ok()
+                    .and_then(|v| u128::try_from(v).ok())
+                } else {
+                    None
+                };
+                l1_fee_cache.insert(next_bnum, l1);
+            }
+            let obs_l1_fee = l1_fee_cache[&bnum];
+            let next_l1_fee = l1_fee_cache[&next_bnum];
+
+            // Observation-block exact RPC quotes (both legs)
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let obs_q1 = retry_async(cli.max_retries, "audit_obs_leg1", || async {
+                quote_leg_at_block(
+                    provider,
+                    &leg1_entry.leg,
+                    borrow_tok,
+                    inter_tok,
+                    loan,
+                    BlockId::Hash(bhash.into()),
+                )
+                .await
+            })
+            .await;
+
+            let obs_q2 = match &obs_q1 {
+                Ok(out1) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    Some(
+                        retry_async(cli.max_retries, "audit_obs_leg2", || async {
+                            quote_leg_at_block(
+                                provider,
+                                &leg2_entry.leg,
+                                inter_tok,
+                                borrow_tok,
+                                *out1,
+                                BlockId::Hash(bhash.into()),
+                            )
+                            .await
+                        })
+                        .await,
+                    )
+                }
+                Err(_) => None,
+            };
+
+            let (obs_rpc_leg1_out, obs_rpc_leg2_out) = match (&obs_q1, &obs_q2) {
+                (Ok(o1), Some(Ok(o2))) => (Some(*o1), Some(*o2)),
+                (Ok(o1), _) => (Some(*o1), None),
+                _ => (None, None),
+            };
+            let obs_leg1_exact_match = obs_rpc_leg1_out == Some(local_out1);
+            let obs_leg2_exact_match = obs_rpc_leg2_out == Some(local_out2);
+            let obs_rpc_positive_gross = obs_rpc_leg2_out.map(|o2| o2 > loan).unwrap_or(false);
+            let obs_gross_spread_borrow_unit =
+                obs_rpc_leg2_out.map(|o2| (o2 as i128) - (loan as i128));
+            if obs_rpc_leg1_out.is_none() || obs_rpc_leg2_out.is_none() {
+                obs_rpc_failures += 1;
+            } else if obs_leg1_exact_match && obs_leg2_exact_match {
+                obs_rpc_both_legs_exact_matches += 1;
+            } else {
+                obs_rpc_mismatches += 1;
+            }
+
+            // Reference USDC/ETH rate at exact block b for USDC-borrow cost conversion
+            let obs_ref_usdc_per_eth_e6 = if borrow_asset == "USDC" {
+                if let Some(&cached) = ref_rate_cache.get(&bnum) {
+                    cached
+                } else {
+                    let mut rates = Vec::new();
+                    let sample_weth = 50_000_000_000_000_000u128; // 0.05 WETH
+                    for entry in &entries {
+                        if matches!(
+                            entry.pool_id.protocol,
+                            PoolProtocol::UniswapV3
+                                | PoolProtocol::AerodromeV2
+                                | PoolProtocol::UniswapV2
+                        ) {
+                            if let Ok(usdc_out) =
+                                retry_async(cli.max_retries, "audit_ref_rate_quote", || async {
+                                    quote_leg_at_block(
+                                        provider,
+                                        &entry.leg,
+                                        weth,
+                                        usdc,
+                                        sample_weth,
+                                        BlockId::Hash(bhash.into()),
+                                    )
+                                    .await
+                                })
+                                .await
+                            {
+                                rates.push(usdc_out.saturating_mul(20)); // scale 0.05 -> 1.0 WETH
+                            }
+                            if rates.len() >= 3 {
+                                break;
+                            }
+                        }
+                    }
+                    rates.sort_unstable();
+                    let med = if rates.is_empty() {
+                        None
+                    } else {
+                        Some(rates[rates.len() / 2])
+                    };
+                    ref_rate_cache.insert(bnum, med);
+                    med
+                }
+            } else {
+                None
+            };
+
+            let (obs_scenarios, obs_primary_verdict) = evaluate_candidate_cost_scenario(
+                borrow_asset,
+                loan,
+                obs_rpc_leg2_out,
+                obs_base_fee,
+                obs_bal_pct,
+                obs_l1_fee,
+                obs_ref_usdc_per_eth_e6,
+                false,
+            );
+            if obs_scenarios.is_empty() {
+                obs_incomplete_cost_evidence += 1;
+            } else {
+                if obs_scenarios[0].pre_tax_net_borrow_unit > 0 {
+                    obs_positive_net_at_0_gwei += 1;
+                }
+                if obs_scenarios[1].pre_tax_net_borrow_unit > 0 {
+                    obs_positive_net_at_0_001_gwei += 1;
+                } else {
+                    obs_negative_net_at_0_001_gwei += 1;
+                }
+                if obs_scenarios[2].pre_tax_net_borrow_unit > 0 {
+                    obs_positive_net_at_0_01_gwei += 1;
+                }
+            }
+
+            // Next-block exact RPC quotes (both legs), gated on parent_hash continuity
+            let (next_rpc_leg1_out, next_rpc_leg2_out) = if next_parent_hash_ok {
+                if let Some(nh) = next_h {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let nq1 = retry_async(cli.max_retries, "audit_next_leg1", || async {
+                        quote_leg_at_block(
+                            provider,
+                            &leg1_entry.leg,
+                            borrow_tok,
+                            inter_tok,
+                            loan,
+                            BlockId::Hash(nh.into()),
+                        )
+                        .await
+                    })
+                    .await;
+                    match nq1 {
+                        Ok(o1) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                            let nq2 = retry_async(cli.max_retries, "audit_next_leg2", || async {
+                                quote_leg_at_block(
+                                    provider,
+                                    &leg2_entry.leg,
+                                    inter_tok,
+                                    borrow_tok,
+                                    o1,
+                                    BlockId::Hash(nh.into()),
+                                )
+                                .await
+                            })
+                            .await;
+                            (Some(o1), nq2.ok())
+                        }
+                        Err(_) => (None, None),
+                    }
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+            let next_gross_spread_borrow_unit =
+                next_rpc_leg2_out.map(|o2| (o2 as i128) - (loan as i128));
+            let spread_survived_next_block = next_rpc_leg2_out.map(|o2| o2 > loan).unwrap_or(false);
+            if next_rpc_leg2_out.is_some() {
+                if spread_survived_next_block {
+                    next_spread_survived_count += 1;
+                } else {
+                    next_spread_closed_count += 1;
+                }
+            }
+            let (next_scenarios, next_primary_verdict) = evaluate_candidate_cost_scenario(
+                borrow_asset,
+                loan,
+                next_rpc_leg2_out,
+                next_base_fee,
+                next_bal_pct,
+                next_l1_fee,
+                obs_ref_usdc_per_eth_e6,
+                true,
+            );
+            match next_primary_verdict.as_str() {
+                "POSITIVE_NET_SCENARIO" => next_positive_net_at_0_001_gwei += 1,
+                "NEGATIVE_NET_AFTER_COSTS" => next_negative_net_at_0_001_gwei += 1,
+                "INCOMPLETE_COST_EVIDENCE" => next_incomplete_cost_evidence += 1,
+                _ => {}
+            }
+
+            audit_entries.push(CandidateEconomicsAuditEntry {
+                index: idx,
+                block_number: bnum,
+                block_hash: bhash,
+                borrow_asset: borrow_asset.to_string(),
+                leg1_pool: leg1_entry.pool_id.address,
+                leg2_pool: leg2_entry.pool_id.address,
+                loan_amount_unit: loan,
+                local_leg1_out: local_out1,
+                local_leg2_out: local_out2,
+                obs_rpc_leg1_out,
+                obs_rpc_leg2_out,
+                obs_leg1_exact_match,
+                obs_leg2_exact_match,
+                obs_rpc_positive_gross,
+                obs_gross_spread_borrow_unit,
+                obs_base_fee_per_gas_wei: obs_base_fee,
+                obs_balancer_fee_pct_e18: obs_bal_pct.map(|v| v.to_string()),
+                obs_balancer_fee_source: if obs_bal_pct.is_some() {
+                    "HISTORICAL_ONCHAIN_CALL".to_string()
+                } else {
+                    "UNKNOWN".to_string()
+                },
+                obs_l1_fee_eth_wei: obs_l1_fee,
+                obs_l1_fee_source: if obs_l1_fee.is_some() {
+                    "ESTIMATED_ORACLE_SYNTHETIC_452B_CALLDATA".to_string()
+                } else {
+                    "UNKNOWN".to_string()
+                },
+                obs_ref_usdc_per_eth_e6,
+                obs_ref_rate_source: obs_ref_usdc_per_eth_e6
+                    .map(|_| "EXACT_BLOCK_POOL_QUOTES_MEDIAN".to_string()),
+                obs_scenarios,
+                obs_primary_verdict,
+                next_block_number: next_bnum,
+                next_block_hash: next_h,
+                next_parent_hash_ok,
+                next_rpc_leg1_out,
+                next_rpc_leg2_out,
+                next_gross_spread_borrow_unit,
+                spread_survived_next_block,
+                next_base_fee_per_gas_wei: next_base_fee,
+                next_balancer_fee_pct_e18: next_bal_pct.map(|v| v.to_string()),
+                next_l1_fee_eth_wei: next_l1_fee,
+                next_scenarios,
+                next_primary_verdict,
+            });
+        }
+
+        let audit_report = CandidateEconomicsAuditReport {
+            chain_id: BASE_CHAIN_ID,
+            from_block,
+            to_block,
+            rpc_url_redacted: redact_url_credentials(&cli.rpc_url),
+            cost_disclosure: "SCENARIO_ESTIMATE: historical Balancer fee and block baseFeePerGas are read at exact blocks; Base L1 data fee is estimated via GasPriceOracle.getL1Fee on synthetic 452-byte calldata; L2 execution fee uses assumed 300,000 gas at 0, 0.001, and 0.01 gwei priority-fee scenarios; conservative 31.2% tax applied when pre-tax net > 0. No actual transaction was submitted.".to_string(),
+            scenario_gas_units: SCENARIO_GAS_UNITS,
+            total_positive_gross_candidates: audit_entries.len(),
+            obs_rpc_both_legs_exact_matches,
+            obs_rpc_mismatches,
+            obs_rpc_failures,
+            obs_positive_net_at_0_gwei,
+            obs_positive_net_at_0_001_gwei,
+            obs_positive_net_at_0_01_gwei,
+            obs_negative_net_at_0_001_gwei,
+            obs_incomplete_cost_evidence,
+            next_spread_survived_count,
+            next_spread_closed_count,
+            next_positive_net_at_0_001_gwei,
+            next_negative_net_at_0_001_gwei,
+            next_incomplete_cost_evidence,
+            research_limitations: vec![
+                "Limited pool universe: 12 validated pools and 132 directional routes; not the entire Base market.".to_string(),
+                "Limited state checkpoints: 16 state checks across four checkpoints and four representative protocol families.".to_string(),
+                "Limited predetermined parity: 24 checks across selected blocks, pools, directions, and input sizes.".to_string(),
+                format!(
+                    "Candidate parity coverage: {obs_rpc_both_legs_exact_matches}/{} positive-gross candidates matched RPC on both legs at observation block.",
+                    audit_entries.len()
+                ),
+                "No realized execution evidence: scenario costs and next-block quotes do not establish transaction inclusion, ordering victory, or realized net profit.".to_string(),
+            ],
+            candidates: audit_entries,
+        };
+        let audit_json = serde_json::to_string_pretty(&audit_report)?;
+        if let Some(parent) = audit_out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(audit_out_path, &audit_json)?;
+        info!(
+            "Candidate economics audit written to {}: {} candidates, {}/{} exact obs matches, next-block survived={}, closed={}",
+            audit_out_path.display(),
+            audit_report.total_positive_gross_candidates,
+            audit_report.obs_rpc_both_legs_exact_matches,
+            audit_report.total_positive_gross_candidates,
+            audit_report.next_spread_survived_count,
+            audit_report.next_spread_closed_count
+        );
+    }
     println!("{json}");
     Ok(())
 }
@@ -5009,5 +5706,69 @@ mod tests {
         );
         assert_eq!(below.status, "EXACT_MATCH_NOT_POSITIVE_GROSS");
         assert!(!below.rpc_positive_gross);
+    }
+
+    #[test]
+    fn test_candidate_economics_accounting_weth_usdc_and_fail_closed() {
+        // WETH profitable after costs (gross = 10_000_000_000_000 wei, flash = 0, L2 = 300k * 2e6 = 6e11, L1 = 1e11)
+        let (rows, verdict) = evaluate_candidate_cost_scenario(
+            "WETH",
+            10_000_000_000_000_000,
+            Some(10_010_000_000_000_000),
+            Some(1_000_000),
+            Some(U256::ZERO),
+            Some(100_000_000_000),
+            None,
+            false,
+        );
+        assert_eq!(verdict, "POSITIVE_NET_SCENARIO");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].l2_execution_fee_eth_wei, 600_000_000_000);
+        assert_eq!(rows[1].pre_tax_net_borrow_unit, 9_300_000_000_000);
+        assert!(rows[1].tax_borrow_unit > 0);
+        assert!(rows[1].post_tax_net_borrow_unit < rows[1].pre_tax_net_borrow_unit);
+
+        // WETH negative net when L1 fee exceeds gross spread
+        let (neg_rows, neg_verdict) = evaluate_candidate_cost_scenario(
+            "WETH",
+            10_000_000_000_000_000,
+            Some(10_000_000_001_000_000),
+            Some(1_000_000),
+            Some(U256::ZERO),
+            Some(500_000_000_000),
+            None,
+            false,
+        );
+        assert_eq!(neg_verdict, "NEGATIVE_NET_AFTER_COSTS");
+        assert!(neg_rows[1].pre_tax_net_borrow_unit < 0);
+        assert_eq!(neg_rows[1].tax_borrow_unit, 0);
+
+        // USDC borrow without reference rate fails closed
+        let (missing_rows, missing_verdict) = evaluate_candidate_cost_scenario(
+            "USDC",
+            100_000_000,
+            Some(100_010_000),
+            Some(1_000_000),
+            Some(U256::ZERO),
+            Some(100_000_000_000),
+            None,
+            false,
+        );
+        assert!(missing_rows.is_empty());
+        assert_eq!(missing_verdict, "INCOMPLETE_COST_EVIDENCE");
+
+        // Next block spread closed
+        let (closed_rows, closed_verdict) = evaluate_candidate_cost_scenario(
+            "WETH",
+            10_000_000_000_000_000,
+            Some(9_999_000_000_000_000),
+            Some(1_000_000),
+            Some(U256::ZERO),
+            Some(100_000_000_000),
+            None,
+            true,
+        );
+        assert!(closed_rows.is_empty());
+        assert_eq!(closed_verdict, "SPREAD_CLOSED_NEXT_BLOCK");
     }
 }
