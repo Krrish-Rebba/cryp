@@ -1496,3 +1496,29 @@
     - `batch_size=100` (`20` batches): `p95=668`, `p99=679 ms`, `27 rps`.
   - **Repeated-State CPU Microbenchmark (not historical replay):** `52,800` evaluations in `2,339 ms` (`22,573 evals/sec`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection awaits reviewer authorization.
+
+---
+
+### Step 118 — Phase 0.8.0.2.2.5.1: Strengthened Validation Status Gate, Production-Wired Adaptive Retry Helper, and Stage B Execution Gate
+- **Code Commit:** `1b14779`
+- **CI Run:** `52085267773` (`Rust Test Suite`: passed in 1m38s, `Foundry Test Suite`: passed in 24s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --workspace --locked --offline`: `176` passed, `0` failed, `0` ignored.
+  - `cargo build --release --locked --offline --bin phase_0_8_research`: passed with **zero dead-code warnings** and zero compiler warnings on the crate.
+- **Implemented Corrections (`bot/src/bin/phase_0_8_research.rs`):**
+  - Added `EXPECTED_STAGE_A_STATE_CHECKS = 16`, `EXPECTED_PREDETERMINED_PARITY_CHECKS = 24`, and `HistoricalEvaluationGateInput`.
+  - Updated `compute_historical_evaluation_status()` to fail closed in order:
+    1. `!header_continuity_ok || !state_reconstruction_ok || blocks_reconstructed != expected_blocks` → `BLOCKED_INCOMPLETE_RECONSTRUCTION`.
+    2. `!fee_complete` → `BLOCKED_INCOMPLETE_FEE_COVERAGE`.
+    3. `state_mismatches > 0 || parity_mismatches > 0 || parity_rpc_failures > 0 || parity_skipped_dependency > 0` → `FAILED_PARITY_OR_STATE_MISMATCH`.
+    4. `predetermined_parity_checked == 0` → `NOT_VALIDATED_EMPTY_PARITY_SAMPLE`.
+    5. `state_checks_total != 16 || predetermined_parity_checked != 24` → `NOT_VALIDATED_INCOMPLETE_VALIDATION_SAMPLE`.
+    6. Otherwise → `VALIDATED_COMPLETE`.
+  - Refactored `run_adaptive_fee_retry_rounds()` to `async` taking owned `Vec<T>` chunks, wired the **production** dynamic-fee retry loop directly through it (removing dead code), and added incomplete batch response cardinality handling (missing items counted under `individual_rpc_errors` and re-queued for retry).
+  - Enforced a hard execution gate: when `!stage_a_dynamic_fee_complete`, Stage B historical evaluation is skipped for both borrow directions.
+  - Expanded unit tests:
+    - `test_enforced_coverage_gate_and_status_classification`: verifies sub-99% fee coverage, `header_continuity_ok == false`, `state_reconstruction_ok == false`, `499 / 500` reconstructed blocks, `0 / 24` parity checks, `1 / 24` parity checks, `15 / 16` state checks, state/parity mismatches, RPC failures, and skipped dependencies all cannot produce `VALIDATED_COMPLETE`.
+    - `test_adaptive_fee_retry_recovers_batch_partial_malformed_timeout_and_short_response`: `#[tokio::test]` exercising the production `run_adaptive_fee_retry_rounds()` across batch error, malformed hex, RPC error, incomplete response cardinality (`1` of `2` returned), timeout, and full recovery.
+- **Preserved Benchmark Evidence:** `reports/phase_0_8_0_2_2_smoke_benchmark.json` from `40745d3` (`75844417..=75844917`, `VALIDATED_COMPLETE`, `501` headers, `500` reconstructed blocks, `3,500 / 3,500` fees, `16 / 16` state checks, `24 / 24` predetermined parity checks) is preserved in git history without overwriting. Note: the reviewer requested rerunning the benchmark once convenient to confirm the stricter gate passes live as well.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection awaits reviewer authorization.
