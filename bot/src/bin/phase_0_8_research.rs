@@ -2638,6 +2638,18 @@ where
             match exec_batch(batch_size, chunk.to_vec()).await {
                 FeeBatchFetchOutcome::Responses(items) => {
                     let received = items.len();
+                    if received > chunk.len() {
+                        // Fail closed on overlong response cardinality: reject the whole batch.
+                        breakdown.batch_level_failures += 1;
+                        next_pending.extend_from_slice(chunk);
+                        if batch_error_backoff_ms > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                batch_error_backoff_ms,
+                            ))
+                            .await;
+                        }
+                        continue;
+                    }
                     for (job, item) in chunk.iter().zip(items) {
                         match item {
                             FeeItemFetchOutcome::Ok(hex_str) => {
@@ -4925,6 +4937,39 @@ mod tests {
         // 1 explicit RpcError (job 2) + 1 missing item from short response (job 4)
         assert_eq!(breakdown.individual_rpc_errors, 2);
         assert_eq!(breakdown.timeouts, 1);
+    }
+
+    #[tokio::test]
+    async fn test_adaptive_fee_retry_rejects_overlong_batch_response_and_recovers() {
+        let jobs = vec![10u32, 20];
+        let mut call_num = 0usize;
+        let (ok, pending, breakdown) =
+            run_adaptive_fee_retry_rounds(jobs, &[2, 1], 0, 0, &[0, 0], |bs, _chunk| {
+                call_num += 1;
+                async move {
+                    if bs == 2 {
+                        // Overlong response: 3 entries returned for a 2-item request.
+                        FeeBatchFetchOutcome::Responses(vec![
+                            FeeItemFetchOutcome::Ok("0x73".to_string()),
+                            FeeItemFetchOutcome::Ok("0x73".to_string()),
+                            FeeItemFetchOutcome::Ok("0x92".to_string()),
+                        ])
+                    } else {
+                        FeeBatchFetchOutcome::Responses(vec![FeeItemFetchOutcome::Ok(
+                            "0x92".to_string(),
+                        )])
+                    }
+                }
+            })
+            .await;
+
+        assert_eq!(call_num, 3);
+        assert!(pending.is_empty());
+        assert_eq!(ok, vec![(10, 0x92), (20, 0x92)]);
+        assert_eq!(breakdown.batch_level_failures, 1);
+        assert_eq!(breakdown.individual_rpc_errors, 0);
+        assert_eq!(breakdown.malformed_return_data, 0);
+        assert_eq!(breakdown.timeouts, 0);
     }
 
     #[test]
