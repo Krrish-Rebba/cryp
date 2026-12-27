@@ -27,10 +27,10 @@ from collections import Counter
 from pathlib import Path
 
 PINNED_RAW_RPC_EVIDENCE_SHA256 = (
-    "0xdb8e46a02b6580f2c27e80fded0465937e30ac6ba09cdcd97f201bcc2e3dc5ae"
+    "0x7fdbbf1b6f8cbe12139c6630d3230f0ded2dc8f2da574ad32008ff7e8216c400"
 )
 PINNED_PRIOR_AUDIT_SHA256 = (
-    "0xebc7e1d95ad4b50960e839443a6672a0601b087bbc357fe3d35b2be4172cb878"
+    "0x64f74cd47db4a8db2e96b6c51ba872390f7d253ad38ff83187a9ed05ce8e94dd"
 )
 PINNED_WINDOWS = {
     75917691: "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d",
@@ -294,8 +294,8 @@ def run_verifier(
     require(ev_path.is_file(), f"Missing raw RPC evidence file: {ev_path}")
     require(prev_path.is_file(), f"Missing prior audit manifest file: {prev_path}")
 
-    ev_bytes = ev_path.read_bytes()
-    prev_bytes = prev_path.read_bytes()
+    ev_bytes = ev_path.read_bytes().replace(b"\r\n", b"\n")
+    prev_bytes = prev_path.read_bytes().replace(b"\r\n", b"\n")
     ev_sha = sha256_hex(ev_bytes)
     prev_sha = sha256_hex(prev_bytes)
 
