@@ -1461,3 +1461,38 @@
     - `batch_size=50` (`20` batches): `p95=436`, `p99=450 ms`, `26 rps`.
     - `batch_size=100` (`20` batches): `p95=536`, `p99=602 ms`, `28 rps`.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection awaits reviewer authorization.
+
+---
+
+### Step 117 — Phase 0.8.0.2.2.5: Enforced 99% Coverage Gate, Adaptive Retry Tests, Loan-Boundary Tests, and Predetermined Historical Parity Validation
+- **Code Commit:** `40745d3`
+- **CI Run:** `52081400622` (`Rust Test Suite`: passed in 1m36s, `Foundry Test Suite`: passed in 22s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --workspace --locked --offline`: `176` passed, `0` failed, `0` ignored.
+  - `cargo build --release --locked --offline --bin phase_0_8_research`: passed (3 harmless `dead_code` warnings on test-only adaptive-retry helper items).
+- **Implemented Improvements (`bot/src/bin/phase_0_8_research.rs`):**
+  - Added `compute_historical_evaluation_status` enforcing `BLOCKED_INCOMPLETE_FEE_COVERAGE` when `< 99%`, `FAILED_PARITY_OR_STATE_MISMATCH` on any state/parity mismatch, `NOT_VALIDATED_EMPTY_PARITY_SAMPLE` when parity sample is empty, and `VALIDATED_COMPLETE` otherwise.
+  - Added `historical_evaluation_status` to `SmokeBenchmarkReport`.
+  - Added `FeeItemFetchOutcome`, `FeeBatchFetchOutcome`, and `run_adaptive_fee_retry_rounds` with unit test coverage for batch failure, partial batch failure / individual RPC error, malformed response, timeout, and recovery.
+  - Expanded Stage A state validation to 4 checkpoints (`75844517`, `75844667`, `75844817`, `75844917`) across all 4 protocol families (`16` exact-block checks).
+  - Added 24 predetermined historical quote-parity checks (`3` terciles × `4` protocol families × `2` directions, using historical per-block fees, independent of candidate profitability), populating `stage_b_parity_coverage`.
+  - Added unit tests: `test_enforced_coverage_gate_and_status_classification`, `test_adaptive_fee_retry_recovers_batch_partial_malformed_and_timeout_failures`, and `test_candidate_parity_both_sides_of_loan_boundary`.
+- **500-Block Base Mainnet Smoke Benchmark (`reports/phase_0_8_0_2_2_smoke_benchmark.json`, `75844417..=75844917`, `https://base-mainnet.public.blastapi.io`):**
+  - **`historical_evaluation_status`:** `VALIDATED_COMPLETE`.
+  - **Baseline Parity (block `75844417`, 24 legs):** `24 / 24` exact-wei matches (`parity_max_diff_bps_x100: 0`).
+  - **Stage A:** `500` blocks reconstructed (`93` decoded events from `126` logs, `100` `eth_getLogs` calls, `501` verified headers, `stage_a_continuity_ok: true`, `stage_a_state_reconstruction_ok: true`), `16 / 16` state validation matches (`0` mismatches).
+  - **Dynamic Fee Reconstruction:** `3,500 / 3,500` succeeded (`stage_a_dynamic_fee_coverage_bps: 10000`, `stage_a_dynamic_fee_complete: true`, `stage_a_dynamic_fee_unavailable: 0`, `stage_a_dynamic_fee_changes_detected: 487`); `1,428` individual RPC errors (`0` batch-level failures, `0` malformed return data, `0` timeouts) were automatically retried and recovered.
+  - **Stage B Distinct-Block Historical Evaluation:** `264,000 / 264,000` `WETH` + `264,000 / 264,000` `USDC` = `528,000 / 528,000` (`100.00%`) completed with `0` skips and `0` positive-gross candidates in this 500-block window.
+  - **Predetermined Historical Parity (independent of profitability):** `24 / 24` exact-wei matches (`0` mismatches, `0` RPC failures, `0` skipped dependencies).
+    - `by_protocol`: `AerodromeCL: 6/6`, `AerodromeV2: 6/6`, `UniswapV2: 6/6`, `UniswapV3: 6/6`.
+    - `by_pool`: `0x88a43b...: 6/6`, `0xb4cb80...: 6/6`, `0xcdac0d...: 6/6`, `0xdbc699...: 6/6`.
+    - `by_borrow_direction`: `USDC->WETH: 12/12`, `WETH->USDC: 12/12`.
+    - `by_block_tercile`: `early: 8/8`, `middle: 8/8`, `late: 8/8`.
+  - **20-Batch JSON-RPC Benchmarks (`3,600` total requests, `0` partial failures, `0` rate-limit errors):**
+    - `batch_size=10` (`20` batches): `p95=435`, `p99=519 ms`, `14 rps`.
+    - `batch_size=20` (`20` batches): `p95=417`, `p99=484 ms`, `19 rps`.
+    - `batch_size=50` (`20` batches): `p95=580`, `p99=666 ms`, `25 rps`.
+    - `batch_size=100` (`20` batches): `p95=668`, `p99=679 ms`, `27 rps`.
+  - **Repeated-State CPU Microbenchmark (not historical replay):** `52,800` evaluations in `2,339 ms` (`22,573 evals/sec`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection awaits reviewer authorization.
