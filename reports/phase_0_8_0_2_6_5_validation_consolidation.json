@@ -1,0 +1,216 @@
+{
+  "chain_id": 8453,
+  "phase": "0.8.0.2.6.5",
+  "title": "Proxy Implementation Authenticity & Validation Consolidation",
+  "source_artifacts_preserved_unmodified": {
+    "v3": {
+      "path": "reports/phase_0_8_0_2_6_2_protocol_stratified_eval_v3.json",
+      "code_commit": "c0da239",
+      "report_commit": "866072c",
+      "ci_run": 52116241845
+    },
+    "v4": {
+      "path": "reports/phase_0_8_0_2_6_3_pool_identity_and_fee_parity.json",
+      "code_commit": "da150ad",
+      "report_commit": "faa00a0",
+      "ci_run": 52118900332
+    },
+    "v5": {
+      "path": "reports/phase_0_8_0_2_6_4_univ3_runtime_identity.json",
+      "code_commit": "183bd6d",
+      "report_commit": "3e47d90",
+      "ci_run": 52121785513
+    }
+  },
+  "historical_windows": [
+    {
+      "window_label": "early_window_minus_2000",
+      "block_number": 75917691,
+      "block_hash": "0x5bfb20275dd3b4d7be4db9c58aeb17504cc4989a2583c3c79bd55e694ad4382d"
+    },
+    {
+      "window_label": "middle_window_minus_1000",
+      "block_number": 75918691,
+      "block_hash": "0x39c1c77afe9febc40d10264027b4d0a6c0b15b384bc605767ce1c5a0cda0093c"
+    },
+    {
+      "window_label": "late_window_snapshot",
+      "block_number": 75919691,
+      "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3"
+    }
+  ],
+  "implementation_authenticity": {
+    "overall_source_build_authenticity_status": "IDENTITY_INCOMPLETE",
+    "reason": "No locally reproduced Aerodrome source-build bytecode artifact (matching exact compiler version, optimizer runs, and metadata hash) was available to independently authenticate the two implementation runtime hashes. Nonempty bytecode and factory-declared equality do not constitute reproducible source-build authentication.",
+    "aerodrome_implementations": [
+      {
+        "protocol": "AerodromeV2",
+        "factory": "0x420dd381b31aef6683db6b902084cb0ffece40da",
+        "factory_selector_queried": "implementation() [0x5c60da1b]",
+        "factory_declared_impl_by_window": {
+          "75917691": "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+          "75918691": "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+          "75919691": "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7"
+        },
+        "proxy_extracted_impl_matches_factory": true,
+        "impl_changed_across_windows": false,
+        "code_changed_across_windows": false,
+        "runtime_code_len_bytes": 21057,
+        "runtime_code_hash_keccak256": "0xd22754a0a3b39db7298dbbc2be1e34b34320988ea67065c85fa28ae66c02d31e",
+        "factory_consistency_status": "VERIFIED_ACROSS_ALL_3_WINDOWS",
+        "source_build_authenticity_status": "IDENTITY_INCOMPLETE"
+      },
+      {
+        "protocol": "AerodromeCL",
+        "factory": "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a",
+        "factory_selector_queried": "poolImplementation() [0xcefa7799]",
+        "factory_declared_impl_by_window": {
+          "75917691": "0xec8e5342b19977b4ef8892e02d8daecfa1315831",
+          "75918691": "0xec8e5342b19977b4ef8892e02d8daecfa1315831",
+          "75919691": "0xec8e5342b19977b4ef8892e02d8daecfa1315831"
+        },
+        "proxy_extracted_impl_matches_factory": true,
+        "impl_changed_across_windows": false,
+        "code_changed_across_windows": false,
+        "runtime_code_len_bytes": 24279,
+        "runtime_code_hash_keccak256": "0x772fb5c610b40a122036f544e5b9b5bce6becb19db9524331289d1aaed2d5888",
+        "factory_consistency_status": "VERIFIED_ACROSS_ALL_3_WINDOWS",
+        "source_build_authenticity_status": "IDENTITY_INCOMPLETE"
+      }
+    ]
+  },
+  "consolidated_validation_layers": {
+    "pool_identity_v5": {
+      "status": "VERIFIED_WITH_PROXY_AUTH_QUALIFICATION",
+      "univ3_canonical_template_len_bytes": 22142,
+      "univ3_canonical_masked_template_hash": "0x625b6d8f5997d0c283ff977419660c618cb36c48553129d0ecbb8c7bcde0c9ca",
+      "univ3_immutable_slot_count": 27,
+      "outcome_counters": {
+        "total_checks": 276,
+        "verified": 276,
+        "not_yet_deployed": 0,
+        "invalid_bytecode": 0,
+        "unexpected_bytecode": 0,
+        "factory_mismatch": 0,
+        "token_mismatch": 0,
+        "config_mismatch": 0,
+        "implementation_mismatch": 0,
+        "rpc_lookup_failed": 0,
+        "identity_incomplete": 0
+      },
+      "outcomes_by_protocol": {
+        "AerodromeCL": {
+          "total_checks": 57,
+          "verified": 57,
+          "not_yet_deployed": 0,
+          "invalid_bytecode": 0,
+          "unexpected_bytecode": 0,
+          "factory_mismatch": 0,
+          "token_mismatch": 0,
+          "config_mismatch": 0,
+          "implementation_mismatch": 0,
+          "rpc_lookup_failed": 0,
+          "identity_incomplete": 0
+        },
+        "AerodromeV2": {
+          "total_checks": 60,
+          "verified": 60,
+          "not_yet_deployed": 0,
+          "invalid_bytecode": 0,
+          "unexpected_bytecode": 0,
+          "factory_mismatch": 0,
+          "token_mismatch": 0,
+          "config_mismatch": 0,
+          "implementation_mismatch": 0,
+          "rpc_lookup_failed": 0,
+          "identity_incomplete": 0
+        },
+        "UniswapV2": {
+          "total_checks": 33,
+          "verified": 33,
+          "not_yet_deployed": 0,
+          "invalid_bytecode": 0,
+          "unexpected_bytecode": 0,
+          "factory_mismatch": 0,
+          "token_mismatch": 0,
+          "config_mismatch": 0,
+          "implementation_mismatch": 0,
+          "rpc_lookup_failed": 0,
+          "identity_incomplete": 0
+        },
+        "UniswapV3": {
+          "total_checks": 126,
+          "verified": 126,
+          "not_yet_deployed": 0,
+          "invalid_bytecode": 0,
+          "unexpected_bytecode": 0,
+          "factory_mismatch": 0,
+          "token_mismatch": 0,
+          "config_mismatch": 0,
+          "implementation_mismatch": 0,
+          "rpc_lookup_failed": 0,
+          "identity_incomplete": 0
+        }
+      },
+      "note": "UniswapV3 (126/126) validated against canonical 22,142-byte masked template + 27 PUSH32 immutables. Aerodrome proxy checks confirm EIP-1167 structure, factory-declared impl match, and nonempty runtime across 3 windows; source-build authentication remains IDENTITY_INCOMPLETE."
+    },
+    "aerodrome_fee_to_quote_parity_v4": {
+      "status": "PASSED_BOUNDED_SAMPLE",
+      "historical_fee_retrieval": {
+        "lookups_total": 18,
+        "lookups_ok": 18,
+        "lookups_unavailable": 0,
+        "fee_changed_from_snapshot_count": 2,
+        "by_protocol": {
+          "AerodromeCL": 9,
+          "AerodromeV2": 9
+        }
+      },
+      "fee_to_quote_parity": {
+        "checks_total": 18,
+        "exact_matches": 18,
+        "mismatches": 0,
+        "unavailable": 0,
+        "dynamic_fee_changes_observed_live": 2,
+        "by_protocol": {
+          "AerodromeCL": 9,
+          "AerodromeV2": 9
+        },
+        "exact_matches_by_protocol": {
+          "AerodromeCL": 9,
+          "AerodromeV2": 9
+        },
+        "note": "2 live historical fee changes vs snapshot were observed and evaluated through independent local-quoter parity."
+      },
+      "note": "Includes 2 live dynamic-fee changes on 0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59 (169->247 pips at 75917691, 169->278 pips at 75918691), both exact-wei matches (abs_diff_wei=0)."
+    },
+    "second_provider_quote_agreement_v3": {
+      "status": "PASSED_HISTORICAL_SAMPLE",
+      "primary_rpc_redacted": "https://base-mainnet.public.blastapi.io",
+      "secondary_rpc_redacted": "https://base-rpc.publicnode.com",
+      "distinct_protocol_combos_sampled": 15,
+      "distinct_protocol_combos_available": 15,
+      "independent_provider_checks_count": 48,
+      "independent_exact_matches": 48,
+      "independent_mismatches": 0,
+      "independent_failures": 0,
+      "pairs_covered": 11,
+      "borrow_symbols_covered": 5
+    },
+    "execution_economics": {
+      "status": "NOT_ESTABLISHED",
+      "positive_gross_candidates_count": 0,
+      "cost_complete_candidates_count": 0,
+      "positive_net_0_gwei_count": 0,
+      "execution_simulated_candidates_count": 0,
+      "note": "Pool identity, fee parity, and provider agreement do not establish execution profitability. No live trading or capital deployment."
+    }
+  },
+  "safety_state": {
+    "dry_run": true,
+    "research_mode": true,
+    "deployed_capital_inr": 0,
+    "live_broadcasting": false,
+    "thirty_day_collection_status": "PAUSED_PENDING_INDEPENDENT_REVIEW"
+  }
+}

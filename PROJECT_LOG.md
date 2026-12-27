@@ -1858,3 +1858,19 @@
   - `v3` (`reports/phase_0_8_0_2_6_2_protocol_stratified_eval_v3.json`): `48/48` second-provider quote agreement.
   - EIP-1167 proxy implementation checks verify nonempty historical runtime bytecode and record `keccak256` hash; they do not compare against an external audited source-build artifact.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
+
+---
+
+### Step 130 — Phase 0.8.0.2.6.5: Proxy Implementation Authenticity & Validation Consolidation
+- **Preservation Note:** Existing `v1`–`v5` source files, fixtures, reports, and Steps 125–129 remain completely untouched. No code changes were made in this consolidation phase.
+- **Report:** `reports/phase_0_8_0_2_6_5_validation_consolidation.json`
+- **Aerodrome Factory-to-Proxy-Implementation Consistency (On-Chain at Exact `blockHash` across `75917691`, `75918691`, `75919691`):**
+  - `AerodromeV2` `PoolFactory` (`0x420dd381b31aef6683db6b902084cb0ffece40da`) `implementation()` (`0x5c60da1b`): returned `0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7` across all 3 windows — exact match to all `20` EIP-1167 proxy pools (`21,057` bytes, `keccak256 = 0xd22754a0a3b39db7298dbbc2be1e34b34320988ea67065c85fa28ae66c02d31e`, unchanged across all 3 windows).
+  - `AerodromeCL` `CLFactory` (`0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a`) `poolImplementation()` (`0xcefa7799`): returned `0xec8e5342b19977b4ef8892e02d8daecfa1315831` across all 3 windows — exact match to all `19` EIP-1167 proxy pools (`24,279` bytes, `keccak256 = 0x772fb5c610b40a122036f544e5b9b5bce6becb19db9524331289d1aaed2d5888`, unchanged across all 3 windows).
+  - **Source-Build Authenticity Classification:** **`IDENTITY_INCOMPLETE`** — no locally reproduced Aerodrome source-build bytecode artifact (matching exact compiler version, optimizer runs, and metadata hash) was available in this environment to independently reproduce either implementation hash. Nonempty bytecode and factory-declared equality are explicitly kept separate from external source-build authentication.
+- **Consolidated Validation Layers (Programmatically Read from Untouched `v3`/`v4`/`v5` Reports):**
+  1. **Pool Identity (`v5`, `183bd6d` / `3e47d90`, CI `52121785513`):** `276 / 276` checks passed evaluator criteria (`UniswapV3: 126/126` via canonical `22,142`-byte masked template `0x625b6d8f5997d0c283ff977419660c618cb36c48553129d0ecbb8c7bcde0c9ca` + `27` `PUSH32` immutables; `AerodromeV2: 60/60`; `AerodromeCL: 57/57`; `UniswapV2: 33/33`), qualified by `IDENTITY_INCOMPLETE` for Aerodrome source-build authentication.
+  2. **Aerodrome Fee-to-Quote Parity (`v4`, `da150ad` / `faa00a0`, CI `52118900332`):** `18 / 18` exact-wei matches (`AerodromeCL: 9/9`, `AerodromeV2: 9/9`), including `2` live dynamic-fee changes on `0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59` (`169->247` pips at `75917691`, `169->278` pips at `75918691`, both `abs_diff_wei=0`).
+  3. **Second-Provider Quote Agreement (`v3`, `c0da239` / `866072c`, CI `52116241845`):** `48 / 48` exact-wei matches on both legs across `15/15` protocol combos, `11/11` pairs, and `5/5` borrowable symbols (`blastapi.io` vs `publicnode.com`).
+  4. **Execution Economics:** `NOT_ESTABLISHED` (`0` positive-gross, `0` cost-complete, `0` positive-net at `0 gwei`, `0` execution-simulated).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
