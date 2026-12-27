@@ -2025,3 +2025,26 @@
 - **Artifact:** `reports/phase_0_8_0_2_7_1_readiness_summary_corrected.json` (programmatically verified zero `null` fields).
 - **Corrections:** Populated `smoke_benchmark_500_blocks` directly from `reports/phase_0_8_0_2_2_5_1_smoke_benchmark.json`: `status = VALIDATED_COMPLETE`, `from_block = 75867624`, `to_block = 75868124`, `block_count = 501`, `blocks_reconstructed = 500`, `historical_fees_ok = 3500`, `historical_fees_total = 3500`, `historical_fees_unavailable = 0`, `historical_fee_changes_detected = 476`, `historical_fee_coverage_bps = 10000`, `state_validation_matches = 16`, `predetermined_parity_exact_matches = 24`, `rpc_candidate_checks = 7`, `rpc_candidate_exact_matches = 7`. Added explicit `known_limitations` and `approved_next_sequence` (`0.8.0.2.8` → `0.8.0.2.9` → `0.8.0.2.10` → `0.8.0.2.11`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection paused pending calibration and 1-day pilot.
+
+---
+
+### Step 140 — Phase 0.8.0.2.8: Route-Family Gas Calibration via Isolated Anvil Forks (Initial Run — Reverting Paths Only)
+- **Code Commits:** `f37cc3e`, `7c61fb0` (`bot/src/bin/route_family_gas_calibration.rs`; canonical swap routers `UniV2: 0x4752...D24`, `UniV3: 0x2626...481`, `AeroV2: 0xcF77...E43`, `AeroCL: 0xBE6D...8a5`).
+- **Report:** `reports/phase_0_8_0_2_8_route_family_gas_calibration.json` (isolated ephemeral Anvil `1.10.1` fork at snapshot block `75919691`, `evm_snapshot`/`evm_revert` around every tx, compiled `FlashArbExecutor.sol`, separate L1 signed EIP-1559 fee, L2 base fee, and Balancer flash fee).
+- **Exact Outcome (Honest Classification):** **`diag_ok = 0 / 30`**, **`rev_ok = 30 / 30`**.
+  - All `30/30` diagnostic transactions reverted (`status=0x0`) because pre-seeding `executor` before `executeArbitrageMulti` raised `balBefore`, so negative-spread routes still failed the final balance/profit guard (`balAfter >= balBefore + flashFee`), and `UniswapV3->*` on `AERO/USDC` hit `~1.885M` gas (near the `2M` cap, indicating mid-swap exhaustion on that pool).
+  - Observed `diagnostic_full_path_seeded` **reverting** gas across all `15` protocol combos (`2` sizes each):
+    - `UniswapV2->UniswapV3` (`WETH/wstETH`): `332,740`
+    - `AerodromeCL->UniswapV2` (`USDC/USDbC`): `417,741`–`417,753`
+    - `UniswapV2->AerodromeCL` (`WETH/cbBTC`): `445,642`–`448,442`
+    - `AerodromeV2->UniswapV2` (`DAI/WETH`): `468,320`
+    - `UniswapV2->AerodromeV2` (`WETH/cbETH`): `477,777`
+    - `AerodromeV2->UniswapV3` (`USDbC/WETH`): `487,831`–`517,970`
+    - `AerodromeCL->AerodromeV2` (`AERO/WETH`): `525,961`–`526,262`
+    - `AerodromeV2->AerodromeCL` (`USDC/WETH`): `542,799`–`542,821`
+    - `AerodromeCL->UniswapV3` (`USDC/cbBTC`): `638,482`–`824,227`
+    - `AerodromeV2->AerodromeV2` (`DAI/USDC`): `643,857`–`643,869`
+    - `AerodromeCL->AerodromeCL` (`AERO/USDC`): `1,216,243`–`1,216,255`
+    - `UniswapV3->*` (`AERO/USDC`): `1,885,004`–`1,885,126` (near `2M` gas cap)
+- **Classification & Follow-Up:** Classified as **`MEASURED_REVERTING_GAS_NOT_SUCCESSFUL_FULL_PATH`**. Next step (`0.8.0.2.8.1`) should decode exact revert reasons via `eth_call` and measure successful full-path execution gas (not reverting gas) before Phase `0.8.0.2.9` (FX & cost-model validation) and Phase `0.8.0.2.10` (1-day historical pilot).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection paused.
