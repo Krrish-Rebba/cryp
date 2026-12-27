@@ -2553,6 +2553,92 @@ fn select_stratified_candidates<T: Clone>(
     selected
 }
 
+fn compute_historical_evaluation_status(
+    fee_complete: bool,
+    state_mismatches: usize,
+    parity_checked: usize,
+    parity_mismatches: usize,
+) -> &'static str {
+    if !fee_complete {
+        "BLOCKED_INCOMPLETE_FEE_COVERAGE"
+    } else if state_mismatches > 0 || parity_mismatches > 0 {
+        "FAILED_PARITY_OR_STATE_MISMATCH"
+    } else if parity_checked == 0 {
+        "NOT_VALIDATED_EMPTY_PARITY_SAMPLE"
+    } else {
+        "VALIDATED_COMPLETE"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FeeItemFetchOutcome {
+    Ok(String),
+    RpcError,
+    Timeout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FeeBatchFetchOutcome {
+    Responses(Vec<FeeItemFetchOutcome>),
+    BatchError,
+    BatchTimeout,
+}
+
+fn run_adaptive_fee_retry_rounds<T: Clone>(
+    initial_jobs: Vec<T>,
+    batch_sizes: &[usize],
+    mut exec_batch: impl FnMut(usize, &[T]) -> FeeBatchFetchOutcome,
+) -> (Vec<(T, u32)>, Vec<T>, DynamicFeeFailureBreakdown) {
+    let mut succeeded = Vec::new();
+    let mut pending = initial_jobs;
+    let mut breakdown = DynamicFeeFailureBreakdown::default();
+
+    for &batch_size in batch_sizes {
+        if pending.is_empty() {
+            break;
+        }
+        let mut next_pending = Vec::new();
+        for chunk in pending.chunks(batch_size) {
+            match exec_batch(batch_size, chunk) {
+                FeeBatchFetchOutcome::Responses(items) => {
+                    for (job, item) in chunk.iter().zip(items) {
+                        match item {
+                            FeeItemFetchOutcome::Ok(hex_str) => {
+                                match parse_fee_hex_response(&hex_str) {
+                                    Ok(fee_val) => succeeded.push((job.clone(), fee_val)),
+                                    Err(_) => {
+                                        breakdown.malformed_return_data += 1;
+                                        next_pending.push(job.clone());
+                                    }
+                                }
+                            }
+                            FeeItemFetchOutcome::RpcError => {
+                                breakdown.individual_rpc_errors += 1;
+                                next_pending.push(job.clone());
+                            }
+                            FeeItemFetchOutcome::Timeout => {
+                                breakdown.timeouts += 1;
+                                next_pending.push(job.clone());
+                            }
+                        }
+                    }
+                }
+                FeeBatchFetchOutcome::BatchError => {
+                    breakdown.batch_level_failures += 1;
+                    next_pending.extend_from_slice(chunk);
+                }
+                FeeBatchFetchOutcome::BatchTimeout => {
+                    breakdown.timeouts += 1;
+                    next_pending.extend_from_slice(chunk);
+                }
+            }
+        }
+        pending = next_pending;
+    }
+
+    (succeeded, pending, breakdown)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SmokeBenchmarkReport {
     chain_id: u64,
@@ -2560,6 +2646,7 @@ struct SmokeBenchmarkReport {
     to_block: u64,
     block_count: u64,
     rpc_url_redacted: String,
+    historical_evaluation_status: String,
     validated_pool_count: usize,
     identity_cache_stats: DeploymentCacheStats,
     parity_reports: Vec<LocalQuoteParityReport>,
@@ -2588,6 +2675,9 @@ struct SmokeBenchmarkReport {
     stage_a_wall_ms: u64,
     stage_b_historical_weth_borrow: StageBHistoricalDirectionReport,
     stage_b_historical_usdc_borrow: StageBHistoricalDirectionReport,
+    stage_b_predetermined_parity_checks: Vec<LocalQuoteParityReport>,
+    stage_b_predetermined_parity_exact_matches: usize,
+    stage_b_predetermined_parity_mismatches: usize,
     stage_b_rpc_candidate_checks: Vec<StageBRpcCandidateCheck>,
     stage_b_rpc_exact_matches: usize,
     stage_b_rpc_mismatches: usize,
@@ -3078,7 +3168,6 @@ where
         wall_ms: 0,
     };
 
-    let midpoint_block = from_block + (to_block - from_block) / 2;
     let mut validation_targets: Vec<(&DiscoveredPoolEntry, u64, B256)> = Vec::new();
     let mut seen_proto = HashSet::new();
     let mut rep_entries: Vec<&DiscoveredPoolEntry> = Vec::new();
@@ -3218,6 +3307,13 @@ where
     let (stage_a_dynamic_fee_coverage_bps, stage_a_dynamic_fee_complete) =
         compute_fee_coverage_bps(stage_a_dynamic_fee_succeeded, stage_a_dynamic_fee_lookups);
 
+    let span = to_block.saturating_sub(from_block).max(4);
+    let early_cp = from_block + span / 5;
+    let mid_cp = from_block + span / 2;
+    let late_cp = from_block + (span * 4) / 5;
+    let checkpoint_blocks = [early_cp, mid_cp, late_cp, to_block];
+    let parity_blocks = [early_cp, mid_cp, to_block];
+
     for &(bnum, bhash, phash) in headers.iter().skip(1) {
         let mut block_evs = events_by_block.remove(&bnum).unwrap_or_default();
         block_evs.sort_by_key(|(tx_idx, log_idx, _)| (*tx_idx, *log_idx));
@@ -3230,7 +3326,7 @@ where
         }
         stage_a_blocks_reconstructed += 1;
 
-        if bnum == midpoint_block || bnum == to_block {
+        if checkpoint_blocks.contains(&bnum) {
             for &rep in &rep_entries {
                 if let Ok(rec) = local_store.usable_pool_state(&rep.pool_id.address, bnum) {
                     if let Some(st) = &rec.state {
@@ -3412,7 +3508,7 @@ where
     let mut stage_a_state_validation_checks = Vec::new();
     let mut stage_a_state_validation_matches = 0usize;
     let mut stage_a_state_validation_mismatches = 0usize;
-    for (rep, bnum, bhash) in validation_targets {
+    for &(rep, bnum, bhash) in &validation_targets {
         if let Some(local_st) = reconstructed_checkpoints.get(&(bnum, rep.pool_id.address)) {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             let rpc_st = retry_async(cli.max_retries, "stage_a_validate_rpc_state", || async {
@@ -3469,13 +3565,108 @@ where
     }
     let sampled_candidates = select_stratified_candidates(&stratified_pool, 12);
 
+    // Enforced 99% fee coverage gate: never report a completed valid historical evaluation when < 99%.
+    if !stage_a_dynamic_fee_complete {
+        warn!(
+            "ENFORCED GATE: dynamic fee coverage {} bps < 9900 bps ({}/{}); marking historical evaluation BLOCKED_INCOMPLETE_FEE_COVERAGE",
+            stage_a_dynamic_fee_coverage_bps,
+            stage_a_dynamic_fee_succeeded,
+            stage_a_dynamic_fee_lookups
+        );
+    }
+
+    // Predetermined historical quote-parity checks independent of candidate profitability:
+    // 3 terciles (early, middle, late) x 4 protocol families x 2 directions = 24 exact-block checks.
+    let mut stage_b_predetermined_parity_checks = Vec::new();
+    let mut stage_b_predetermined_parity_exact_matches = 0usize;
+    let mut stage_b_predetermined_parity_mismatches = 0usize;
+    let mut stage_b_parity_coverage = StageBParityCoverage::default();
+
+    for (rep, bnum, bhash) in validation_targets.iter().copied() {
+        if !parity_blocks.contains(&bnum) {
+            continue;
+        }
+        let Some(local_st) = reconstructed_checkpoints.get(&(bnum, rep.pool_id.address)) else {
+            continue;
+        };
+        let mut params = pool_params[&rep.pool_id.address];
+        if matches!(
+            rep.pool_id.protocol,
+            PoolProtocol::AerodromeCL | PoolProtocol::AerodromeV2
+        ) {
+            let Some(&hist_fee) = historical_fees.get(&(bnum, rep.pool_id.address)) else {
+                continue;
+            };
+            params.fee_bps_or_pips = hist_fee;
+        }
+        let terc = block_tercile(bnum, from_block, to_block).to_string();
+        for (tin, tout, amt, dir_label) in [
+            (weth, usdc, 50_000_000_000_000_000u128, "WETH->USDC"),
+            (usdc, weth, 100_000_000u128, "USDC->WETH"),
+        ] {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let report = retry_async(cli.max_retries, "predetermined_hist_parity", || async {
+                validate_local_quote_against_rpc(
+                    provider, &rep.leg, local_st, &params, tin, tout, amt, bnum, bhash,
+                )
+                .await
+            })
+            .await?;
+            let is_exact = report.exact_match;
+            if is_exact {
+                stage_b_predetermined_parity_exact_matches += 1;
+            } else {
+                stage_b_predetermined_parity_mismatches += 1;
+            }
+            let record_bucket = |bucket: &mut ParityBucket, exact: bool| {
+                bucket.checked += 1;
+                if exact {
+                    bucket.exact_matches += 1;
+                } else {
+                    bucket.mismatches += 1;
+                }
+            };
+            record_bucket(
+                stage_b_parity_coverage
+                    .by_protocol
+                    .entry(format!("{:?}", rep.pool_id.protocol))
+                    .or_default(),
+                is_exact,
+            );
+            record_bucket(
+                stage_b_parity_coverage
+                    .by_pool
+                    .entry(format!("{:?}", rep.pool_id.address))
+                    .or_default(),
+                is_exact,
+            );
+            record_bucket(
+                stage_b_parity_coverage
+                    .by_borrow_direction
+                    .entry(dir_label.to_string())
+                    .or_default(),
+                is_exact,
+            );
+            record_bucket(
+                stage_b_parity_coverage
+                    .by_block_tercile
+                    .entry(terc.clone())
+                    .or_default(),
+                is_exact,
+            );
+            stage_b_predetermined_parity_checks.push(report);
+        }
+    }
+
+    let total_parity_checked = stage_b_predetermined_parity_checks.len();
+    let total_parity_mismatches = stage_b_predetermined_parity_mismatches;
+
     let mut stage_b_rpc_candidate_checks = Vec::new();
     let mut stage_b_rpc_exact_matches = 0usize;
     let mut stage_b_rpc_mismatches = 0usize;
     let mut stage_b_rpc_positive_gross_confirmed = 0usize;
     let mut stage_b_rpc_failures = 0usize;
     let mut stage_b_rpc_skipped_dependency = 0usize;
-    let mut stage_b_parity_coverage = StageBParityCoverage::default();
 
     for (
         borrow_asset,
@@ -3651,12 +3842,21 @@ where
         batch_benchmarks.push(stats);
     }
 
+    let historical_evaluation_status = compute_historical_evaluation_status(
+        stage_a_dynamic_fee_complete,
+        stage_a_state_validation_mismatches,
+        total_parity_checked,
+        total_parity_mismatches + stage_b_rpc_mismatches,
+    )
+    .to_string();
+
     let report = SmokeBenchmarkReport {
         chain_id: BASE_CHAIN_ID,
         from_block,
         to_block,
         block_count: to_block - from_block + 1,
         rpc_url_redacted: redact_url_credentials(&cli.rpc_url),
+        historical_evaluation_status,
         validated_pool_count: entries.len(),
         identity_cache_stats,
         parity_reports,
@@ -3685,6 +3885,9 @@ where
         stage_a_wall_ms,
         stage_b_historical_weth_borrow: weth_hist,
         stage_b_historical_usdc_borrow: usdc_hist,
+        stage_b_predetermined_parity_checks,
+        stage_b_predetermined_parity_exact_matches,
+        stage_b_predetermined_parity_mismatches,
         stage_b_rpc_candidate_checks,
         stage_b_rpc_exact_matches,
         stage_b_rpc_mismatches,
@@ -4495,5 +4698,114 @@ mod tests {
         ];
         let picked = select_stratified_candidates(&pool, 4);
         assert_eq!(picked, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_enforced_coverage_gate_and_status_classification() {
+        // 98.9% (3461/3500 = 9888 bps) fails the 99% gate and is BLOCKED
+        let (bps, ok) = compute_fee_coverage_bps(3461, 3500);
+        assert_eq!(bps, 9888);
+        assert!(!ok);
+        assert_eq!(
+            compute_historical_evaluation_status(ok, 0, 24, 0),
+            "BLOCKED_INCOMPLETE_FEE_COVERAGE"
+        );
+        // Empty parity sample must report NOT_VALIDATED, not zero mismatches
+        assert_eq!(
+            compute_historical_evaluation_status(true, 0, 0, 0),
+            "NOT_VALIDATED_EMPTY_PARITY_SAMPLE"
+        );
+        // Any state or parity mismatch fails
+        assert_eq!(
+            compute_historical_evaluation_status(true, 1, 24, 0),
+            "FAILED_PARITY_OR_STATE_MISMATCH"
+        );
+        assert_eq!(
+            compute_historical_evaluation_status(true, 0, 24, 1),
+            "FAILED_PARITY_OR_STATE_MISMATCH"
+        );
+        // Valid complete requires fee_complete, 0 mismatches, and non-empty parity checks
+        assert_eq!(
+            compute_historical_evaluation_status(true, 0, 24, 0),
+            "VALIDATED_COMPLETE"
+        );
+    }
+
+    #[test]
+    fn test_adaptive_fee_retry_recovers_batch_partial_malformed_and_timeout_failures() {
+        let jobs = vec![1u32, 2, 3, 4];
+        let mut call_num = 0usize;
+        let (ok, pending, breakdown) =
+            run_adaptive_fee_retry_rounds(jobs, &[4, 2, 1], |bs, chunk| {
+                call_num += 1;
+                if bs == 4 {
+                    // Round 1: whole batch fails once
+                    FeeBatchFetchOutcome::BatchError
+                } else if bs == 2 && chunk == [1, 2] {
+                    // Round 2a: partial failure (malformed + rpc error)
+                    FeeBatchFetchOutcome::Responses(vec![
+                        FeeItemFetchOutcome::Ok("0xzzzz".to_string()),
+                        FeeItemFetchOutcome::RpcError,
+                    ])
+                } else if bs == 2 && chunk == [3, 4] {
+                    // Round 2b: one succeeds, one times out
+                    FeeBatchFetchOutcome::Responses(vec![
+                        FeeItemFetchOutcome::Ok("0x73".to_string()),
+                        FeeItemFetchOutcome::Timeout,
+                    ])
+                } else {
+                    // Round 3 (batch_size=1): all remaining recover
+                    FeeBatchFetchOutcome::Responses(vec![FeeItemFetchOutcome::Ok(
+                        "0x92".to_string(),
+                    )])
+                }
+            });
+
+        assert!(call_num >= 5);
+        assert!(pending.is_empty());
+        assert_eq!(ok.len(), 4);
+        assert_eq!(breakdown.batch_level_failures, 1);
+        assert_eq!(breakdown.malformed_return_data, 1);
+        assert_eq!(breakdown.individual_rpc_errors, 1);
+        assert_eq!(breakdown.timeouts, 1);
+    }
+
+    #[test]
+    fn test_candidate_parity_both_sides_of_loan_boundary() {
+        let p1 = Address::repeat_byte(0x11);
+        let p2 = Address::repeat_byte(0x22);
+        let loan = 10_000_000_000_000_000u128;
+
+        // Just above loan boundary
+        let above = evaluate_rpc_candidate_parity(
+            100,
+            B256::ZERO,
+            "WETH",
+            p1,
+            p2,
+            loan,
+            15_000_000,
+            loan + 1,
+            Ok(15_000_000),
+            Some(Ok(loan + 1)),
+        );
+        assert_eq!(above.status, "EXACT_MATCH_POSITIVE_GROSS");
+        assert!(above.rpc_positive_gross);
+
+        // Just below loan boundary
+        let below = evaluate_rpc_candidate_parity(
+            100,
+            B256::ZERO,
+            "WETH",
+            p1,
+            p2,
+            loan,
+            15_000_000,
+            loan - 1,
+            Ok(15_000_000),
+            Some(Ok(loan - 1)),
+        );
+        assert_eq!(below.status, "EXACT_MATCH_NOT_POSITIVE_GROSS");
+        assert!(!below.rpc_positive_gross);
     }
 }
