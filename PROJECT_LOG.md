@@ -1550,3 +1550,37 @@
     - `batch_size=100` (`2,000` reqs): `p95=689 ms`, `p99=706 ms`, `28 rps`.
   - **Repeated-State CPU Microbenchmark:** `52,800` evaluations in `2,494 ms` (`21,170 evals/s`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
+
+---
+
+### Step 120 — Phase 0.8.0.2.3: Complete 21-Candidate Cost Accounting & Exact-Block RPC Verification (`75867624..=75868124`)
+- **Code Commit:** `bbc583c` (`--audit-candidates-out` full candidate audit mode, `unused_mut` cleanup, skips redundant 3,600-request header benchmark during audit runs)
+- **CI Run:** `52095813680` (`Rust Test Suite`: passed in 1m10s, `Foundry Test Suite`: passed in 20s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --workspace --locked --offline`: `178` passed, `0` failed, `0` ignored (new test: `test_candidate_economics_accounting_weth_usdc_and_fail_closed`).
+  - `cargo build --release --locked --offline --bin phase_0_8_research`: passed with zero warnings on the crate.
+- **Full 21-Candidate Economics Audit (`reports/phase_0_8_0_2_3_candidate_economics.json`, `75867624..=75868124`, `https://base-mainnet.public.blastapi.io`):**
+  - **Prior Artifacts Preserved:** Both `reports/phase_0_8_0_2_2_smoke_benchmark.json` (`40745d3`) and `reports/phase_0_8_0_2_2_5_1_smoke_benchmark.json` (`1719cfa`) remain untouched.
+  - **Observation-Block Exact RPC Parity (both legs):** **`21 / 21`** exact-wei matches (`0` mismatches, `0` RPC failures).
+  - **Observation-Block Cost-Adjusted Results (historical Balancer fee + historical `baseFeePerGas` + historical `GasPriceOracle.getL1Fee(452-byte synthetic calldata)` + assumed `300,000` gas + conservative `31.2%` tax when pre-tax net > 0):**
+    - `obs_positive_net_at_0_gwei`: **`0 / 21`**
+    - `obs_positive_net_at_0_001_gwei`: **`0 / 21`**
+    - `obs_positive_net_at_0_01_gwei`: **`0 / 21`**
+    - `obs_negative_net_at_0_001_gwei`: **`21 / 21`**
+    - `obs_incomplete_cost_evidence`: **`0 / 21`**
+  - **Next-Block Survival (`b + 1`, parent-hash continuity verified):**
+    - `next_spread_survived_count`: **`14 / 21`** (all `14` still negative net after costs at `0.001 gwei`).
+    - `next_spread_closed_count`: **`7 / 21`**.
+    - `next_positive_net_at_0_001_gwei`: **`0 / 21`**.
+    - `next_incomplete_cost_evidence`: **`0 / 21`**.
+  - **Best Candidate Cost Breakdowns (still negative even at `0 gwei` priority fee):**
+    - Best WETH (`idx=14`, block `75868096`, `0.05 WETH` loan): gross `1,224,054,526,163` wei, flash fee `0` wei, L2 base fee (`0 gwei`) `1,500,000,000,000` wei (`0.001 gwei`: `1,800,000,000,000` wei), L1 fee estimate `455,276,688` wei → pre-tax net at `0.001 gwei`: **`-576,400,750,525` wei** (`NEGATIVE_NET_AFTER_COSTS`).
+    - Best USDC (`idx=15`, block `75868096`, `25 USDC` loan, `ref_rate_e6=1591801700`): gross `1,359` (`0.001359 USDC`), flash fee `0`, L2 base fee (`0 gwei`) `2,388` (`0.001 gwei`: `2,866`), L1 fee estimate `1` → pre-tax net at `0.001 gwei`: **`-1,508` (`-0.001508 USDC`, `NEGATIVE_NET_AFTER_COSTS`)**.
+- **Preserved Research Limitations:**
+  1. Limited pool universe: `12` validated pools and `132` directional routes; not the entire Base market.
+  2. Limited state checkpoints: `16` state checks across four checkpoints and four representative protocol families.
+  3. Limited predetermined parity: `24` checks across selected blocks, pools, directions, and input sizes.
+  4. Candidate parity coverage: `21 / 21` positive-gross candidates in this 500-block window matched RPC on both legs at observation block.
+  5. No realized execution evidence: scenario costs and next-block quotes do not establish transaction inclusion, ordering victory, or realized net profit.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
