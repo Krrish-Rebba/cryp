@@ -903,4 +903,50 @@ mod tests {
         assert_eq!(res.amount_out, 62_445_640_276_800_013);
         assert_eq!(res.sqrt_price_x96_after, Some(expected_sqrt_p_after));
     }
+
+    #[test]
+    fn test_dynamic_fee_change_flips_gross_profitability_regression() {
+        // Exact block 75828573 state for Aerodrome CL 0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59 (ts=100).
+        // Loan = 10_000_000_000_000_000 wei, leg1 output = 15_847_384 USDC.
+        // Using stale baseline fee=115 yields > loan (false positive);
+        // using actual historical fee=146 yields < loan (exact RPC parity, non-positive gross).
+        let sqrt_p0 = U256::from_str_radix("3153770641438326638247936", 10).unwrap();
+        let loan = 10_000_000_000_000_000u128;
+        let leg1_out_usdc = 15_847_384u128;
+        let ticks = BTreeMap::new();
+        let completeness = TickMapCompleteness::Complete {
+            word_min: -8,
+            word_max: -8,
+            initialized_ticks: 0,
+        };
+
+        let stale_fee = quote_cl_exact_input_single(
+            sqrt_p0,
+            -202640,
+            171_645_809_462_201_402,
+            100,
+            115,
+            &completeness,
+            &ticks,
+            false,
+            leg1_out_usdc,
+        )
+        .expect("stale fee quote");
+        assert!(stale_fee.amount_out > loan);
+
+        let actual_fee = quote_cl_exact_input_single(
+            sqrt_p0,
+            -202640,
+            171_645_809_462_201_402,
+            100,
+            146,
+            &completeness,
+            &ticks,
+            false,
+            leg1_out_usdc,
+        )
+        .expect("actual historical fee quote");
+        assert_eq!(actual_fee.amount_out, 9_999_818_339_062_514);
+        assert!(actual_fee.amount_out < loan);
+    }
 }

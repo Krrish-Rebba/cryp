@@ -2420,6 +2420,139 @@ fn evaluate_rpc_candidate_parity(
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct DynamicFeeFailureBreakdown {
+    batch_level_failures: usize,
+    individual_rpc_errors: usize,
+    malformed_return_data: usize,
+    timeouts: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ParityBucket {
+    checked: usize,
+    exact_matches: usize,
+    mismatches: usize,
+    rpc_failures: usize,
+    skipped_dependency: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct StageBParityCoverage {
+    by_protocol: BTreeMap<String, ParityBucket>,
+    by_pool: BTreeMap<String, ParityBucket>,
+    by_borrow_direction: BTreeMap<String, ParityBucket>,
+    by_block_tercile: BTreeMap<String, ParityBucket>,
+}
+
+fn build_dynamic_fee_target(
+    entry: &DiscoveredPoolEntry,
+) -> Result<Option<(Address, Address, Bytes)>> {
+    use alloy::sol_types::SolCall;
+    match entry.pool_id.protocol {
+        PoolProtocol::AerodromeCL => {
+            let data = Bytes::from(IAeroClPoolFeeResearch::feeCall {}.abi_encode());
+            Ok(Some((entry.pool_id.address, entry.pool_id.address, data)))
+        }
+        PoolProtocol::AerodromeV2 => {
+            let stable = entry
+                .pool_id
+                .stable
+                .context("Fail-closed: AerodromeV2 pool missing required stable flag")?;
+            let data = Bytes::from(
+                IAeroV2FactoryResearch::getFeeCall {
+                    pool: entry.pool_id.address,
+                    stable,
+                }
+                .abi_encode(),
+            );
+            Ok(Some((entry.pool_id.address, entry.leg.factory, data)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn parse_fee_hex_response(hex_str: &str) -> Result<u32> {
+    let trimmed = hex_str.trim();
+    let Some(clean) = trimmed.strip_prefix("0x") else {
+        bail!("Malformed fee hex response missing 0x prefix: '{trimmed}'");
+    };
+    if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("Malformed fee hex response: '{trimmed}'");
+    }
+    let val = U256::from_str_radix(clean, 16)
+        .map_err(|e| anyhow::anyhow!("Invalid fee hex value '{trimmed}': {e}"))?;
+    u32::try_from(val).map_err(|_| anyhow::anyhow!("Fee value overflows u32: '{trimmed}'"))
+}
+
+fn compute_fee_coverage_bps(succeeded: usize, total: usize) -> (u64, bool) {
+    if total == 0 {
+        return (10_000, true);
+    }
+    let bps = ((succeeded as u128 * 10_000) / total as u128) as u64;
+    let complete = succeeded.saturating_mul(100) >= total.saturating_mul(99);
+    (bps, complete)
+}
+
+fn block_tercile(bnum: u64, from_block: u64, to_block: u64) -> &'static str {
+    let span = to_block.saturating_sub(from_block).max(1);
+    let rel = bnum.saturating_sub(from_block);
+    if rel * 3 < span {
+        "early"
+    } else if rel * 3 < span * 2 {
+        "middle"
+    } else {
+        "late"
+    }
+}
+
+fn select_stratified_candidates<T: Clone>(
+    pool: &[(&str, &str, Address, Address, u128, u128, T)],
+    max_total: usize,
+) -> Vec<T> {
+    // Each entry: (tercile, borrow_asset, leg1_pool, leg2_pool, loan, margin_bps, payload)
+    let mut selected = Vec::new();
+    let mut used = vec![false; pool.len()];
+    let mut used_pools: HashSet<(Address, Address)> = HashSet::new();
+
+    // Pass 1: maximize coverage across (tercile, borrow_asset) with distinct pool pairs
+    for tercile in ["early", "middle", "late"] {
+        for dir in ["WETH", "USDC"] {
+            if selected.len() >= max_total {
+                return selected;
+            }
+            if let Some((idx, item)) = pool.iter().enumerate().find(|(i, x)| {
+                !used[*i] && x.0 == tercile && x.1 == dir && !used_pools.contains(&(x.2, x.3))
+            }) {
+                used[idx] = true;
+                used_pools.insert((item.2, item.3));
+                selected.push(item.6.clone());
+            }
+        }
+    }
+    // Pass 2: include near-boundary candidates (margin_bps <= 5) across remaining slots
+    for (idx, item) in pool.iter().enumerate() {
+        if selected.len() >= max_total {
+            break;
+        }
+        if !used[idx] && item.5 <= 5 {
+            used[idx] = true;
+            selected.push(item.6.clone());
+        }
+    }
+    // Pass 3: fill remaining slots with any remaining distinct (tercile, dir) items
+    for (idx, item) in pool.iter().enumerate() {
+        if selected.len() >= max_total {
+            break;
+        }
+        if !used[idx] {
+            used[idx] = true;
+            selected.push(item.6.clone());
+        }
+    }
+    selected
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SmokeBenchmarkReport {
     chain_id: u64,
@@ -2446,8 +2579,12 @@ struct SmokeBenchmarkReport {
     stage_a_state_validation_matches: usize,
     stage_a_state_validation_mismatches: usize,
     stage_a_dynamic_fee_lookups: usize,
+    stage_a_dynamic_fee_succeeded: usize,
     stage_a_dynamic_fee_changes_detected: usize,
     stage_a_dynamic_fee_unavailable: usize,
+    stage_a_dynamic_fee_coverage_bps: u64,
+    stage_a_dynamic_fee_complete: bool,
+    stage_a_dynamic_fee_failures: DynamicFeeFailureBreakdown,
     stage_a_wall_ms: u64,
     stage_b_historical_weth_borrow: StageBHistoricalDirectionReport,
     stage_b_historical_usdc_borrow: StageBHistoricalDirectionReport,
@@ -2457,6 +2594,7 @@ struct SmokeBenchmarkReport {
     stage_b_rpc_positive_gross_confirmed: usize,
     stage_b_rpc_failures: usize,
     stage_b_rpc_skipped_dependency: usize,
+    stage_b_parity_coverage: StageBParityCoverage,
     cpu_microbenchmark_repeated_state: CpuMicrobenchmarkReport,
 }
 
@@ -2478,7 +2616,10 @@ where
         }
         PoolProtocol::AerodromeV2 => {
             let factory = IAeroV2FactoryResearch::new(entry.leg.factory, provider);
-            let stable = entry.pool_id.stable.unwrap_or(false);
+            let stable = entry
+                .pool_id
+                .stable
+                .context("Fail-closed: AerodromeV2 pool missing required stable flag")?;
             let fee = retry_async(max_retries, "aero_v2_get_fee", || async {
                 Ok(factory
                     .getFee(entry.pool_id.address, stable)
@@ -2975,85 +3116,107 @@ where
     let mut reconstructed_checkpoints: HashMap<(u64, Address), ProtocolPoolState> = HashMap::new();
 
     // Batch-fetch historical per-block dynamic fees for all AerodromeCL and AerodromeV2 pools
-    // so Stage B never silently reuses baseline fees when dynamic fees change.
+    // using bounded exponential backoff and adaptive chunk-size splitting (50 -> 25 -> 10 -> 1).
     let mut dynamic_fee_targets: Vec<(Address, Address, Bytes)> = Vec::new();
     for entry in &entries {
-        match entry.pool_id.protocol {
-            PoolProtocol::AerodromeCL => {
-                use alloy::sol_types::SolCall;
-                let data = Bytes::from(IAeroClPoolFeeResearch::feeCall {}.abi_encode());
-                dynamic_fee_targets.push((entry.pool_id.address, entry.pool_id.address, data));
-            }
-            PoolProtocol::AerodromeV2 => {
-                use alloy::sol_types::SolCall;
-                let data = Bytes::from(
-                    IAeroV2FactoryResearch::getFeeCall {
-                        pool: entry.pool_id.address,
-                        stable: entry.pool_id.stable.unwrap_or(false),
-                    }
-                    .abi_encode(),
-                );
-                dynamic_fee_targets.push((entry.pool_id.address, entry.leg.factory, data));
-            }
-            _ => {}
+        if let Some(target) = build_dynamic_fee_target(entry)? {
+            dynamic_fee_targets.push(target);
         }
     }
 
     let mut historical_fees: HashMap<(u64, Address), u32> = HashMap::new();
-    let mut stage_a_dynamic_fee_lookups = 0usize;
     let mut stage_a_dynamic_fee_changes_detected = 0usize;
-    let mut stage_a_dynamic_fee_unavailable = 0usize;
-    let mut fee_jobs: Vec<(u64, B256, Address, Address, Bytes)> = Vec::new();
+    let mut stage_a_dynamic_fee_failures = DynamicFeeFailureBreakdown::default();
+    let mut pending_jobs: Vec<(u64, B256, Address, Address, Bytes)> = Vec::new();
     for &(bnum, bhash, _) in headers.iter().skip(1) {
         for (pool_addr, target_addr, calldata) in &dynamic_fee_targets {
-            fee_jobs.push((bnum, bhash, *pool_addr, *target_addr, calldata.clone()));
+            pending_jobs.push((bnum, bhash, *pool_addr, *target_addr, calldata.clone()));
         }
     }
-    for chunk in fee_jobs.chunks(100) {
-        let mut batch = alloy::rpc::client::BatchRequest::new(provider.client());
-        let mut waiters = Vec::with_capacity(chunk.len());
-        for (_bnum, bhash, _pool_addr, target_addr, calldata) in chunk {
-            let call_obj = serde_json::json!({
-                "to": format!("{target_addr:?}"),
-                "data": format!("0x{}", alloy::hex::encode(calldata)),
-            });
-            let block_tag = serde_json::json!({ "blockHash": format!("{bhash:?}") });
-            let w = batch.add_call::<_, String>("eth_call", &(call_obj, block_tag))?;
-            waiters.push(w);
+    let stage_a_dynamic_fee_lookups = pending_jobs.len();
+
+    for &batch_size in &[50usize, 25, 10, 1] {
+        if pending_jobs.is_empty() {
+            break;
         }
-        stage_a_dynamic_fee_lookups += chunk.len();
-        if batch.send().await.is_ok() {
-            for ((bnum, _bhash, pool_addr, _target_addr, _data), w) in chunk.iter().zip(waiters) {
-                match w.await {
-                    Ok(hex_str) => {
-                        let clean = hex_str.strip_prefix("0x").unwrap_or(&hex_str);
-                        match U256::from_str_radix(clean, 16)
-                            .ok()
-                            .and_then(|v| u32::try_from(v).ok())
-                        {
-                            Some(fee_val) => {
-                                if let Some(base_p) = pool_params.get(pool_addr) {
-                                    if fee_val != base_p.fee_bps_or_pips {
-                                        stage_a_dynamic_fee_changes_detected += 1;
+        let mut next_pending: Vec<(u64, B256, Address, Address, Bytes)> = Vec::new();
+        for chunk in pending_jobs.chunks(batch_size) {
+            let mut batch = alloy::rpc::client::BatchRequest::new(provider.client());
+            let mut waiters = Vec::with_capacity(chunk.len());
+            for (_bnum, bhash, _pool_addr, target_addr, calldata) in chunk {
+                let call_obj = serde_json::json!({
+                    "to": format!("{target_addr:?}"),
+                    "data": format!("0x{}", alloy::hex::encode(calldata)),
+                });
+                let block_tag = serde_json::json!({ "blockHash": format!("{bhash:?}") });
+                let w = batch.add_call::<_, String>("eth_call", &(call_obj, block_tag))?;
+                waiters.push(w);
+            }
+            match batch.send().await {
+                Ok(()) => {
+                    for (job, w) in chunk.iter().zip(waiters) {
+                        let (bnum, _bhash, pool_addr, _target_addr, _data) = job;
+                        match w.await {
+                            Ok(hex_str) => match parse_fee_hex_response(&hex_str) {
+                                Ok(fee_val) => {
+                                    if let Some(base_p) = pool_params.get(pool_addr) {
+                                        if fee_val != base_p.fee_bps_or_pips {
+                                            stage_a_dynamic_fee_changes_detected += 1;
+                                        }
                                     }
+                                    historical_fees.insert((*bnum, *pool_addr), fee_val);
                                 }
-                                historical_fees.insert((*bnum, *pool_addr), fee_val);
-                            }
-                            None => {
-                                stage_a_dynamic_fee_unavailable += 1;
+                                Err(_) => {
+                                    stage_a_dynamic_fee_failures.malformed_return_data += 1;
+                                    next_pending.push(job.clone());
+                                }
+                            },
+                            Err(e) => {
+                                let msg = e.to_string().to_lowercase();
+                                if msg.contains("timeout") {
+                                    stage_a_dynamic_fee_failures.timeouts += 1;
+                                } else {
+                                    stage_a_dynamic_fee_failures.individual_rpc_errors += 1;
+                                }
+                                next_pending.push(job.clone());
                             }
                         }
                     }
-                    Err(_) => {
-                        stage_a_dynamic_fee_unavailable += 1;
+                }
+                Err(e) => {
+                    let msg = e.to_string().to_lowercase();
+                    if msg.contains("timeout") {
+                        stage_a_dynamic_fee_failures.timeouts += 1;
+                    } else {
+                        stage_a_dynamic_fee_failures.batch_level_failures += 1;
                     }
+                    next_pending.extend_from_slice(chunk);
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                 }
             }
-        } else {
-            stage_a_dynamic_fee_unavailable += chunk.len();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        pending_jobs = next_pending;
+        if !pending_jobs.is_empty() {
+            let backoff_ms = match batch_size {
+                50 => 1_000,
+                25 => 2_000,
+                10 => 4_000,
+                _ => 0,
+            };
+            if backoff_ms > 0 {
+                warn!(
+                    "Dynamic fee retry round after batch_size={batch_size}: {} lookups remaining; backing off {backoff_ms}ms",
+                    pending_jobs.len()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            }
+        }
     }
+    let stage_a_dynamic_fee_succeeded = historical_fees.len();
+    let stage_a_dynamic_fee_unavailable = pending_jobs.len();
+    let (stage_a_dynamic_fee_coverage_bps, stage_a_dynamic_fee_complete) =
+        compute_fee_coverage_bps(stage_a_dynamic_fee_succeeded, stage_a_dynamic_fee_lookups);
 
     for &(bnum, bhash, phash) in headers.iter().skip(1) {
         let mut block_evs = events_by_block.remove(&bnum).unwrap_or_default();
@@ -3134,7 +3297,14 @@ where
                 };
                 if q2.amount_out > loan {
                     weth_hist.positive_gross_candidates += 1;
-                    if weth_hist_candidates.len() < 5 {
+                    let key_exists = weth_hist_candidates.iter().any(|c| {
+                        block_tercile(c.0, from_block, to_block)
+                            == block_tercile(bnum, from_block, to_block)
+                            && c.2.pool_id.address == leg1_entry.pool_id.address
+                            && c.3.pool_id.address == leg2_entry.pool_id.address
+                            && c.6 == loan
+                    });
+                    if !key_exists && weth_hist_candidates.len() < 60 {
                         weth_hist_candidates.push((
                             bnum,
                             bhash,
@@ -3210,7 +3380,14 @@ where
                 };
                 if q2.amount_out > loan {
                     usdc_hist.positive_gross_candidates += 1;
-                    if usdc_hist_candidates.len() < 5 {
+                    let key_exists = usdc_hist_candidates.iter().any(|c| {
+                        block_tercile(c.0, from_block, to_block)
+                            == block_tercile(bnum, from_block, to_block)
+                            && c.2.pool_id.address == leg1_entry.pool_id.address
+                            && c.3.pool_id.address == leg2_entry.pool_id.address
+                            && c.6 == loan
+                    });
+                    if !key_exists && usdc_hist_candidates.len() < 60 {
                         usdc_hist_candidates.push((
                             bnum,
                             bhash,
@@ -3261,14 +3438,36 @@ where
     }
     let stage_a_wall_ms = stage_a_t0.elapsed().as_millis() as u64;
 
-    // Verify sampled positive-gross historical candidates from BOTH directions via exact-block RPC
-    let mut sampled_candidates = Vec::new();
+    // Stratify sampled positive-gross historical candidates across early/middle/late blocks,
+    // both borrow directions, distinct pool pairs, multiple loan sizes, and near-boundary margins.
+    let mut stratified_pool = Vec::new();
     for c in weth_hist_candidates {
-        sampled_candidates.push(("WETH", c));
+        let terc = block_tercile(c.0, from_block, to_block);
+        let margin_bps = ((c.8.saturating_sub(c.6)) * 10_000) / c.6.max(1);
+        stratified_pool.push((
+            terc,
+            "WETH",
+            c.2.pool_id.address,
+            c.3.pool_id.address,
+            c.6,
+            margin_bps,
+            ("WETH", c),
+        ));
     }
     for c in usdc_hist_candidates {
-        sampled_candidates.push(("USDC", c));
+        let terc = block_tercile(c.0, from_block, to_block);
+        let margin_bps = ((c.8.saturating_sub(c.6)) * 10_000) / c.6.max(1);
+        stratified_pool.push((
+            terc,
+            "USDC",
+            c.2.pool_id.address,
+            c.3.pool_id.address,
+            c.6,
+            margin_bps,
+            ("USDC", c),
+        ));
     }
+    let sampled_candidates = select_stratified_candidates(&stratified_pool, 12);
 
     let mut stage_b_rpc_candidate_checks = Vec::new();
     let mut stage_b_rpc_exact_matches = 0usize;
@@ -3276,6 +3475,7 @@ where
     let mut stage_b_rpc_positive_gross_confirmed = 0usize;
     let mut stage_b_rpc_failures = 0usize;
     let mut stage_b_rpc_skipped_dependency = 0usize;
+    let mut stage_b_parity_coverage = StageBParityCoverage::default();
 
     for (
         borrow_asset,
@@ -3346,6 +3546,67 @@ where
                 stage_b_rpc_failures += 1;
             }
         }
+        let terc = block_tercile(bnum, from_block, to_block).to_string();
+        let record_bucket = |bucket: &mut ParityBucket, status: &str| {
+            bucket.checked += 1;
+            match status {
+                "EXACT_MATCH_POSITIVE_GROSS" | "EXACT_MATCH_NOT_POSITIVE_GROSS" => {
+                    bucket.exact_matches += 1;
+                }
+                "QUOTE_MISMATCH" => {
+                    bucket.mismatches += 1;
+                }
+                "LEG1_RPC_FAILED_SKIPPED_DEPENDENCY" => {
+                    bucket.rpc_failures += 1;
+                    bucket.skipped_dependency += 1;
+                }
+                _ => {
+                    bucket.rpc_failures += 1;
+                }
+            }
+        };
+        record_bucket(
+            stage_b_parity_coverage
+                .by_protocol
+                .entry(format!("{:?}", leg1_entry.pool_id.protocol))
+                .or_default(),
+            check.status.as_str(),
+        );
+        record_bucket(
+            stage_b_parity_coverage
+                .by_protocol
+                .entry(format!("{:?}", leg2_entry.pool_id.protocol))
+                .or_default(),
+            check.status.as_str(),
+        );
+        record_bucket(
+            stage_b_parity_coverage
+                .by_pool
+                .entry(format!("{:?}", leg1_entry.pool_id.address))
+                .or_default(),
+            check.status.as_str(),
+        );
+        record_bucket(
+            stage_b_parity_coverage
+                .by_pool
+                .entry(format!("{:?}", leg2_entry.pool_id.address))
+                .or_default(),
+            check.status.as_str(),
+        );
+        record_bucket(
+            stage_b_parity_coverage
+                .by_borrow_direction
+                .entry(borrow_asset.to_string())
+                .or_default(),
+            check.status.as_str(),
+        );
+        record_bucket(
+            stage_b_parity_coverage
+                .by_block_tercile
+                .entry(terc)
+                .or_default(),
+            check.status.as_str(),
+        );
         stage_b_rpc_candidate_checks.push(check);
     }
 
@@ -3415,8 +3676,12 @@ where
         stage_a_state_validation_matches,
         stage_a_state_validation_mismatches,
         stage_a_dynamic_fee_lookups,
+        stage_a_dynamic_fee_succeeded,
         stage_a_dynamic_fee_changes_detected,
         stage_a_dynamic_fee_unavailable,
+        stage_a_dynamic_fee_coverage_bps,
+        stage_a_dynamic_fee_complete,
+        stage_a_dynamic_fee_failures,
         stage_a_wall_ms,
         stage_b_historical_weth_borrow: weth_hist,
         stage_b_historical_usdc_borrow: usdc_hist,
@@ -3426,6 +3691,7 @@ where
         stage_b_rpc_positive_gross_confirmed,
         stage_b_rpc_failures,
         stage_b_rpc_skipped_dependency,
+        stage_b_parity_coverage,
         cpu_microbenchmark_repeated_state,
     };
 
@@ -4172,5 +4438,62 @@ mod tests {
         );
         assert_eq!(skipped.status, "LEG1_RPC_FAILED_SKIPPED_DEPENDENCY");
         assert!(!skipped.rpc_positive_gross);
+    }
+
+    #[test]
+    fn test_dynamic_fee_target_rejects_missing_aero_v2_stable_flag() {
+        let entry = DiscoveredPoolEntry {
+            label: "AeroV2_missing_stable".to_string(),
+            pool_id: PoolId {
+                chain_id: 8453,
+                address: Address::repeat_byte(0xaa),
+                protocol: PoolProtocol::AerodromeV2,
+                token0: Address::repeat_byte(0x01),
+                token1: Address::repeat_byte(0x02),
+                fee_bps: None,
+                fee_tier: None,
+                stable: None,
+                tick_spacing: None,
+            },
+            leg: VerifiedSwapLeg {
+                pool: Address::repeat_byte(0xaa),
+                protocol: PoolProtocol::AerodromeV2,
+                router_or_quoter: Address::repeat_byte(0xbb),
+                factory: Address::repeat_byte(0xcc),
+                fee_or_tick_spacing: 0,
+                stable: false,
+            },
+        };
+        assert!(build_dynamic_fee_target(&entry).is_err());
+    }
+
+    #[test]
+    fn test_parse_fee_hex_response_and_coverage_gate() {
+        assert_eq!(parse_fee_hex_response("0x0092").unwrap(), 146);
+        assert!(parse_fee_hex_response("").is_err());
+        assert!(parse_fee_hex_response("0x").is_err());
+        assert!(parse_fee_hex_response("146").is_err());
+        assert!(parse_fee_hex_response("0xzzzz").is_err());
+        assert!(parse_fee_hex_response("0x100000000").is_err());
+
+        assert_eq!(compute_fee_coverage_bps(3465, 3500), (9900, true));
+        assert_eq!(compute_fee_coverage_bps(3464, 3500), (9897, false));
+        assert_eq!(compute_fee_coverage_bps(1187, 3500), (3391, false));
+    }
+
+    #[test]
+    fn test_select_stratified_candidates_covers_terciles_and_directions() {
+        let p1 = Address::repeat_byte(0x01);
+        let p2 = Address::repeat_byte(0x02);
+        let p3 = Address::repeat_byte(0x03);
+        let p4 = Address::repeat_byte(0x04);
+        let pool = vec![
+            ("early", "WETH", p1, p2, 100, 10, 1u32),
+            ("early", "USDC", p2, p1, 100, 12, 2u32),
+            ("middle", "WETH", p3, p4, 100, 2, 3u32),
+            ("late", "USDC", p4, p3, 100, 1, 4u32),
+        ];
+        let picked = select_stratified_candidates(&pool, 4);
+        assert_eq!(picked, vec![1, 2, 3, 4]);
     }
 }
