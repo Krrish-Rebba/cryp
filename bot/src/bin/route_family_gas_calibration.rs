@@ -24,6 +24,21 @@ const BALANCER_V2_VAULT: &str = "0xBA12222222228d8Ba445958a75a0704d566BF2C8";
 const ANVIL_THROW_AWAY_KEY: &str =
     "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 const ANVIL_OWNER_ADDR: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+const UNI_V2_ROUTER: &str = "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24";
+const UNI_V3_SWAP_ROUTER_02: &str = "0x2626664c2603336E57B271c5C0b26F421741e481";
+const AERO_V2_ROUTER: &str = "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43";
+const AERO_CL_ROUTER: &str = "0xBE6D8f0d05cC4be24d5167a3eF062215bE6D18a5";
+
+fn swap_router_for_protocol(s: &str) -> Result<Address> {
+    let addr = match s {
+        "UniswapV2" => UNI_V2_ROUTER,
+        "UniswapV3" => UNI_V3_SWAP_ROUTER_02,
+        "AerodromeV2" => AERO_V2_ROUTER,
+        "AerodromeCL" => AERO_CL_ROUTER,
+        other => anyhow::bail!("Unsupported protocol {other}"),
+    };
+    Ok(Address::from_str(addr)?)
+}
 
 sol! {
     #[sol(rpc)]
@@ -491,10 +506,10 @@ async fn main() -> Result<()> {
         eligible_pools.iter().map(|p| (p.pool.clone(), p)).collect();
     let selected = select_calibration_routes(&eligible_pools, &borrowable);
 
-    // Collect all unique routers to approve once on FlashArbExecutor.
+    // Collect all 4 canonical swap routers to approve once on FlashArbExecutor.
     let mut routers: BTreeSet<Address> = BTreeSet::new();
-    for p in &eligible_pools {
-        routers.insert(Address::from_str(&p.router_or_quoter)?);
+    for proto in ["UniswapV2", "UniswapV3", "AerodromeV2", "AerodromeCL"] {
+        routers.insert(swap_router_for_protocol(proto)?);
     }
 
     // Spawn ephemeral local Anvil fork at exact snapshot block.
@@ -537,13 +552,23 @@ async fn main() -> Result<()> {
             }),),
         )
         .await?;
-    let d_rcpt: serde_json::Value = anvil
-        .raw_request("eth_getTransactionReceipt".into(), (d_hash,))
-        .await?;
+    let mut d_rcpt = serde_json::Value::Null;
+    for _ in 0..80 {
+        if let Ok(r) = anvil
+            .raw_request::<_, serde_json::Value>("eth_getTransactionReceipt".into(), (d_hash.clone(),))
+            .await
+        {
+            if !r.is_null() {
+                d_rcpt = r;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let exec_addr = Address::from_str(
         d_rcpt["contractAddress"]
             .as_str()
-            .context("Missing contractAddress from deploy receipt")?,
+            .with_context(|| format!("Missing contractAddress from deploy receipt: {d_rcpt}"))?,
     )?;
     for r in &routers {
         let cd = IFlashArbExecutorAdminGc::setApprovedRouterCall {
@@ -596,14 +621,14 @@ async fn main() -> Result<()> {
         let b_dec = token_decs[&rt.borrow_symbol];
         let s1 = SwapLegSpec {
             kind: to_dex_kind(&p1.protocol)?,
-            router: Address::from_str(&p1.router_or_quoter)?,
+            router: swap_router_for_protocol(&p1.protocol)?,
             factory: Address::from_str(&p1.factory)?,
             fee_or_tick_spacing: p1.fee_or_tick_spacing,
             stable: p1.stable,
         };
         let s2 = SwapLegSpec {
             kind: to_dex_kind(&p2.protocol)?,
-            router: Address::from_str(&p2.router_or_quoter)?,
+            router: swap_router_for_protocol(&p2.protocol)?,
             factory: Address::from_str(&p2.factory)?,
             fee_or_tick_spacing: p2.fee_or_tick_spacing,
             stable: p2.stable,
@@ -664,29 +689,39 @@ async fn main() -> Result<()> {
                     .raw_request::<_, String>("eth_sendTransaction".into(), (tx_obj,))
                     .await
                 {
-                    Ok(th) => match anvil
-                        .raw_request::<_, serde_json::Value>(
-                            "eth_getTransactionReceipt".into(),
-                            (th,),
-                        )
-                        .await
-                    {
-                        Ok(rcpt) if !rcpt.is_null() => {
-                            let ok = rcpt
+                    Ok(th) => {
+                        let mut rcpt_found = serde_json::Value::Null;
+                        for _ in 0..40 {
+                            if let Ok(r) = anvil
+                                .raw_request::<_, serde_json::Value>(
+                                    "eth_getTransactionReceipt".into(),
+                                    (th.clone(),),
+                                )
+                                .await
+                            {
+                                if !r.is_null() {
+                                    rcpt_found = r;
+                                    break;
+                                }
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                        if !rcpt_found.is_null() {
+                            let ok = rcpt_found
                                 .get("status")
                                 .and_then(|v| v.as_str())
                                 .map(|s| s == "0x1");
-                            let gu = parse_hex_u64(rcpt.get("gasUsed"));
+                            let gu = parse_hex_u64(rcpt_found.get("gasUsed"));
                             let rr = if ok == Some(false) {
                                 Some("reverted (status=0x0)".to_string())
                             } else {
                                 None
                             };
                             (ok, gu, rr)
+                        } else {
+                            (None, None, Some("receipt timeout on Anvil".to_string()))
                         }
-                        Ok(_) => (None, None, Some("null receipt".to_string())),
-                        Err(e) => (Some(false), None, Some(e.to_string())),
-                    },
+                    }
                     Err(e) => (Some(false), None, Some(e.to_string())),
                 };
 
