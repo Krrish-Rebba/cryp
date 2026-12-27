@@ -1,0 +1,68 @@
+{
+  "chain_id": 8453,
+  "phase": "0.8.0.2.7",
+  "title": "Master Validation Gate & Pre-Extended-Collection Readiness Summary",
+  "readiness_verdict": "IDENTITY_AND_PARITY_GATES_PASSED_COLLECTION_AWAITING_USER_GO",
+  "validated_prerequisites": {
+    "smoke_benchmark_500_blocks": {
+      "artifact": "reports/phase_0_8_0_2_2_5_1_smoke_benchmark.json",
+      "status": null,
+      "blocks_reconstructed": null,
+      "historical_fees_ok": null,
+      "historical_fees_total": null
+    },
+    "expanded_registry": {
+      "artifact": "reports/phase_0_8_0_2_5_1_expanded_market_universe_corrected.json",
+      "snapshot_block": 75919691,
+      "tokens_verified": 8,
+      "pools_validated": 92,
+      "eligible_directional_routes": 1152
+    },
+    "second_provider_quote_agreement_v3": {
+      "artifact": "reports/phase_0_8_0_2_6_2_protocol_stratified_eval_v3.json",
+      "combos_sampled": 15,
+      "combos_available": 15,
+      "exact_matches": 48,
+      "total_checks": 48,
+      "mismatches": 0,
+      "failures": 0
+    },
+    "aerodrome_fee_to_quote_parity_v4": {
+      "artifact": "reports/phase_0_8_0_2_6_3_pool_identity_and_fee_parity.json",
+      "exact_matches": 18,
+      "total_checks": 18,
+      "live_dynamic_fee_changes_verified": 2
+    },
+    "univ3_and_pool_identity_v5": {
+      "artifact": "reports/phase_0_8_0_2_6_4_univ3_runtime_identity.json",
+      "verified_count": 276,
+      "total_checks": 276,
+      "univ3_verified": 126,
+      "univ3_template_len_bytes": 22142,
+      "univ3_masked_template_hash": "0x625b6d8f5997d0c283ff977419660c618cb36c48553129d0ecbb8c7bcde0c9ca"
+    },
+    "aerodrome_reproducible_builds_v4_ci": {
+      "artifact": "reports/phase_0_8_0_2_6_12_range_integrity_audit.json",
+      "overall_status": "LOCAL_REPRODUCTION_VERIFIED",
+      "ci_workflow_run_id": 52143368652,
+      "main_ci_run_id": 52143368777,
+      "aerodrome_v2_unexplained": 0,
+      "aerodrome_cl_unexplained": 0,
+      "all_3way_immutable_ranges_match": true,
+      "all_zero_overlapping_exclusions": true
+    }
+  },
+  "open_items_before_live_execution": [
+    "Extended historical Base Mainnet collection (recommended: 1-day / ~43,200-block pilot before 30-day / ~1.296M-block full run).",
+    "Empirical gas measurements for unmeasured route families (UniV2, AeroCL, non-WETH/USDC pairs) via Anvil fork.",
+    "Empirical FX conversion for non-WETH borrow assets (USDC, USDbC, DAI, cbBTC).",
+    "Positive net-profit evidence after actual L1+L2+flash+tax costs (currently 0 profitable candidates)."
+  ],
+  "safety_state": {
+    "dry_run": true,
+    "research_mode": true,
+    "deployed_capital_inr": 0,
+    "live_broadcasting": false,
+    "thirty_day_collection_status": "PAUSED_PENDING_USER_GO_AHEAD"
+  }
+}

@@ -1997,3 +1997,23 @@
   - Explicitly documents that pinned `(block_number, block_hash)` pairs verify archived evidence against independently pinned identifiers (offline verifier, not live-node re-query).
 - **Local Windows Audit Report:** `reports/phase_0_8_0_2_6_12_range_integrity_audit.json` (`exit 0`, `optimize=1`, `7/7` tests passed in `8.232s`, `AerodromeV2: 183 = 119 imm + 64 cbor + 0 unexplained`, `AerodromeCL: 30 = 0 imm + 30 cbor + 0 unexplained`, `3way_imm=True`, `no_overlap=True`, `overall_status = LOCAL_REPRODUCTION_VERIFIED`).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
+
+---
+
+### Step 138 — Phase 0.8.0.2.7: Master Validation Gate & Pre-Extended-Collection Readiness Summary
+- **Preservation Note:** All prior `v1`–`v5` binaries, `v1`–`v4` verifier scripts, archive files, reports, and Steps 125–137 remain untouched. No Rust/Solidity execution code was modified.
+- **Artifact:** `reports/phase_0_8_0_2_7_readiness_summary.json`
+- **Verdict:** **`IDENTITY_AND_PARITY_GATES_PASSED_COLLECTION_AWAITING_USER_GO`**
+- **Passed Gates:**
+  - 500-block Stage A/B smoke benchmark (`phase_0_8_0_2_2_5_1_smoke_benchmark.json`).
+  - Expanded registry (`8` verified tokens, `92` pools, `1,152` directional routes at snapshot `75919691`).
+  - Second-provider quote agreement (`v3`): `48/48` exact-wei across `15/15` protocol combos.
+  - Aerodrome fee-to-quote parity (`v4`): `18/18` exact-wei incl. `2` live dynamic-fee changes.
+  - Pool identity (`v5`): `276/276` (`UniswapV3: 126/126` via canonical `22,142`-byte masked template + `27` `PUSH32` immutables).
+  - Aerodrome V2 & CL local reproducible builds (`v4` offline verifier + Linux CI `52143368652` & main CI `52143368777`): `0` unexplained bytes, `3way_imm=True`, `no_overlap=True`, `LOCAL_REPRODUCTION_VERIFIED`.
+- **Open Items Before Live Execution:**
+  1. Extended historical Base Mainnet collection (recommended: 1-day / ~43,200-block pilot before 30-day / ~1.296M-block full run).
+  2. Empirical gas measurements for unmeasured route families (`UniV2`, `AeroCL`, non-`WETH/USDC`) via Anvil fork.
+  3. Empirical FX conversion for non-`WETH` borrow assets (`USDC`, `USDbC`, `DAI`, `cbBTC`).
+  4. Positive net-profit evidence after actual L1+L2+flash+tax costs (`0` profitable candidates to date).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, extended collection remains paused pending user go-ahead.
