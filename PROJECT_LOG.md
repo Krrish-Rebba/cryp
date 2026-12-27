@@ -1948,3 +1948,17 @@
   - **`AerodromeV2` (`Pool.sol:Pool`, `solc 0.8.19+commit.7dd6d404`):** `21,057` bytes, `total_diffs = 183` (`compiler_immutableReferences = 119`, `sourcify_cborAuxdata = 64`, **`unexplained = 0`**) → **`LOCAL_REPRODUCTION_VERIFIED`**.
   - **`AerodromeCL` (`contracts/core/CLPool.sol:CLPool`, `solc 0.7.6+commit.7338295f`):** `24,279` bytes, `total_diffs = 30` (`compiler_immutableReferences = 0`, `sourcify_cborAuxdata = 30`, **`unexplained = 0`**) → **`LOCAL_REPRODUCTION_VERIFIED`**.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
+
+---
+
+### Step 135 — Phase 0.8.0.2.6.10: Hardened Fail-Closed Offline Reproduction Verifier (`v2`)
+- **Preservation Note:** Existing `scripts/verify_aerodrome_reproduction.py` (`v1`), `reports/phase_0_8_0_2_6_9_standalone_reproduction_audit.json`, all prior reports (`0.8.0.2.6`–`0.8.0.2.6.8`), archive files, Rust/Solidity source code, and Steps 125–134 remain completely untouched.
+- **New Artifacts:**
+  - `scripts/verify_aerodrome_reproduction_v2.py` — **zero `assert` statements** (all validations use `require()` raising `VerificationError` / returning non-zero even under `python -O` / `PYTHONOPTIMIZE=1`); explicitly reads & SHA-256-hashes **all `6` input files** (incl. `phase_0_8_0_2_6_7_reproducible_build_audit.json`); validates **all `6` historical `eth_getCode` responses** (address, blockHash, request/response ID, hex validity, Keccak-256, and byte-for-byte equality across all `3` windows); validates full 51-byte Solidity CBOR metadata layout (`a264697066735822` + `1220` CIDv0 + `64736f6c6343` + semver + `0x0033` length suffix) in both local and historical bytecode.
+  - `scripts/test_verify_aerodrome_reproduction_v2.py` — `5` regression tests covering normal Python & `python -O`, corrupted archive SHA-256, missing RPC response, altered bytecode, and wrong compiler SHA-256.
+  - `reports/phase_0_8_0_2_6_10_hardened_reproduction_audit.json` (SHA-256 `0x67b108e1dafbfa48058c98f6bd98730cd55f51c8b3a4ac4a07b3a7ccb75ca9ff`).
+- **Verification Results:**
+  - Python version: `3.15.2`
+  - `python -O scripts/verify_aerodrome_reproduction_v2.py`: **`exit 0`** (`python_optimize_flag = 1`, `network_calls_made = 0`, `all_6_historical_getcode_checks = 6/6`, `AerodromeV2: 183 = 119 imm + 64 cbor + 0 unexplained`, `AerodromeCL: 30 = 0 imm + 30 cbor + 0 unexplained`, `overall_status = LOCAL_REPRODUCTION_VERIFIED`).
+  - `python scripts/test_verify_aerodrome_reproduction_v2.py -v`: **`exit 0`** (`5 / 5` passed in `10.423s`).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
