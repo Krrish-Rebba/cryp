@@ -1710,3 +1710,29 @@
 - **Corrective Report:** `reports/phase_0_8_0_2_5_1_expanded_market_universe_corrected.json` (original `reports/phase_0_8_0_2_5_expanded_market_universe.json` preserved untouched).
   - Exact snapshot block `75919691`: `92` validated pools (`0` lookup failures, `4` excluded), `1,152` directional routes, `8/8` tokens `symbol_lookup_status=OK` / `symbol_matches_expected=true` / `balancer_balance_status=OK`, `balancer_fee_lookup_status=OK` (`0`), `l1_fee_method=EXACT_ENCODED_SIGNED_EIP1559_ENVELOPE`, `66` routes evaluated (`132` attempts, `1` quote failure), `0` positive-gross, `0` positive-net at `0 gwei`, `0` incomplete cost rows.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
+
+---
+
+### Step 125 — Phase 0.8.0.2.6: Multi-Window Route Evaluation & Second-RPC Cross-Verification
+- **Phase 0.8.0.2.5.1 Qualifications Preserved:**
+  1. Signed EIP-1559 envelope is **representative** (`REPRESENTATIVE_SIGNED_EIP1559_ENVELOPE` — throwaway key, dummy recipient, nonce=`1`), not the exact production signed transaction.
+  2. L2 fee at `0 gwei` excludes priority fee and uses route-family references where measured (`UniV2 / AeroCL / non-WETH-USDC` remain provisional `396,040`).
+  3. Tokens failing on-chain symbol lookup or mismatching expected symbol are now **strictly excluded** from route eligibility in `multiblock_route_eval.rs`.
+  4. Balancer flash-loan fee (`0` at block `75919691`) is queried freshly at every evaluation block; never hardcoded globally.
+- **Code Commit:** `2a54156` (`bot/src/bin/multiblock_route_eval.rs`, separate from this research-artifact commit)
+- **CI Run:** `52112417199` (`Rust Test Suite`: passed in 1m21s, `Foundry Test Suite`: passed in 22s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --bin multiblock_route_eval --locked --offline`: `2 / 2` passed (`190` total workspace tests expected).
+  - `cargo build --release --locked --offline --bin multiblock_route_eval`: passed with zero warnings.
+- **Evaluation Report:** `reports/phase_0_8_0_2_6_multiblock_route_eval.json` (all prior reports preserved untouched).
+  - **Providers:** Primary `https://base-mainnet.public.blastapi.io`; Independent secondary `https://base-rpc.publicnode.com`.
+  - **Registry Loaded:** `8 / 8` strictly eligible tokens (`0` excluded), `92` pools, `1,152` eligible routes, `22` round-robin routes sampled per block across all `11` pairs.
+  - **3 Separated Historical Windows (`75917691`, `75918691`, `75919691`):**
+    - `early_window_minus_2000` (`75917691`): `baseFee=5,000,000`, `balancer_fee=OK (0)`, `22/22` quote pairs ok (`0` fail, `0` skips, `0` pos-gross).
+    - `middle_window_minus_1000` (`75918691`): `baseFee=5,000,000`, `balancer_fee=OK (0)`, `22/22` quote pairs ok (`0` fail, `0` skips, `0` pos-gross).
+    - `late_window_snapshot` (`75919691`): `baseFee=5,000,000`, `balancer_fee=OK (0)`, `22/22` quote pairs ok (`0` fail, `0` skips, `0` pos-gross).
+  - **Totals:** `66 / 66` successful exact-block quote pairs (`0` failed, `0` zero-output skipped, `0` unavailable state skipped), `0` positive-gross, `0` cost-complete, `0` positive-net at `0 gwei`, `0` execution-simulated.
+  - **Independent Second-Provider Checks (`https://base-rpc.publicnode.com`):** **`6 / 6` exact-wei matches on both legs** (`0` mismatches, `0` failures).
+- **Limitations:** 3 separated single-block windows over a bounded stratified sample (`22` of `1,152` routes/block); not a full contiguous 30-day replay. Does not claim Base arbitrage is unprofitable generally.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
