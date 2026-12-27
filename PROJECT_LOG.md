@@ -1691,3 +1691,22 @@
     - `positive_gross_candidates_count: 0`, `positive_net_candidates_0_gwei_count: 0` (using calibrated `396,040` gas median + signed-tx-sized L1 fee).
 - **Limitations:** Single-block snapshot over a bounded stratified sample (`66` of `1,152` routes); not a multi-block historical replay. Does not establish profitability or non-profitability of Base arbitrage generally.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
+
+---
+
+### Step 124 — Phase 0.8.0.2.5.1: Corrective Cost-Model & Auditability Patch for Expanded Market Universe
+- **Code Commit:** `81cef6c` (`bot/src/bin/expanded_market_universe.rs`, separate from this research-artifact commit)
+- **CI Run:** `52110517255` (`Rust Test Suite`: passed in 1m6s, `Foundry Test Suite`: passed in 28s)
+- **Local Verification:**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo test --workspace --locked --offline`: `188` passed, `0` failed, `0` ignored (3 new tests: `test_missing_balancer_fee_or_l1_fee_fails_closed`, `test_signed_eip1559_envelope_matches_phase_0_8_0_2_4_1_structure`, `test_pair_tokens_match_rejects_mismatched_pool`).
+  - `cargo build --release --locked --offline --bin expanded_market_universe`: passed with zero warnings.
+- **Implemented Corrections (`bot/src/bin/expanded_market_universe.rs`):**
+  1. **Fail-closed Balancer fee lookup:** removed `.unwrap_or(0)`; added `balancer_fee_lookup_status`, `balancer_fee_pct_e18`, `balancer_fee_error`, and pure helper `evaluate_weth_net_profit()` returning `(None, None, None)` when Balancer fee, L2 fee, or L1 fee is missing.
+  2. **Exact signed EIP-1559 envelope for L1 fee estimation:** removed `vec![0xab; 560]` dummy payload and `CALIBRATED_SIGNED_TX_L1_FALLBACK_WEI`; reused `shared::calldata::encode_execute_arbitrage_multi` inside a real offline signed EIP-1559 transaction envelope (`TxEnvelope::Eip1559`) queried at exact snapshot block hash (`l1_fee_method: "EXACT_ENCODED_SIGNED_EIP1559_ENVELOPE"`).
+  3. **Qualified gas assumptions:** explicitly labelled `396,040` as `PROVISIONAL_COMMON_ESTIMATE_FROM_PHASE_0_8_0_2_4_1_WETH_USDC_FORK_MEDIAN` and added `protocol_gas_references` reporting measured Phase `0.8.0.2.4.1` fork stats separately (`UniV3->UniV3`: `n=4, p50=338,338`; `AeroV2->UniV3`: `n=12, p50=396,040`; `UniV3->AeroV2`: `n=5, p50=434,612`; `UniV2 / AeroCL / non-WETH-USDC`: `n=0, UNMEASURED_PROVISIONAL_ESTIMATE`).
+  4. **Auditable token & pair checks:** added `symbol_lookup_status`, `symbol_matches_expected`, `symbol_error`, `balancer_balance_status`, `balancer_balance_error`, and `Option<String>` balance (`None` on failure, never fabricated `0`), plus `pair_tokens_match(tk0, tk1, addr_a, addr_b)` validation on all discovered pools.
+  5. **Accurate verification terminology:** renamed `independently_verified_rpc` → `exact_block_rpc_quote_completed` (same-provider exact-block RPC quote completion, not independent-provider or execution verification).
+- **Corrective Report:** `reports/phase_0_8_0_2_5_1_expanded_market_universe_corrected.json` (original `reports/phase_0_8_0_2_5_expanded_market_universe.json` preserved untouched).
+  - Exact snapshot block `75919691`: `92` validated pools (`0` lookup failures, `4` excluded), `1,152` directional routes, `8/8` tokens `symbol_lookup_status=OK` / `symbol_matches_expected=true` / `balancer_balance_status=OK`, `balancer_fee_lookup_status=OK` (`0`), `l1_fee_method=EXACT_ENCODED_SIGNED_EIP1559_ENVELOPE`, `66` routes evaluated (`132` attempts, `1` quote failure), `0` positive-gross, `0` positive-net at `0 gwei`, `0` incomplete cost rows.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending reviewer approval.
