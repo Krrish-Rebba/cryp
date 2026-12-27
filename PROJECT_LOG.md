@@ -1373,38 +1373,6 @@
 
 ---
 
-### Step 115 — Phase 0.8.0.2.2.3: Historical Dynamic Fee Reconstruction, Duplicate Log-Key Rejection, and Quote Parity
-- **Code Commit:** `9a2eaa0`
-- **CI Run:** `52077481769` (`Rust Test Suite`: passed in 1m33s, `Foundry Test Suite`: passed in 25s)
-- **Local Verification:**
-  - `cargo fmt --all -- --check`: passed.
-  - `cargo test --workspace --locked --offline`: `169` passed, `0` failed, `0` ignored.
-  - `cargo build --release --locked --offline --bin phase_0_8_research`: passed.
-- **Root-Cause Proof on Previous Mismatches (`0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59`):**
-  - Queried `pool.fee()` (`0xddca3f43`) directly on Base Mainnet (`https://base-mainnet.public.blastapi.io`):
-    - Block `75828272` (baseline): `fee = 115` (`0x73`, `1.15 bps`).
-    - Block `75828445`: `fee = 146` (`0x92`, `1.46 bps`, `+31` pips) -> `local_out = 10,000,075,811,725,642 == rpc_out` (`diff = 0`).
-    - Block `75828573`: `fee = 146` (`0x92`, `1.46 bps`, `+31` pips) -> `local_out = 9,999,818,339,062,514 == rpc_out` (`diff = 0`).
-- **Implemented Fixes (`bot/src/bin/phase_0_8_research.rs`):**
-  - `sort_logs_canonical`: Now rejects duplicate `(block_number, transaction_index, log_index)` keys (covered by `test_canonical_log_ordering_rejects_missing_indices`).
-  - Batch-fetches per-block historical dynamic fees (`AerodromeCL.fee()`, `AerodromeV2` `factory.getFee(pool, stable)`) across all reconstructed blocks (`(from_block + 1)..=to_block`) using `BatchRequest` in chunks of 100.
-  - Fails closed when a block-pool dynamic fee lookup is unavailable (`incomplete_tick_or_unavailable_skips`) rather than silently reusing the baseline fee.
-  - Reports `stage_a_dynamic_fee_lookups`, `stage_a_dynamic_fee_changes_detected`, and `stage_a_dynamic_fee_unavailable`, keeping baseline parity strictly separate from historical candidate parity.
-- **500-Block Base Mainnet Smoke Benchmark (`reports/phase_0_8_0_2_2_smoke_benchmark.json`, `75834481..=75834981`, `https://base-mainnet.public.blastapi.io`):**
-  - **Baseline Parity (block `75834481`, 24 legs):** `24 / 24` exact-wei matches (`parity_max_diff_bps_x100: 0`).
-  - **Stage A:** `500` blocks reconstructed (`119` decoded events, `stage_a_state_reconstruction_ok: true`), `8 / 8` spot-check validations matched (`0` mismatches).
-  - **Dynamic Fee Reconstruction (honest coverage disclosure):** `stage_a_dynamic_fee_lookups: 3,500` (`500` blocks × `7` dynamic-fee pools), `stage_a_dynamic_fee_changes_detected: 157`, `stage_a_dynamic_fee_unavailable: 2,313` (unretried 100-call `eth_call` batches hit transient/rate-limit errors; Stage B failed closed with `incomplete_tick_or_unavailable_skips: 157,264` in each direction rather than reusing baseline fees).
-  - **Stage B Historical RPC Candidate Parity (10 sampled candidates across both WETH and USDC directions, including `AerodromeCL` `0xb2cc22...` at block `75834815`):**
-    - `stage_b_rpc_exact_matches: 10`, `stage_b_rpc_mismatches: 0`, `stage_b_rpc_positive_gross_confirmed: 10`, `stage_b_rpc_failures: 0`, `stage_b_rpc_skipped_dependency: 0`.
-  - **20-Batch JSON-RPC Benchmarks (`3,600` total requests, `0` partial failures, `0` rate-limit errors):**
-    - `batch_size=10` (`20` batches): `p95=461`, `p99=480 ms`, `14 rps`.
-    - `batch_size=20` (`20` batches): `p95=396`, `p99=417 ms`, `20 rps`.
-    - `batch_size=50` (`20` batches): `p95=549`, `p99=570 ms`, `25 rps`.
-    - `batch_size=100` (`20` batches): `p95=467`, `p99=493 ms`, `29 rps`.
-- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains blocked pending bounded retry/pacing on dynamic-fee batches and reviewer sign-off.
-
----
-
 ### Step 114 — Phase 0.8.0.2.2.2: Verification Semantics, Strict Log Ordering, Both-Direction RPC Candidate Parity, and 20-Batch Nearest-Rank Percentiles
 - **Code Commit:** `685e505`
 - **CI Run:** `52075372098` (`Rust Test Suite`: passed in 1m9s, `Foundry Test Suite`: passed in 25s)
