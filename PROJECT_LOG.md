@@ -1937,3 +1937,14 @@
     - `total_diff_bytes_inside_declared = 30` (`1` `cborAuxdata` range `[24226, 24277]`; all `24,226` executable bytes 100% identical).
     - **`unexplained_diff_bytes_outside_declared = 0` → `SOURCIFY_VERIFIED` + `LOCAL_REPRODUCTION_VERIFIED`.**
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
+
+---
+
+### Step 134 — Phase 0.8.0.2.6.9: Standalone Offline Byte-by-Byte Reproduction Verifier & Audit Report
+- **Preservation Note:** Existing `v1`–`v5` Rust/Solidity code, fixtures, all prior reports (`0.8.0.2.6`–`0.8.0.2.6.8`), archive files, and Steps 125–133 remain completely untouched. No trading engine or execution code was modified.
+- **Standalone Offline Verifier Script:** `scripts/verify_aerodrome_reproduction.py` (`network_calls_made = 0`; consumes only `reports/archive/*` and `reports/phase_0_8_0_2_6_7_complete_raw_rpc_evidence.json`; exits non-zero on any unexplained byte outside validated exclusions).
+- **Machine-Readable Audit Report:** `reports/phase_0_8_0_2_6_9_standalone_reproduction_audit.json` (contains exact compiler invocation, binary SHA-256 & version string, all 4 archive SHA-256 verifications, local/historical SHA-256 & Keccak-256, separate `compiler_immutableReferences` and `sourcify_cborAuxdata` exclusion tables with CBOR `0xa26469706673` magic-header validation, and the **complete list of all `183` + `30` = `213` differing byte offsets**).
+- **Verified Results (Exit Code `0`):**
+  - **`AerodromeV2` (`Pool.sol:Pool`, `solc 0.8.19+commit.7dd6d404`):** `21,057` bytes, `total_diffs = 183` (`compiler_immutableReferences = 119`, `sourcify_cborAuxdata = 64`, **`unexplained = 0`**) → **`LOCAL_REPRODUCTION_VERIFIED`**.
+  - **`AerodromeCL` (`contracts/core/CLPool.sol:CLPool`, `solc 0.7.6+commit.7338295f`):** `24,279` bytes, `total_diffs = 30` (`compiler_immutableReferences = 0`, `sourcify_cborAuxdata = 30`, **`unexplained = 0`**) → **`LOCAL_REPRODUCTION_VERIFIED`**.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection remains paused pending independent review.
