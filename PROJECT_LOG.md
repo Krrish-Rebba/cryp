@@ -2121,3 +2121,20 @@
 - **Local Verification:** `cargo fmt --all -- --check` passed (`exit 0`); `cargo test --workspace --locked`: `212 passed, 0 failed` (incl. `4/4` `fx_evidence::tests`); `cargo build --release --locked --bin phase_0_8_0_2_9_fx_validation`: passed (`exit 0`).
 - **CI Note:** `.github/workflows/ci.yml` triggers only on `push` / `pull_request` to `main`; no feature-branch CI run was triggered for `696fe0c`.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, branch unmerged pending independent review.
+
+---
+
+### Step 145 — Phase 0.8.0.2.10: Multi-Block Historical FX Validation (Base Mainnet)
+- **Branch / Draft PR:** `feat/phase-0-8-0-2-9-fx-cost-model` (Draft PR `#1`, unmerged).
+- **Prior Draft PR CI Verified:** Run `52231760106` passed on `10362f7` (`Rust Test Suite`: passed in 1m20s; `Foundry Test Suite`: passed in 10m22s).
+- **Code Commit:** `2854955` (`bot/src/bin/phase_0_8_0_2_10_multiblock_fx_validation.rs`).
+- **Report:** `reports/phase_0_8_0_2_10_multiblock_fx_validation.json` (5 historical Base Mainnet blocks: `75915691`, `75916691`, `75917691`, `75918691`, `75919691`; `rpc_chain_id_verified = 8453` at every block; pinned hashes matched for `75917691`, `75918691`, `75919691`; `all_offline_replays_verified = true`).
+- **No-Interpolation Guarantee:** Each block is independently verified and replayed from its own recorded `FxPoolQuote` evidence. Zero stale carry-forward or interpolation.
+- **Cross-Block Asset Stability Summary:**
+  - `WETH`: `5/5`, `STABLE_VERIFIED`, drift `0` bps, max conservative spread `0` bps, replay `5/5`.
+  - `USDC`: `5/5`, `STABLE_VERIFIED`, drift `26` bps (`1,590,571,500`–`1,594,858,650`), max conservative spread `20` bps, max intra-pool impact `0` bps, max cross-pool dispersion `176` bps, pools `4/4` (`5/5` each), replay `5/5`.
+  - `cbBTC`: `5/5`, `STABLE_VERIFIED`, drift `5` bps (`3,182,800`–`3,184,550`), max conservative spread `45` bps, max intra-pool impact `46` bps, max cross-pool dispersion `140` bps, pools `4/4` (`5/5` each), replay `5/5`.
+  - `USDbC`: `5/5`, `STABLE_VERIFIED`, drift `30` bps (`1,586,430,000`–`1,591,330,200`), max conservative spread `38` bps, max intra-pool impact `191` bps, max cross-pool dispersion `76` bps, pools `3/4` (`5/5` each; `0xe584...009d` rejected `0/5`), replay `5/5`.
+  - `DAI`: `0/5`, `UNAVAILABLE_FAILED_CLOSED`, all `4` `DAI/WETH` pools rejected `0/5` across all 5 blocks.
+- **Local Verification:** `cargo fmt --all -- --check` passed (`exit 0`); `cargo test --bin phase_0_8_0_2_10_multiblock_fx_validation --locked`: `3/3` passed (stale block, wrong hash, missing/zero/bad-provenance, quote-reordering determinism, stability classification); `cargo build --release --locked --bin phase_0_8_0_2_10_multiblock_fx_validation`: passed (`exit 0`, zero binary warnings).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, no collection pilot started.
