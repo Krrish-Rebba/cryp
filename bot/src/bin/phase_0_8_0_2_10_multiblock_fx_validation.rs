@@ -23,7 +23,7 @@ const EXAMPLE_L1_FEE_WEI: u128 = 1_207_094_229;
 const STABILITY_DRIFT_LIMIT_BPS: u64 = 500;
 const STABILITY_CONSERVATIVE_SPREAD_LIMIT_BPS: u64 = 500;
 
-/// Default 5 historical Base Mainnet blocks spanning 4,000 blocks (~2.2h at 2s/block).
+/// Default 5 historical Base Mainnet blocks spanning 4,000 blocks (~13.3m at actual 0.2s/block).
 /// Blocks 75917691, 75918691, and 75919691 are independently pinned to prior phase hashes.
 const DEFAULT_BLOCKS: [u64; 5] = [75915691, 75916691, 75917691, 75918691, 75919691];
 
@@ -701,7 +701,7 @@ async fn main() -> Result<()> {
         blocks_requested: blocks,
         blocks_completed: snapshots.len(),
         stability_policy: format!(
-            "HEURISTIC ONLY (not a market-wide stability guarantee): STABLE_VERIFIED requires verified on all sampled blocks, median cross-block drift <= {STABILITY_DRIFT_LIMIT_BPS} bps, and max conservative-over-median spread <= {STABILITY_CONSERVATIVE_SPREAD_LIMIT_BPS} bps. Five closely spaced blocks (~2.2 hours on Base) do not prove stability across multiple days or liquidity regimes."
+            "HEURISTIC ONLY (not a market-wide stability guarantee): STABLE_VERIFIED requires verified on all sampled blocks, median cross-block drift <= {STABILITY_DRIFT_LIMIT_BPS} bps, and max conservative-over-median spread <= {STABILITY_CONSERVATIVE_SPREAD_LIMIT_BPS} bps. Interpret strictly using actual block timestamps and count."
         ),
         price_source_independence_note: "Distinct pool contracts (e.g., multiple Uniswap V3 fee tiers on the same protocol/pair) share correlated on-chain arbitrage flow and protocol/RPC dependencies; they are NOT genuinely independent price sources such as external oracles or separate venues.".to_string(),
         cost_provenance_disclosure: "Historical Base blocks using CostProvenance::HypotheticalScenario for example conversions; not actual executed trade costs.".to_string(),
@@ -902,6 +902,34 @@ mod tests {
                 .unwrap()
         );
 
+        // chain_id mismatch fails.
+        let mut bad_chain = valid_fx.clone();
+        bad_chain.chain_id = 1;
+        assert!(!verify_offline_replay(
+            BASE_CHAIN_ID,
+            b1,
+            h1,
+            &weth(),
+            &usdc(),
+            &quotes,
+            &bad_chain
+        )
+        .unwrap());
+
+        // block_number mismatch fails.
+        let mut bad_block = valid_fx.clone();
+        bad_block.block_number = b1 + 1;
+        assert!(!verify_offline_replay(
+            BASE_CHAIN_ID,
+            b1,
+            h1,
+            &weth(),
+            &usdc(),
+            &quotes,
+            &bad_block
+        )
+        .unwrap());
+
         // Block hash mismatch fails.
         let mut bad_hash = valid_fx.clone();
         bad_hash.block_hash = B256::repeat_byte(0x44);
@@ -952,6 +980,48 @@ mod tests {
                 .unwrap()
         );
 
+        // quote_raw_per_whole_base (median) mismatch fails.
+        let mut bad_median = valid_fx.clone();
+        bad_median.quote_raw_per_whole_base += U256::from(1u8);
+        assert!(!verify_offline_replay(
+            BASE_CHAIN_ID,
+            b1,
+            h1,
+            &weth(),
+            &usdc(),
+            &quotes,
+            &bad_median
+        )
+        .unwrap());
+
+        // conservative_max_quote_raw_per_whole_base mismatch fails.
+        let mut bad_cons = valid_fx.clone();
+        bad_cons.conservative_max_quote_raw_per_whole_base += U256::from(1u8);
+        assert!(!verify_offline_replay(
+            BASE_CHAIN_ID,
+            b1,
+            h1,
+            &weth(),
+            &usdc(),
+            &quotes,
+            &bad_cons
+        )
+        .unwrap());
+
+        // source_pools mismatch fails.
+        let mut bad_pools = valid_fx.clone();
+        bad_pools.source_pools.reverse();
+        assert!(!verify_offline_replay(
+            BASE_CHAIN_ID,
+            b1,
+            h1,
+            &weth(),
+            &usdc(),
+            &quotes,
+            &bad_pools
+        )
+        .unwrap());
+
         // Intra-pool max impact mismatch fails.
         let mut bad_impact = valid_fx.clone();
         bad_impact.intra_pool_max_impact_bps = Some(999);
@@ -977,6 +1047,20 @@ mod tests {
             &usdc(),
             &quotes,
             &bad_sorted
+        )
+        .unwrap());
+
+        // cross_pool_dispersion_bps mismatch fails.
+        let mut bad_disp = valid_fx.clone();
+        bad_disp.cross_pool_dispersion_bps += 1;
+        assert!(!verify_offline_replay(
+            BASE_CHAIN_ID,
+            b1,
+            h1,
+            &weth(),
+            &usdc(),
+            &quotes,
+            &bad_disp
         )
         .unwrap());
 
