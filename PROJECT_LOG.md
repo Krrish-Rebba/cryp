@@ -2070,3 +2070,104 @@
   - `AerodromeV2->AerodromeCL`: **`492,798`** gas (delta `+1,496,009,126,958,936` wei)
   - The remaining `8` combos (`AerodromeCL->*`, `UniswapV3->*`) had `whale_imbalance_applied = False` (whale swap reverted or timed out inside the ephemeral fork on CL pools); not counted as arb failures or successes.
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 30-day collection paused pending Phase `0.8.0.2.9` (FX & cost model) and Phase `0.8.0.2.10` (1-day pilot).
+
+---
+
+### Step 142 — Phase 0.8.0.2.9: Generic Block-Specific FX Evidence & Cost-Model Validation
+- **Branch:** `feat/phase-0-8-0-2-9-fx-cost-model` (separate branch; `main` untouched).
+- **Code Commit:** `5fac0e2` (`crates/shared/src/fx_evidence.rs`, `crates/shared/src/lib.rs`, `bot/src/bin/phase_0_8_0_2_9_fx_validation.rs`; zero breaking changes to `historical_replay.rs`, `tx_cost.rs`, `tax.rs`, or `exact_execution_cost_validation.rs`).
+- **Local Verification:** `cargo fmt --all -- --check` passed; `cargo test --package shared fx_evidence --locked --offline`: `3 / 3` passed; `cargo build --release --locked --offline --bin phase_0_8_0_2_9_fx_validation`: passed with zero warnings.
+- **Report:** `reports/phase_0_8_0_2_9_fx_cost_validation.json` (Base Mainnet snapshot block `75919691`, `0x4ce09083...`).
+- **Live Results Across All `5` Borrowable Assets (`verified = 4/5`, `failed_closed = 1/5`):**
+  - **`WETH` (18 dec): `VERIFIED`** — exact `1:1` identity (`1e18`), example cost `2,108,937,094,229` wei.
+  - **`USDC` (6 dec): `VERIFIED`** — `4` independent pools, dispersion `136` bps, max intra-pool impact `0` bps, example cost `3,355` raw USDC (`ceil`).
+  - **`USDbC` (6 dec): `VERIFIED`** — `3` independent pools, dispersion `39` bps, max intra-pool impact `191` bps, example cost `3,346` raw USDbC (`ceil`).
+  - **`cbBTC` (8 dec): `VERIFIED`** — `4` independent pools, dispersion `127` bps, max intra-pool impact `38` bps, example cost `7` sats (`ceil`).
+  - **`DAI` (18 dec): `FAILED_CLOSED`** (`InsufficientPools { got: 0, required: 2 }`) — all `4` `DAI/WETH` pools quoted `8/8`, and all exceeded the `200 bps` intra-pool impact ceiling at `0.01`/`0.05 WETH` probe size (shallow `DAI/WETH` liquidity on Base). Future follow-up: two-hop `DAI/USDC × USDC/WETH` derivation with explicit path provenance.
+- **Cost Provenance Disclosure:** Example cost conversions use `CostProvenance::HypotheticalScenario` (`421,546` L2 gas at block `baseFee` + `1,207,094,229` wei example L1 fee); not actual executed trade costs.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, 1-day pilot and 30-day collection remain paused pending independent review.
+
+---
+
+### Step 143 — Phase 0.8.0.2.9.1: Wrapped-Native Identity Binding, Conservative Max Rate & Pool Diagnostics
+- **Branch:** `feat/phase-0-8-0-2-9-fx-cost-model` (not merged to `main`).
+- **Preservation Note:** Original `reports/phase_0_8_0_2_9_fx_cost_validation.json` and Step 142 remain untouched.
+- **Code Commit:** `55a1963` (`crates/shared/src/fx_evidence.rs`, `bot/src/bin/phase_0_8_0_2_9_fx_validation.rs`).
+- **Fixes Applied:**
+  1. `convert_eth_wei_to_token_raw_checked` now requires explicit `expected_wrapped_native: &AssetIdentity`, validates `fx.base_asset == *expected_wrapped_native` (exact address, chain, decimals — not just `18` decimals), and restricts `IdentityOneToOne` strictly to `expected_target == expected_wrapped_native` (rejecting `DAI` identity and arbitrary 18-dec base assets).
+  2. Added `conservative_max_quote_raw_per_whole_base` (highest accepted pool rate) on `BlockFxRate` and `converted_token_raw_conservative_max` on `ConvertedCost` alongside the median ceiling conversion.
+  3. Added per-pool `pool_diagnostics` capturing exact `small_out_raw`, `large_out_raw`, `intra_pool_impact_bps`, `accepted`, and `rejection_reason`.
+  4. Added explicit `rpc_chain_id_verified == 8453` and `registry_chain_id_verified == 8453` checks before accepting the snapshot.
+- **Report:** `reports/phase_0_8_0_2_9_1_fx_cost_validation_corrected.json` (Base Mainnet snapshot `75919691`, `0x4ce09083...`).
+  - `WETH`: `VERIFIED` (`med=2,108,937,094,229` == `max=2,108,937,094,229` wei).
+  - `USDC`: `VERIFIED` (`med=3,355` vs `max=3,357` raw USDC).
+  - `USDbC`: `VERIFIED` (`med=3,346` vs `max=3,355` raw USDbC).
+  - `cbBTC`: `VERIFIED` (`med=7` vs `max=7` sats).
+  - `DAI`: `FAILED_CLOSED` (`InsufficientPools { got: 0, required: 2 }`): all `4` `DAI/WETH` pools rejected for `INTRA_POOL_IMPACT_EXCEEDED`: `0x7518...590` (`7,655` bps), `0x93e8...8f5` (`628` bps), `0xdcf8...4ef` (`5,299` bps), `0x48ad...8af` (`7,108` bps).
+- **Local Verification:** `cargo fmt --all -- --check` passed; `cargo test --package shared fx_evidence --locked --offline`: `3 / 3` passed; `cargo build --release --locked --offline --bin phase_0_8_0_2_9_fx_validation`: passed with zero warnings.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, branch unmerged pending independent review.
+
+---
+
+### Step 144 — Phase 0.8.0.2.9.2: Conservative Max Rate Across All Accepted Pool Samples
+- **Branch:** `feat/phase-0-8-0-2-9-fx-cost-model` (not merged to `main`).
+- **Preservation Note:** Original `reports/phase_0_8_0_2_9_fx_cost_validation.json`, `reports/phase_0_8_0_2_9_1_fx_cost_validation_corrected.json`, Steps 142–143, and unrelated working-tree files remain untouched.
+- **Code Commit:** `696fe0c` (`crates/shared/src/fx_evidence.rs`).
+- **Defect Fixed:** Previously `derive_block_fx_rate()` derived `conservative_max_quote_raw_per_whole_base` from `selected_rates`, which only contained each pool's smallest-input sample (`samples[0].1`). Now it computes `samples.iter().map(|(_, rate)| *rate).max()` per pool and takes the maximum across all accepted pools.
+- **Median Rule Preserved:** `quote_raw_per_whole_base` (central median) and `cross_pool_dispersion_bps` continue to use each pool's smallest-input accepted sample deterministically (sorted by `(amount_in, rate)`), now explicitly documented.
+- **Regression Test Added:** `test_conservative_max_rate_selects_highest_sample_for_both_orderings` covers:
+  - Case A: larger input yields higher rate (`2030` vs `2000`) -> median `2005`, conservative max `2030`, conservative cost `>=` median cost.
+  - Case B: smaller input yields higher rate (`2030` vs `2000`) -> median `2020`, conservative max `2030`, conservative cost `>=` median cost.
+- **Local Verification:** `cargo fmt --all -- --check` passed (`exit 0`); `cargo test --workspace --locked`: `212 passed, 0 failed` (incl. `4/4` `fx_evidence::tests`); `cargo build --release --locked --bin phase_0_8_0_2_9_fx_validation`: passed (`exit 0`).
+- **CI Note:** `.github/workflows/ci.yml` triggers only on `push` / `pull_request` to `main`; no feature-branch CI run was triggered for `696fe0c`.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, branch unmerged pending independent review.
+
+---
+
+### Step 145 — Phase 0.8.0.2.10: Multi-Block Historical FX Validation (Base Mainnet)
+- **Branch / Draft PR:** `feat/phase-0-8-0-2-9-fx-cost-model` (Draft PR `#1`, unmerged).
+- **Prior Draft PR CI Verified:** Run `52231760106` passed on `10362f7` (`Rust Test Suite`: passed in 1m20s; `Foundry Test Suite`: passed in 10m22s).
+- **Code Commit:** `2854955` (`bot/src/bin/phase_0_8_0_2_10_multiblock_fx_validation.rs`).
+- **Report:** `reports/phase_0_8_0_2_10_multiblock_fx_validation.json` (5 historical Base Mainnet blocks: `75915691`, `75916691`, `75917691`, `75918691`, `75919691`; `rpc_chain_id_verified = 8453` at every block; pinned hashes matched for `75917691`, `75918691`, `75919691`; `all_offline_replays_verified = true`).
+- **No-Interpolation Guarantee:** Each block is independently verified and replayed from its own recorded `FxPoolQuote` evidence. Zero stale carry-forward or interpolation.
+- **Cross-Block Asset Stability Summary:**
+  - `WETH`: `5/5`, `STABLE_VERIFIED`, drift `0` bps, max conservative spread `0` bps, replay `5/5`.
+  - `USDC`: `5/5`, `STABLE_VERIFIED`, drift `26` bps (`1,590,571,500`–`1,594,858,650`), max conservative spread `20` bps, max intra-pool impact `0` bps, max cross-pool dispersion `176` bps, pools `4/4` (`5/5` each), replay `5/5`.
+  - `cbBTC`: `5/5`, `STABLE_VERIFIED`, drift `5` bps (`3,182,800`–`3,184,550`), max conservative spread `45` bps, max intra-pool impact `46` bps, max cross-pool dispersion `140` bps, pools `4/4` (`5/5` each), replay `5/5`.
+  - `USDbC`: `5/5`, `STABLE_VERIFIED`, drift `30` bps (`1,586,430,000`–`1,591,330,200`), max conservative spread `38` bps, max intra-pool impact `191` bps, max cross-pool dispersion `76` bps, pools `3/4` (`5/5` each; `0xe584...009d` rejected `0/5`), replay `5/5`.
+  - `DAI`: `0/5`, `UNAVAILABLE_FAILED_CLOSED`, all `4` `DAI/WETH` pools rejected `0/5` across all 5 blocks.
+- **Local Verification:** `cargo fmt --all -- --check` passed (`exit 0`); `cargo test --bin phase_0_8_0_2_10_multiblock_fx_validation --locked`: `3/3` passed (stale block, wrong hash, missing/zero/bad-provenance, quote-reordering determinism, stability classification); `cargo build --release --locked --bin phase_0_8_0_2_10_multiblock_fx_validation`: passed (`exit 0`, zero binary warnings).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, no collection pilot started.
+
+---
+
+### Step 146 — Phase 0.8.0.2.10.1: Full-Struct Offline Replay Equality & Explicit Heuristic Disclosures
+- **Branch / Draft PR:** `feat/phase-0-8-0-2-9-fx-cost-model` (Draft PR `#1`, unmerged).
+- **Preservation Note:** Original `reports/phase_0_8_0_2_10_multiblock_fx_validation.json` and Steps 142–145 remain untouched.
+- **Code Commit:** `6751119` (`bot/src/bin/phase_0_8_0_2_10_multiblock_fx_validation.rs`).
+- **Fixes Applied:**
+  1. `verify_offline_replay()` now checks exact full-struct equality (`replayed == *recorded_fx`) across **every** field of `BlockFxRate` (`chain_id`, `block_number`, `block_hash`, `base_asset`, `quote_asset`, `direction`, `quote_raw_per_whole_base`, `conservative_max_quote_raw_per_whole_base`, `source_pools`, `pool_rates_sorted`, `intra_pool_max_impact_bps`, `cross_pool_dispersion_bps`, `method`).
+  2. Renamed report flag from `all_offline_replays_verified` to `all_offline_replays_full_struct_verified`.
+  3. Added `test_offline_replay_rejects_any_field_mismatch` verifying `Ok(false)` on mutations to `block_hash`, `base_asset.address`, `quote_asset.symbol`, `direction`, `intra_pool_max_impact_bps`, `pool_rates_sorted`, and `method`.
+  4. Explicitly disclosed in `stability_policy` that the `500 bps` threshold over `5` closely spaced blocks (~2.2 hours) is a short-window heuristic, not a market-wide stability guarantee across days/liquidity regimes.
+  5. Added `price_source_independence_note` explicitly distinguishing separate pool contracts (e.g., multiple UniV3 fee tiers) from genuinely independent price sources (external oracles / separate venues).
+- **Report:** `reports/phase_0_8_0_2_10_1_multiblock_fx_validation_corrected.json` (`blocks=5/5`, `all_offline_replays_full_struct_verified=true`, `WETH`/`USDC`/`cbBTC`/`USDbC` `5/5`, `DAI` `0/5` `UNAVAILABLE_FAILED_CLOSED`).
+- **Local Verification:** `cargo fmt --all -- --check` passed (`exit 0`); `cargo test --bin phase_0_8_0_2_10_multiblock_fx_validation --locked`: `4/4` passed; `cargo build --release --locked --bin phase_0_8_0_2_10_multiblock_fx_validation`: passed (`exit 0`, zero binary warnings).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, no collection pilot started.
+
+---
+
+### Step 147 — Phase 0.8.0.2.11: 13-Field Replay Coverage & 7-Day Historical FX Evidence
+- **Branch / Draft PR:** `feat/phase-0-8-0-2-9-fx-cost-model` (Draft PR `#1`, unmerged).
+- **Prior CI Verified:** Run `52237438198` passed on `09ec8eb` (`Rust Test Suite`: 1m43s; `Foundry Test Suite`: 22s).
+- **Code Commit:** `fcb4f4b` (`bot/src/bin/phase_0_8_0_2_10_multiblock_fx_validation.rs`) — expanded `test_offline_replay_rejects_any_field_mismatch` to mutate all **13** fields of `BlockFxRate` (`chain_id`, `block_number`, `block_hash`, `base_asset`, `quote_asset`, `direction`, `quote_raw_per_whole_base`, `conservative_max_quote_raw_per_whole_base`, `source_pools`, `pool_rates_sorted`, `intra_pool_max_impact_bps`, `cross_pool_dispersion_bps`, `method`) and corrected block-time comment (`0.2s/block` on Base, meaning the prior 4,000-block `0.8.0.2.10` window was ~13.3 minutes, not ~2.2 hours).
+- **Report:** `reports/phase_0_8_0_2_11_7day_fx_evidence.json` — **8 daily Base Mainnet blocks** spaced exactly `432,000` blocks (`86,400s` = 24h) apart, spanning **7 full calendar days** (`72895691` on `2026-12-20 12:25:13 UTC` through `75919691` on `2026-12-27 12:25:13 UTC`). `rpc_chain_id_verified = 8453` at every block; `75919691` pinned hash matched; `all_offline_replays_full_struct_verified = true` (`32/32` verified `(block, asset)` pairs).
+- **7-Day Asset Results:**
+  - `WETH`: `8/8`, `STABLE_VERIFIED`, drift `0` bps, spread `0` bps, replay `8/8`.
+  - `USDC`: `8/8`, `VOLATILE_OR_DISPERSED` (real ETH price drift `945` bps: `1,467.55`–`1,606.32`), max conservative spread `29` bps, max intra-pool impact `0` bps, max cross-pool dispersion `139` bps, all `4` pools accepted `8/8`, replay `8/8`.
+  - `cbBTC`: `8/8`, `STABLE_VERIFIED` (drift `472` bps: `3,177,700`–`3,327,900`), max conservative spread `56` bps, max intra-pool impact `125` bps, max cross-pool dispersion `167` bps; pool `0x4c1e...b5aa` accepted `6/8` (others `8/8`), replay `8/8`.
+  - `USDbC`: `8/8`, `VOLATILE_OR_DISPERSED` (drift `940` bps: `1,464.37`–`1,602.08`), max conservative spread `48` bps, max intra-pool impact `193` bps, max cross-pool dispersion `97` bps; `0x3b80...1fd5` accepted `5/8`, `0xe584...009d` rejected `0/8` (others `8/8`), replay `8/8`.
+  - `DAI`: `0/8`, `UNAVAILABLE_FAILED_CLOSED`, all `4` `DAI/WETH` pools rejected `0/8` across all 8 days.
+- **Note on Drift vs. Measurement Consistency:** The `945`/`940` bps cross-block drift for `USDC`/`USDbC` reflects real 7-day ETH/USD price movement, while within-block conservative-over-median spread stayed `<= 56` bps across all verified assets and days. Pool acceptance variability (`0x4c1e...b5aa`: `6/8`, `0x3b80...1fd5`: `5/8`) confirms why per-block pool screening is mandatory.
+- **Local Verification:** `cargo fmt --all -- --check` passed (`exit 0`); `cargo test --bin phase_0_8_0_2_10_multiblock_fx_validation --locked`: `4/4` passed; `cargo build --release --locked --bin phase_0_8_0_2_10_multiblock_fx_validation`: passed (`exit 0`); live 8-block run: `RUN_EXIT=0`.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, no collection pilot started.

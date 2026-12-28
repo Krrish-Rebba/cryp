@@ -1,0 +1,268 @@
+{
+  "chain_id": 8453,
+  "phase": "0.8.0.2.9",
+  "title": "Generic Block-Specific FX & Cost-Model Validation",
+  "rpc_url_redacted": "https://base-mainnet.public.blastapi.io",
+  "block_number": 75919691,
+  "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+  "base_fee_per_gas_wei": 5000000,
+  "assets_evaluated": 5,
+  "assets_verified": 4,
+  "assets_failed_closed": 1,
+  "cost_provenance_disclosure": "Example cost conversions use HypotheticalScenario provenance (421,546 L2 gas at block baseFee + 1,207,094,229 wei example L1 fee) to demonstrate exact decimal/ceiling conversion; they are not actual executed trade costs.",
+  "results": [
+    {
+      "asset": {
+        "chain_id": 8453,
+        "symbol": "WETH",
+        "address": "0x4200000000000000000000000000000000000006",
+        "decimals": 18
+      },
+      "status": "VERIFIED",
+      "error": null,
+      "block_fx_rate": {
+        "chain_id": 8453,
+        "block_number": 75919691,
+        "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+        "base_asset": {
+          "chain_id": 8453,
+          "symbol": "WETH",
+          "address": "0x4200000000000000000000000000000000000006",
+          "decimals": 18
+        },
+        "quote_asset": {
+          "chain_id": 8453,
+          "symbol": "WETH",
+          "address": "0x4200000000000000000000000000000000000006",
+          "decimals": 18
+        },
+        "direction": "IdentityOneToOne",
+        "quote_raw_per_whole_base": "0xde0b6b3a7640000",
+        "source_pools": [],
+        "pool_rates_sorted": [],
+        "intra_pool_max_impact_bps": 0,
+        "cross_pool_dispersion_bps": 0,
+        "method": "identity_one_to_one"
+      },
+      "example_cost_conversion_estimated": {
+        "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+        "block_number": 75919691,
+        "converted_token_raw": 2108937094229,
+        "cost_provenance": "HypotheticalScenario",
+        "eth_cost_wei": 2108937094229,
+        "rounding_mode": "exact_identity",
+        "target_asset": {
+          "address": "0x4200000000000000000000000000000000000006",
+          "chain_id": 8453,
+          "decimals": 18,
+          "symbol": "WETH"
+        }
+      },
+      "quote_attempts": 0,
+      "quote_successes": 0,
+      "quote_failures": 0
+    },
+    {
+      "asset": {
+        "chain_id": 8453,
+        "symbol": "USDC",
+        "address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        "decimals": 6
+      },
+      "status": "VERIFIED",
+      "error": null,
+      "block_fx_rate": {
+        "chain_id": 8453,
+        "block_number": 75919691,
+        "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+        "base_asset": {
+          "chain_id": 8453,
+          "symbol": "WETH",
+          "address": "0x4200000000000000000000000000000000000006",
+          "decimals": 18
+        },
+        "quote_asset": {
+          "chain_id": 8453,
+          "symbol": "USDC",
+          "address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+          "decimals": 6
+        },
+        "direction": "QuoteRawPerWholeBase",
+        "quote_raw_per_whole_base": "0x5ed1e562",
+        "source_pools": [
+          "0x0b1c2dcbbfa744ebd3fc17ff1a96a1e1eb4b2d69",
+          "0x6c561b446416e1a00e8e93e221854d6ea4171372",
+          "0xd0b53d9277642d899df5c87a3966a349a798f224",
+          "0xb4cb800910b228ed3d0834cf79d697127bbb00e5"
+        ],
+        "pool_rates_sorted": [
+          "1569920100",
+          "1590472400",
+          "1591155700",
+          "1591670400"
+        ],
+        "intra_pool_max_impact_bps": 0,
+        "cross_pool_dispersion_bps": 136,
+        "method": "median_exact_block_rpc_multi_pool"
+      },
+      "example_cost_conversion_estimated": {
+        "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+        "block_number": 75919691,
+        "converted_token_raw": 3355,
+        "cost_provenance": "HypotheticalScenario",
+        "eth_cost_wei": 2108937094229,
+        "rounding_mode": "ceil_conservative_cost",
+        "target_asset": {
+          "address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+          "chain_id": 8453,
+          "decimals": 6,
+          "symbol": "USDC"
+        }
+      },
+      "quote_attempts": 8,
+      "quote_successes": 8,
+      "quote_failures": 0
+    },
+    {
+      "asset": {
+        "chain_id": 8453,
+        "symbol": "cbBTC",
+        "address": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+        "decimals": 8
+      },
+      "status": "VERIFIED",
+      "error": null,
+      "block_fx_rate": {
+        "chain_id": 8453,
+        "block_number": 75919691,
+        "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+        "base_asset": {
+          "chain_id": 8453,
+          "symbol": "WETH",
+          "address": "0x4200000000000000000000000000000000000006",
+          "decimals": 18
+        },
+        "quote_asset": {
+          "chain_id": 8453,
+          "symbol": "cbBTC",
+          "address": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+          "decimals": 8
+        },
+        "direction": "QuoteRawPerWholeBase",
+        "quote_raw_per_whole_base": "0x3090d0",
+        "source_pools": [
+          "0x233571eae953d9d59eefc0769f71dc19287ddccb",
+          "0x4c1e404a013bf1917faf2dbf5e5cef3e9bafb5aa",
+          "0x8c7080564b5a792a33ef2fd473fba6364d5495e5",
+          "0x7aea2e8a3843516afa07293a10ac8e49906dabd1"
+        ],
+        "pool_rates_sorted": [
+          "3153800",
+          "3174700",
+          "3190900",
+          "3194300"
+        ],
+        "intra_pool_max_impact_bps": 38,
+        "cross_pool_dispersion_bps": 127,
+        "method": "median_exact_block_rpc_multi_pool"
+      },
+      "example_cost_conversion_estimated": {
+        "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+        "block_number": 75919691,
+        "converted_token_raw": 7,
+        "cost_provenance": "HypotheticalScenario",
+        "eth_cost_wei": 2108937094229,
+        "rounding_mode": "ceil_conservative_cost",
+        "target_asset": {
+          "address": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+          "chain_id": 8453,
+          "decimals": 8,
+          "symbol": "cbBTC"
+        }
+      },
+      "quote_attempts": 8,
+      "quote_successes": 8,
+      "quote_failures": 0
+    },
+    {
+      "asset": {
+        "chain_id": 8453,
+        "symbol": "DAI",
+        "address": "0x50c5725949a6f0c72e6c4a641f24049a917db0cb",
+        "decimals": 18
+      },
+      "status": "FAILED_CLOSED",
+      "error": "InsufficientPools { got: 0, required: 2 }",
+      "block_fx_rate": null,
+      "example_cost_conversion_estimated": null,
+      "quote_attempts": 8,
+      "quote_successes": 8,
+      "quote_failures": 0
+    },
+    {
+      "asset": {
+        "chain_id": 8453,
+        "symbol": "USDbC",
+        "address": "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca",
+        "decimals": 6
+      },
+      "status": "VERIFIED",
+      "error": null,
+      "block_fx_rate": {
+        "chain_id": 8453,
+        "block_number": 75919691,
+        "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+        "base_asset": {
+          "chain_id": 8453,
+          "symbol": "WETH",
+          "address": "0x4200000000000000000000000000000000000006",
+          "decimals": 18
+        },
+        "quote_asset": {
+          "chain_id": 8453,
+          "symbol": "USDbC",
+          "address": "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca",
+          "decimals": 6
+        },
+        "direction": "QuoteRawPerWholeBase",
+        "quote_raw_per_whole_base": "0x5e8f0030",
+        "source_pools": [
+          "0x3ddf264ac95d19e81f8c25f4c300c4e59e424d43",
+          "0x3b8000cd10625abdc7370fb47ed4d4a9c6311fd5",
+          "0x4c36388be6f416a29c8d8eee81c771ce6be14b18"
+        ],
+        "pool_rates_sorted": [
+          "1584285800",
+          "1586430000",
+          "1590520200"
+        ],
+        "intra_pool_max_impact_bps": 191,
+        "cross_pool_dispersion_bps": 39,
+        "method": "median_exact_block_rpc_multi_pool"
+      },
+      "example_cost_conversion_estimated": {
+        "block_hash": "0x4ce0908385c4fe5fcfc0431457a6da22b93a7ee1a716d02c83e635efc3b40eb3",
+        "block_number": 75919691,
+        "converted_token_raw": 3346,
+        "cost_provenance": "HypotheticalScenario",
+        "eth_cost_wei": 2108937094229,
+        "rounding_mode": "ceil_conservative_cost",
+        "target_asset": {
+          "address": "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca",
+          "chain_id": 8453,
+          "decimals": 6,
+          "symbol": "USDbC"
+        }
+      },
+      "quote_attempts": 8,
+      "quote_successes": 8,
+      "quote_failures": 0
+    }
+  ],
+  "safety_state": {
+    "dry_run": true,
+    "research_mode": true,
+    "deployed_capital_inr": 0,
+    "live_broadcasting": false
+  }
+}

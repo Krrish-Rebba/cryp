@@ -1,6 +1,7 @@
 pub mod calldata;
 pub mod completeness;
 pub mod config;
+pub mod fx_evidence;
 pub mod historical_replay;
 pub mod ledger;
 pub mod local_quoter;
