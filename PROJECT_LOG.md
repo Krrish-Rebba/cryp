@@ -2138,3 +2138,19 @@
   - `DAI`: `0/5`, `UNAVAILABLE_FAILED_CLOSED`, all `4` `DAI/WETH` pools rejected `0/5` across all 5 blocks.
 - **Local Verification:** `cargo fmt --all -- --check` passed (`exit 0`); `cargo test --bin phase_0_8_0_2_10_multiblock_fx_validation --locked`: `3/3` passed (stale block, wrong hash, missing/zero/bad-provenance, quote-reordering determinism, stability classification); `cargo build --release --locked --bin phase_0_8_0_2_10_multiblock_fx_validation`: passed (`exit 0`, zero binary warnings).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, no collection pilot started.
+
+---
+
+### Step 146 — Phase 0.8.0.2.10.1: Full-Struct Offline Replay Equality & Explicit Heuristic Disclosures
+- **Branch / Draft PR:** `feat/phase-0-8-0-2-9-fx-cost-model` (Draft PR `#1`, unmerged).
+- **Preservation Note:** Original `reports/phase_0_8_0_2_10_multiblock_fx_validation.json` and Steps 142–145 remain untouched.
+- **Code Commit:** `6751119` (`bot/src/bin/phase_0_8_0_2_10_multiblock_fx_validation.rs`).
+- **Fixes Applied:**
+  1. `verify_offline_replay()` now checks exact full-struct equality (`replayed == *recorded_fx`) across **every** field of `BlockFxRate` (`chain_id`, `block_number`, `block_hash`, `base_asset`, `quote_asset`, `direction`, `quote_raw_per_whole_base`, `conservative_max_quote_raw_per_whole_base`, `source_pools`, `pool_rates_sorted`, `intra_pool_max_impact_bps`, `cross_pool_dispersion_bps`, `method`).
+  2. Renamed report flag from `all_offline_replays_verified` to `all_offline_replays_full_struct_verified`.
+  3. Added `test_offline_replay_rejects_any_field_mismatch` verifying `Ok(false)` on mutations to `block_hash`, `base_asset.address`, `quote_asset.symbol`, `direction`, `intra_pool_max_impact_bps`, `pool_rates_sorted`, and `method`.
+  4. Explicitly disclosed in `stability_policy` that the `500 bps` threshold over `5` closely spaced blocks (~2.2 hours) is a short-window heuristic, not a market-wide stability guarantee across days/liquidity regimes.
+  5. Added `price_source_independence_note` explicitly distinguishing separate pool contracts (e.g., multiple UniV3 fee tiers) from genuinely independent price sources (external oracles / separate venues).
+- **Report:** `reports/phase_0_8_0_2_10_1_multiblock_fx_validation_corrected.json` (`blocks=5/5`, `all_offline_replays_full_struct_verified=true`, `WETH`/`USDC`/`cbBTC`/`USDbC` `5/5`, `DAI` `0/5` `UNAVAILABLE_FAILED_CLOSED`).
+- **Local Verification:** `cargo fmt --all -- --check` passed (`exit 0`); `cargo test --bin phase_0_8_0_2_10_multiblock_fx_validation --locked`: `4/4` passed; `cargo build --release --locked --bin phase_0_8_0_2_10_multiblock_fx_validation`: passed (`exit 0`, zero binary warnings).
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, no collection pilot started.
