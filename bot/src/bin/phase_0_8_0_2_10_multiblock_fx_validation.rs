@@ -140,9 +140,10 @@ struct MultiBlockFxValidationReport {
     blocks_requested: Vec<u64>,
     blocks_completed: usize,
     stability_policy: String,
+    price_source_independence_note: String,
     cost_provenance_disclosure: String,
     no_interpolation_guarantee: String,
-    all_offline_replays_verified: bool,
+    all_offline_replays_full_struct_verified: bool,
     asset_summaries: Vec<AssetStabilitySummary>,
     snapshots: Vec<BlockFxSnapshotReport>,
     safety_state: SafetyState,
@@ -205,6 +206,10 @@ fn classify_asset_stability(
     }
 }
 
+/// Re-derives the complete `BlockFxRate` from recorded `FxPoolQuote` evidence and requires
+/// exact full-struct equality (`PartialEq` across every field: chain/block/hash, asset
+/// identities, direction, median, conservative max, source pools, sorted pool rates,
+/// intra-pool max impact, cross-pool dispersion, and method).
 #[allow(clippy::too_many_arguments)]
 fn verify_offline_replay(
     chain_id: u64,
@@ -227,13 +232,7 @@ fn verify_offline_replay(
             recorded_quotes,
         )?
     };
-    Ok(
-        replayed.quote_raw_per_whole_base == recorded_fx.quote_raw_per_whole_base
-            && replayed.conservative_max_quote_raw_per_whole_base
-                == recorded_fx.conservative_max_quote_raw_per_whole_base
-            && replayed.source_pools == recorded_fx.source_pools
-            && replayed.cross_pool_dispersion_bps == recorded_fx.cross_pool_dispersion_bps,
-    )
+    Ok(replayed == *recorded_fx)
 }
 
 #[tokio::main]
@@ -695,17 +694,19 @@ async fn main() -> Result<()> {
     let report = MultiBlockFxValidationReport {
         chain_id: BASE_CHAIN_ID,
         registry_chain_id_verified: reg_chain_id,
-        phase: "0.8.0.2.10".to_string(),
-        title: "Multi-Block Historical FX Validation (Base Mainnet)".to_string(),
+        phase: "0.8.0.2.10.1".to_string(),
+        title: "Multi-Block Historical FX Validation — Full-Struct Replay Hardened (Base Mainnet)"
+            .to_string(),
         rpc_url_redacted: redact_url(&rpc_url),
         blocks_requested: blocks,
         blocks_completed: snapshots.len(),
         stability_policy: format!(
-            "STABLE_VERIFIED requires verified on all blocks, median cross-block drift <= {STABILITY_DRIFT_LIMIT_BPS} bps, and max conservative-over-median spread <= {STABILITY_CONSERVATIVE_SPREAD_LIMIT_BPS} bps."
+            "HEURISTIC ONLY (not a market-wide stability guarantee): STABLE_VERIFIED requires verified on all sampled blocks, median cross-block drift <= {STABILITY_DRIFT_LIMIT_BPS} bps, and max conservative-over-median spread <= {STABILITY_CONSERVATIVE_SPREAD_LIMIT_BPS} bps. Five closely spaced blocks (~2.2 hours on Base) do not prove stability across multiple days or liquidity regimes."
         ),
+        price_source_independence_note: "Distinct pool contracts (e.g., multiple Uniswap V3 fee tiers on the same protocol/pair) share correlated on-chain arbitrage flow and protocol/RPC dependencies; they are NOT genuinely independent price sources such as external oracles or separate venues.".to_string(),
         cost_provenance_disclosure: "Historical Base blocks using CostProvenance::HypotheticalScenario for example conversions; not actual executed trade costs.".to_string(),
-        no_interpolation_guarantee: "No interpolation or carrying forward stale FX rates across blocks. Each block is independently verified and replayed from its own recorded FxPoolQuote evidence.".to_string(),
-        all_offline_replays_verified: all_replays_ok,
+        no_interpolation_guarantee: "No interpolation or carrying forward stale FX rates across blocks. Each block is independently verified and replayed with exact full-struct BlockFxRate equality from its own recorded FxPoolQuote evidence.".to_string(),
+        all_offline_replays_full_struct_verified: all_replays_ok,
         asset_summaries,
         snapshots,
         safety_state: SafetyState {
@@ -723,10 +724,10 @@ async fn main() -> Result<()> {
     }
     std::fs::write(&output, serde_json::to_string_pretty(&report)?)?;
     println!(
-        "Phase 0.8.0.2.10 complete: blocks={}/{} all_offline_replays_verified={}",
+        "Phase 0.8.0.2.10.1 complete: blocks={}/{} all_offline_replays_full_struct_verified={}",
         report.blocks_completed,
         report.blocks_requested.len(),
-        report.all_offline_replays_verified
+        report.all_offline_replays_full_struct_verified
     );
     Ok(())
 }
@@ -878,6 +879,120 @@ mod tests {
             fx_a.cross_pool_dispersion_bps,
             fx_b.cross_pool_dispersion_bps
         );
+    }
+
+    #[test]
+    fn test_offline_replay_rejects_any_field_mismatch() {
+        use shared::fx_evidence::FxDirection;
+
+        let b1 = 75_918_691u64;
+        let h1 = B256::repeat_byte(0x33);
+        let quotes = vec![
+            mk_q(1, b1, 0x33, SMALL_PROBE_WETH_WEI, 20_000_000),
+            mk_q(1, b1, 0x33, LARGE_PROBE_WETH_WEI, 100_500_000),
+            mk_q(2, b1, 0x33, SMALL_PROBE_WETH_WEI, 20_100_000),
+            mk_q(2, b1, 0x33, LARGE_PROBE_WETH_WEI, 100_400_000),
+        ];
+        let valid_fx =
+            derive_block_fx_rate(BASE_CHAIN_ID, b1, h1, &weth(), &usdc(), &quotes).unwrap();
+
+        // Exact match passes.
+        assert!(
+            verify_offline_replay(BASE_CHAIN_ID, b1, h1, &weth(), &usdc(), &quotes, &valid_fx)
+                .unwrap()
+        );
+
+        // Block hash mismatch fails.
+        let mut bad_hash = valid_fx.clone();
+        bad_hash.block_hash = B256::repeat_byte(0x44);
+        assert!(!verify_offline_replay(
+            BASE_CHAIN_ID,
+            b1,
+            h1,
+            &weth(),
+            &usdc(),
+            &quotes,
+            &bad_hash
+        )
+        .unwrap());
+
+        // Base asset identity mismatch fails.
+        let mut bad_base = valid_fx.clone();
+        bad_base.base_asset.address = Address::repeat_byte(0x99);
+        assert!(!verify_offline_replay(
+            BASE_CHAIN_ID,
+            b1,
+            h1,
+            &weth(),
+            &usdc(),
+            &quotes,
+            &bad_base
+        )
+        .unwrap());
+
+        // Quote asset identity mismatch fails.
+        let mut bad_quote = valid_fx.clone();
+        bad_quote.quote_asset.symbol = "FAKE".to_string();
+        assert!(!verify_offline_replay(
+            BASE_CHAIN_ID,
+            b1,
+            h1,
+            &weth(),
+            &usdc(),
+            &quotes,
+            &bad_quote
+        )
+        .unwrap());
+
+        // Direction mismatch fails.
+        let mut bad_dir = valid_fx.clone();
+        bad_dir.direction = FxDirection::IdentityOneToOne;
+        assert!(
+            !verify_offline_replay(BASE_CHAIN_ID, b1, h1, &weth(), &usdc(), &quotes, &bad_dir)
+                .unwrap()
+        );
+
+        // Intra-pool max impact mismatch fails.
+        let mut bad_impact = valid_fx.clone();
+        bad_impact.intra_pool_max_impact_bps = Some(999);
+        assert!(!verify_offline_replay(
+            BASE_CHAIN_ID,
+            b1,
+            h1,
+            &weth(),
+            &usdc(),
+            &quotes,
+            &bad_impact
+        )
+        .unwrap());
+
+        // pool_rates_sorted mismatch fails.
+        let mut bad_sorted = valid_fx.clone();
+        bad_sorted.pool_rates_sorted.reverse();
+        assert!(!verify_offline_replay(
+            BASE_CHAIN_ID,
+            b1,
+            h1,
+            &weth(),
+            &usdc(),
+            &quotes,
+            &bad_sorted
+        )
+        .unwrap());
+
+        // method mismatch fails.
+        let mut bad_method = valid_fx.clone();
+        bad_method.method = "tampered".to_string();
+        assert!(!verify_offline_replay(
+            BASE_CHAIN_ID,
+            b1,
+            h1,
+            &weth(),
+            &usdc(),
+            &quotes,
+            &bad_method
+        )
+        .unwrap());
     }
 
     #[test]
