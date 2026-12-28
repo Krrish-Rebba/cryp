@@ -2154,3 +2154,20 @@
 - **Report:** `reports/phase_0_8_0_2_10_1_multiblock_fx_validation_corrected.json` (`blocks=5/5`, `all_offline_replays_full_struct_verified=true`, `WETH`/`USDC`/`cbBTC`/`USDbC` `5/5`, `DAI` `0/5` `UNAVAILABLE_FAILED_CLOSED`).
 - **Local Verification:** `cargo fmt --all -- --check` passed (`exit 0`); `cargo test --bin phase_0_8_0_2_10_multiblock_fx_validation --locked`: `4/4` passed; `cargo build --release --locked --bin phase_0_8_0_2_10_multiblock_fx_validation`: passed (`exit 0`, zero binary warnings).
 - **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, no collection pilot started.
+
+---
+
+### Step 147 — Phase 0.8.0.2.11: 13-Field Replay Coverage & 7-Day Historical FX Evidence
+- **Branch / Draft PR:** `feat/phase-0-8-0-2-9-fx-cost-model` (Draft PR `#1`, unmerged).
+- **Prior CI Verified:** Run `52237438198` passed on `09ec8eb` (`Rust Test Suite`: 1m43s; `Foundry Test Suite`: 22s).
+- **Code Commit:** `fcb4f4b` (`bot/src/bin/phase_0_8_0_2_10_multiblock_fx_validation.rs`) — expanded `test_offline_replay_rejects_any_field_mismatch` to mutate all **13** fields of `BlockFxRate` (`chain_id`, `block_number`, `block_hash`, `base_asset`, `quote_asset`, `direction`, `quote_raw_per_whole_base`, `conservative_max_quote_raw_per_whole_base`, `source_pools`, `pool_rates_sorted`, `intra_pool_max_impact_bps`, `cross_pool_dispersion_bps`, `method`) and corrected block-time comment (`0.2s/block` on Base, meaning the prior 4,000-block `0.8.0.2.10` window was ~13.3 minutes, not ~2.2 hours).
+- **Report:** `reports/phase_0_8_0_2_11_7day_fx_evidence.json` — **8 daily Base Mainnet blocks** spaced exactly `432,000` blocks (`86,400s` = 24h) apart, spanning **7 full calendar days** (`72895691` on `2026-12-20 12:25:13 UTC` through `75919691` on `2026-12-27 12:25:13 UTC`). `rpc_chain_id_verified = 8453` at every block; `75919691` pinned hash matched; `all_offline_replays_full_struct_verified = true` (`32/32` verified `(block, asset)` pairs).
+- **7-Day Asset Results:**
+  - `WETH`: `8/8`, `STABLE_VERIFIED`, drift `0` bps, spread `0` bps, replay `8/8`.
+  - `USDC`: `8/8`, `VOLATILE_OR_DISPERSED` (real ETH price drift `945` bps: `1,467.55`–`1,606.32`), max conservative spread `29` bps, max intra-pool impact `0` bps, max cross-pool dispersion `139` bps, all `4` pools accepted `8/8`, replay `8/8`.
+  - `cbBTC`: `8/8`, `STABLE_VERIFIED` (drift `472` bps: `3,177,700`–`3,327,900`), max conservative spread `56` bps, max intra-pool impact `125` bps, max cross-pool dispersion `167` bps; pool `0x4c1e...b5aa` accepted `6/8` (others `8/8`), replay `8/8`.
+  - `USDbC`: `8/8`, `VOLATILE_OR_DISPERSED` (drift `940` bps: `1,464.37`–`1,602.08`), max conservative spread `48` bps, max intra-pool impact `193` bps, max cross-pool dispersion `97` bps; `0x3b80...1fd5` accepted `5/8`, `0xe584...009d` rejected `0/8` (others `8/8`), replay `8/8`.
+  - `DAI`: `0/8`, `UNAVAILABLE_FAILED_CLOSED`, all `4` `DAI/WETH` pools rejected `0/8` across all 8 days.
+- **Note on Drift vs. Measurement Consistency:** The `945`/`940` bps cross-block drift for `USDC`/`USDbC` reflects real 7-day ETH/USD price movement, while within-block conservative-over-median spread stayed `<= 56` bps across all verified assets and days. Pool acceptance variability (`0x4c1e...b5aa`: `6/8`, `0x3b80...1fd5`: `5/8`) confirms why per-block pool screening is mandatory.
+- **Local Verification:** `cargo fmt --all -- --check` passed (`exit 0`); `cargo test --bin phase_0_8_0_2_10_multiblock_fx_validation --locked`: `4/4` passed; `cargo build --release --locked --bin phase_0_8_0_2_10_multiblock_fx_validation`: passed (`exit 0`); live 8-block run: `RUN_EXIT=0`.
+- **Safety State:** `DRY_RUN=true`, `RESEARCH_MODE=true`, ₹0 deployed capital, no live broadcasting, no collection pilot started.
